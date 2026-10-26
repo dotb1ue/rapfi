@@ -80,7 +80,8 @@ struct RootMove
     float    utilityStdev   = std::numeric_limits<float>::quiet_NaN();
     float    lcbValue       = std::numeric_limits<float>::quiet_NaN();
     float    selectionValue = std::numeric_limits<float>::quiet_NaN();
-    uint64_t numNodes       = 0;
+    uint32_t nodeId         = 0;  ///< Stable AB publication index within one search.
+    uint64_t numNodes       = 0;  ///< AB PV-call nodes, or MCTS root-edge visits.
 
     std::vector<Pos> pv, previousPv;
 };

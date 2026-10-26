@@ -56,8 +56,12 @@ struct SearchPrinter
                                 Value              alpha,
                                 Value              beta);
     /// Print when one Pv search completes.
-    void
-    printPvCompletes(SearchThread &th, const TimeControl &tc, int rootDepth, int pvIdx, int numPv);
+    void printPvCompletes(SearchThread      &th,
+                          const TimeControl &tc,
+                          int                rootDepth,
+                          int                pvIdx,
+                          int                numPv,
+                          uint64_t           pvNodes);
     /// Print when one iterative depth completes.
     void printDepthCompletes(SearchThread &th, const TimeControl &tc, int rootDepth);
     /// Print root moves after some visits completed. (MCTS)
