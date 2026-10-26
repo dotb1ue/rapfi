@@ -98,7 +98,8 @@ void SearchPrinter::printPvCompletes(SearchThread      &th,
                                      const TimeControl &tc,
                                      int                rootDepth,
                                      int                pvIdx,
-                                     int                numPv)
+                                     int                numPv,
+                                     uint64_t           pvNodes)
 {
     // Do not print search messages in ponder mode
     if (th.engine.ctx.inPonder.load(std::memory_order_relaxed))
@@ -114,7 +115,7 @@ void SearchPrinter::printPvCompletes(SearchThread      &th,
             INFO("NUMPV", numPv);
             INFO("DEPTH", rootDepth);
             INFO("SELDEPTH", curMove.selDepth);
-            INFO("NODES", curMove.numNodes);
+            INFO("NODES", pvNodes);
             INFO("TOTALNODES", nodes);
             INFO("TOTALTIME", tc.elapsed());
             INFO("SPEED", speed);

@@ -41,6 +41,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <new>
 #include <optional>
 #include <random>
 #include <tuple>
@@ -250,6 +251,9 @@ void ABSearchData::clearData(SearchThread &th)
     completedDepth  = 0;
     bestMoveChanges = 0;
     singularRoot    = false;
+#ifdef MULTI_THREADING
+    pvNodeCounters.reset();
+#endif
     mainHistory.init(0);
     counterMoveHistory.init(std::make_pair(Pos::NONE, NONE));
 }
@@ -278,6 +282,56 @@ void ABSearcher::clear(SearchEngine &pool, bool clearAllMemory)
 
     if (clearAllMemory)
         TT.clear();
+}
+
+void ABSearcher::preparePvNodeCounters(SearchThread &th)
+{
+#ifdef MULTI_THREADING
+    const size_t count = th.rootMoves.size();
+    if (th.engine.size() <= 1 || count == 0 || !(th.options().infoMode & SearchOptions::INFO_DETAIL)
+        || th.engine.ctx.inPonder)
+        return;
+
+    // Worker copies are complete, and search tasks have not been launched yet.
+    const bool balance2 = th.options().balanceMode == SearchOptions::BALANCE_TWO;
+    try {
+        for (const auto &worker : th.engine) {
+            assert(worker->rootMoves.size() == count);
+            for (size_t i = 0; i < count; ++i) {
+                assert(worker->rootMoves[i].pv[0] == th.rootMoves[i].pv[0]);
+                assert(!balance2 || worker->rootMoves[i].pv[1] == th.rootMoves[i].pv[1]);
+                worker->rootMoves[i].nodeId = static_cast<uint32_t>(i);
+            }
+            auto &row = worker->searchDataAs<ABSearchData>()->pvNodeCounters;
+            row       = std::make_unique<ABSearchData::PvNodeCounterBlock[]>((count + 7) / 8);
+            for (size_t i = 0; i < count; ++i)
+                row[i / 8].values[i % 8].store(0, std::memory_order_relaxed);
+        }
+    }
+    catch (const std::bad_alloc &) {
+        for (const auto &worker : th.engine)
+            worker->searchDataAs<ABSearchData>()->pvNodeCounters.reset();
+        MESSAGEL("Candidate node statistics unavailable (out of memory); "
+                 "NODES counts main-thread PV nodes only");
+    }
+#endif
+}
+
+uint64_t ABSearcher::pvNodesSearched(const SearchThread &th, const RootMove &move) const
+{
+#ifdef MULTI_THREADING
+    if (th.searchDataAs<ABSearchData>()->pvNodeCounters) {
+        uint64_t nodes = 0;
+        // Every thread, including main, publishes a row. Do not add the local value again.
+        for (const auto &worker : th.engine) {
+            const auto &row = worker->searchDataAs<ABSearchData>()->pvNodeCounters;
+            assert(row);
+            nodes += row[move.nodeId / 8].values[move.nodeId % 8].load(std::memory_order_acquire);
+        }
+        return nodes;
+    }
+#endif
+    return move.numNodes;
 }
 
 const RootMove *ABSearcher::searchMain(SearchThread &th)
@@ -313,6 +367,8 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
             return nullptr;
         }
     }
+
+    preparePvNodeCounters(th);
 
     // Init transposition table generation
     TT.incGeneration();
@@ -411,12 +467,16 @@ void ABSearcher::search(SearchThread &th)
                              Depth(sd.rootDepth));
 
             // Send out various information to GUI
-            if (mainThread)
+            if (mainThread) {
+                // Read the candidate before the printer samples the global total.
+                const uint64_t pvNodes = pvNodesSearched(*mainThread, th.rootMoves[sd.pvIdx]);
                 ctx.printer.printPvCompletes(*mainThread,
                                              ctx.timectl,
                                              sd.rootDepth,
                                              sd.pvIdx,
-                                             sd.multiPv);
+                                             sd.multiPv,
+                                             pvNodes);
+            }
 
             // Sort the PV lines searched so far. When we are in balance move mode,
             // sort according to negative absolute value rather than its original value.
@@ -1118,7 +1178,7 @@ Value updateRootMove(Board       &board,
                      Value        value,
                      Value        alpha,
                      int          moveCount,
-                     uint64_t     curNumNodes,
+                     uint64_t     pvNodes,
                      int         &nonMatedCount)
 {
     SearchThread  *thisThread = board.thisThread();
@@ -1141,7 +1201,15 @@ Value updateRootMove(Board       &board,
         value = balancedValue(value, options.balanceBias);
 
     // Check for PV move or new best move.
-    rm.numNodes += thisThread->numNodes.load(std::memory_order_relaxed) - curNumNodes;
+    if (pvNodes) {
+        rm.numNodes += pvNodes;
+#ifdef MULTI_THREADING
+        if (searchData->pvNodeCounters)
+            searchData->pvNodeCounters[rm.nodeId / 8].values[rm.nodeId % 8].store(
+                rm.numNodes,
+                std::memory_order_release);
+#endif
+    }
     rm.selDepth = thisThread->selDepth;
     if (moveCount == 1 || value > alpha) {
         rm.value = moveValue;
@@ -1389,9 +1457,8 @@ Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth
 
     // When opponent is doing A_FIVE attack, search starts from here
 moves_loop:
-    SearchContext &ctx         = thisThread->engine.ctx;
-    uint64_t       curNumNodes = 0;
-    ss->dbChildWritten         = false;
+    SearchContext &ctx = thisThread->engine.ctx;
+    ss->dbChildWritten = false;
 
     // Calculate a complexity metric for current position
     float complexity = positionComplexity(board, self, oppo);
@@ -1522,8 +1589,6 @@ moves_loop:
 #endif
                 continue;
             }
-
-            curNumNodes = thisThread->numNodes.load(std::memory_order_relaxed);
         }
 
         if (RootNode && thisThread->isMainThread())
@@ -1768,6 +1833,7 @@ moves_loop:
             value = -search<Rule, NonPV>(board, ss + 1, -beta, -(beta - 1), newDepth, !cutNode);
         }
 
+        uint64_t pvNodes = 0;
         // For PV nodes only, do a full PV search on the first move or after a fail
         // high (in the latter case search only if value < beta), otherwise let the
         // parent node fail low with value <= alpha and try another move.
@@ -1781,7 +1847,12 @@ moves_loop:
 #endif
             (ss + 1)->pv[0]        = Pos::NONE;
             (ss + 1)->dbValueDepth = INT16_MIN;  // Clear database value depth of next move
+            // Exclude preceding root scouts, but include all work inside this PV call.
+            if constexpr (RootNode)
+                pvNodes = thisThread->numNodes.load(std::memory_order_relaxed);
             value = -search<Rule, PV>(board, ss + 1, -beta, -alpha, newDepth, false);
+            if constexpr (RootNode)
+                pvNodes = thisThread->numNodes.load(std::memory_order_relaxed) - pvNodes;
         }
 
         // Step 17. Undo move
@@ -1826,14 +1897,8 @@ moves_loop:
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 
         if (RootNode)
-            value = updateRootMove(board,
-                                   ss,
-                                   move,
-                                   value,
-                                   alpha,
-                                   moveCount,
-                                   curNumNodes,
-                                   nonMatedCount);
+            value =
+                updateRootMove(board, ss, move, value, alpha, moveCount, pvNodes, nonMatedCount);
 
 #ifdef POLICY_TRAINING
         currentPolicyTrace.value = value;
