@@ -30,9 +30,15 @@ bool RootMoveValueComparator::operator()(const RootMove &a, const RootMove &b) c
 
 bool BalanceMoveValueComparator::operator()(const RootMove &a, const RootMove &b) const
 {
-    return a.value != b.value
-               ? balancedValue(a.value, bias) > balancedValue(b.value, bias)
-               : balancedValue(a.previousValue, bias) > balancedValue(b.previousValue, bias);
+    auto utility = [this](Value value) {
+        return value > -VALUE_INFINITE && value < VALUE_INFINITE ? balancedValue(value, bias)
+                                                                 : -VALUE_INFINITE;
+    };
+    Value aValue = utility(a.value), bValue = utility(b.value);
+    if (aValue != bValue)
+        return aValue > bValue;
+    // Equally useful real scores form one stable-order class.
+    return aValue == -VALUE_INFINITE && utility(a.previousValue) > utility(b.previousValue);
 }
 
 void SearchOptions::setTimeControl(int64_t turnTime, int64_t matchTime)
