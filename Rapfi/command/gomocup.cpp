@@ -106,6 +106,8 @@ void think(Board                             &board,
     options.balanceMode         = balanceMode;
     options.swapable            = swapable;
     options.disableOpeningQuery = disableOpeningQuery;
+    if (balanceMode == Search::SearchOptions::BALANCE_NONE)
+        options.balanceBias = 0;
 
     // If threads are pondering, stop them now and wait for them to finish.
     // This must precede the config reload below: loadConfig quiesces the
@@ -675,11 +677,35 @@ void showForbid()
 
 void balance(Search::SearchOptions::BalanceMode mode)
 {
-    std::cin >> options.balanceBias;
+    std::string line, target, extra;
+    std::getline(std::cin, line);
+    std::istringstream input(line);
+    if (!(input >> target) || input >> extra) {
+        ERRORL("Balance target must be an integer between " << VALUE_EVAL_MIN << " and "
+                                                            << VALUE_EVAL_MAX << '.');
+        return;
+    }
+
+    size_t digit = target[0] == '+' || target[0] == '-' ? 1 : 0;
+    int    bias  = 0;
+    bool   valid = digit < target.size();
+    for (; valid && digit < target.size(); digit++) {
+        char ch = target[digit];
+        if (ch < '0' || ch > '9' || bias > (VALUE_EVAL_MAX - (ch - '0')) / 10)
+            valid = false;
+        else
+            bias = bias * 10 + (ch - '0');
+    }
+    if (!valid) {
+        ERRORL("Balance target must be an integer between " << VALUE_EVAL_MIN << " and "
+                                                            << VALUE_EVAL_MAX << '.');
+        return;
+    }
+    if (target[0] == '-')
+        bias = -bias;
 
     // Revert bias for balance two mode
-    if (mode == Search::SearchOptions::BALANCE_TWO)
-        options.balanceBias = -options.balanceBias;
+    options.balanceBias = mode == Search::SearchOptions::BALANCE_TWO ? -bias : bias;
 
     if (board->ply() == 0)
         Opening::expandCandidateHalfBoard(*board);
