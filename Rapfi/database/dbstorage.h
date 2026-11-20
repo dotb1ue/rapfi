@@ -465,6 +465,8 @@ public:
         return std::nullopt;
     }
 
+    using KeyPredicate = std::function<bool(const DBKeyView &)>;
+
     /// Optionally merge strictly ascending keys into the destination, preserving
     /// every existing destination key representation and full record on conflicts.
     /// The producer has the same borrowed-view, stop and reentry contract as
