@@ -70,8 +70,9 @@ extern GeneralConfig GeneralCfg;
 
 /// Loads TOML config from a text stream.
 /// @param configStream Input config text stream.
+/// @param attachDatabase Whether to attach the configured default database.
 /// @return True if config is loaded successfully.
-bool loadConfig(std::istream &configStream);
+bool loadConfig(std::istream &configStream, bool attachDatabase = true);
 
 /// Load the current LZ4-compressed classical model: base tables and scale followed
 /// by the required v8 four-table compact policy payload. Retains configured readout

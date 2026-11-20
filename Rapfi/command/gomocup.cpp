@@ -329,10 +329,12 @@ void getOption()
     }
     else if (token == "USEDATABASE") {
         std::cin >> val;
-        if (val == 1)
-            Search::Engine.setupDatabase(Database::createDBStorage(Database::DatabaseCfg));
-        else
+        if (val != 1)
             Search::Engine.setupDatabase(nullptr);
+        else if (!Search::Engine.dbStorage()) {
+            if (auto storage = Database::createDBStorage(Database::DatabaseCfg))
+                Search::Engine.setupDatabase(std::move(storage));
+        }
     }
     /////////////////////////////////////////////////
     // Other Extension
@@ -453,10 +455,11 @@ void setDatabase()
 {
     auto databasePath = readPathFromInput();
     if (!databasePath.empty() && !Database::DatabaseCfg.type.empty()) {
-        Database::DatabaseCfg.url     = databasePath.u8string();
-        auto newDatabaseStorage = Database::createDBStorage(Database::DatabaseCfg);
-        if (newDatabaseStorage)
+        auto url = databasePath.u8string();
+        if (auto newDatabaseStorage = Database::createDBStorage(Database::DatabaseCfg, url)) {
             Search::Engine.setupDatabase(std::move(newDatabaseStorage));
+            Database::DatabaseCfg.url = std::move(url);
+        }
     }
 }
 

@@ -95,9 +95,16 @@ void copyDatabasePathToRoot(DBStorage &dbSrc, DBStorage &dbDst, Board &board, Ru
         board.move(rule, pos);
         key = constructDBKey(board, rule);
 
-        if (dbSrc.get(key, record, RECORD_MASK_ALL)
-            && !dbDst.get(key, tempRecord, RECORD_MASK_NONE))
-            dbDst.set(key, record, RECORD_MASK_ALL);
+        const bool sourceFound = dbSrc.get(key, record, RECORD_MASK_ALL);
+        requireHealthy(dbSrc);
+        if (sourceFound) {
+            const bool targetFound = dbDst.get(key, tempRecord, RECORD_MASK_NONE);
+            requireHealthy(dbDst);
+            if (!targetFound) {
+                dbDst.set(key, record, RECORD_MASK_ALL);
+                requireHealthy(dbDst);
+            }
+        }
     }
 }
 
@@ -130,6 +137,7 @@ void databaseToCSVFile(::Database::DBStorage                               &dbSt
                        std::ostream                                        &csvStream,
                        std::function<bool(const DBKey &, const DBRecord &)> filter)
 {
+    requireHealthy(dbStorage);
     constexpr size_t BatchSize = 2000;
     constexpr char   Sep       = ',';
 
@@ -144,6 +152,7 @@ void databaseToCSVFile(::Database::DBStorage                               &dbSt
     do {
         dbKeyRecords.clear();
         cursor = dbStorage.scan(cursor, BatchSize, dbKeyRecords);
+        requireHealthy(dbStorage);
 
         for (const auto &[dbKey, dbRecord] : dbKeyRecords) {
             if (filter && !filter(dbKey, dbRecord))
@@ -196,10 +205,21 @@ size_t mergeDatabase(DBStorage &dbDst,
                      OverwriteRule owRule,
                      DBStorage::SortedMergeSnapshot snapshot)
 {
+    requireHealthy(dbSrc);
+    requireHealthy(dbDst);
     constexpr size_t BatchSize = 2000;
     const int        exactBias = DatabaseCfg.search.overwriteExactBias;
 
+    if (&dbSrc != &dbDst && snapshot == DBStorage::SortedMergeSnapshot::BorrowedReadOnly) {
+        auto copied = dbDst.tryPopulateEmptyFrom(dbSrc, {DBKey {}, std::nullopt, 0});
+        requireHealthy(dbSrc);
+        requireHealthy(dbDst);
+        if (copied)
+            return *copied;
+    }
+
     DBStorage::SortedRecordProducer produce = [&](const DBStorage::SortedRecordSink &sink) {
+        requireHealthy(dbSrc);
         DBKey              start {};
         std::exception_ptr error;
         dbSrc.scanRange(start, [&](const DBKeyView &key, const DBRecord &record) {
@@ -211,6 +231,7 @@ size_t mergeDatabase(DBStorage &dbDst,
                 return false;
             }
         });
+        requireHealthy(dbSrc);
         if (error)
             std::rethrow_exception(error);
     };
@@ -218,12 +239,17 @@ size_t mergeDatabase(DBStorage &dbDst,
         [=](const DBRecord &source, DBRecord &target) {
             return mergeDatabaseRecord(source, target, owRule, exactBias);
         };
-    if (auto populated = dbDst.tryPopulateEmptySorted(produce))
+    auto populated = dbDst.tryPopulateEmptySorted(produce);
+    requireHealthy(dbDst);
+    if (populated)
         return *populated;
     if (&dbDst == &dbSrc)
         snapshot = DBStorage::SortedMergeSnapshot::CopiedReentrant;
     const DBStorage::SortedMergeOptions mergeOptions {dbSrc.size(), snapshot};
-    if (auto merged = dbDst.tryMergeSorted(produce, resolve, mergeOptions))
+    requireHealthy(dbSrc);
+    auto merged = dbDst.tryMergeSorted(produce, resolve, mergeOptions);
+    requireHealthy(dbDst);
+    if (merged)
         return *merged;
 
     DBStorage::Cursor                       cursor;
@@ -233,12 +259,15 @@ size_t mergeDatabase(DBStorage &dbDst,
     do {
         dbRecords.clear();
         cursor = dbSrc.scan(cursor, BatchSize, dbRecords);
+        requireHealthy(dbSrc);
 
         for (const auto &[dbKey, dbRecord] : dbRecords) {
             // Scoped per key so a failed lookup merges against an empty record
             // instead of the previous key's contents.
             DBRecord oldRecord {};
-            if (!dbDst.get(dbKey, oldRecord, RECORD_MASK_ALL)) {
+            const bool targetFound = dbDst.get(dbKey, oldRecord, RECORD_MASK_ALL);
+            requireHealthy(dbDst);
+            if (!targetFound) {
                 dbDst.set(dbKey, dbRecord, RECORD_MASK_ALL);
                 writeCount++;
             }
@@ -247,6 +276,7 @@ size_t mergeDatabase(DBStorage &dbDst,
                 dbDst.set(dbKey, oldRecord, overwrite ? RECORD_MASK_ALL : RECORD_MASK_TEXT);
                 writeCount += overwrite;
             }
+            requireHealthy(dbDst);
         }
 
     } while (cursor);
@@ -260,6 +290,8 @@ size_t splitDatabase(DBStorage &dbSrc,
                      Rule rule,
                      BranchScope scope)
 {
+    requireHealthy(dbSrc);
+    requireHealthy(dbDst);
     size_t sizeBeforeSplit = dbDst.size();
 
     sweepCopyBranch(dbSrc, dbDst, constructDBKey(board, rule), scope);
@@ -268,11 +300,13 @@ size_t splitDatabase(DBStorage &dbSrc,
     copyDatabasePathToRoot(dbSrc, dbDst, boardClone, rule);
 
     size_t sizeAfterSplit = dbDst.size();
+    requireHealthy(dbDst);
     return sizeAfterSplit - sizeBeforeSplit;
 }
 
 size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule, int boardSize)
 {
+    requireHealthy(dbDst);
     size_t writeCount = 0;
 
     auto callback = [&](const Board       &board,
@@ -282,6 +316,7 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
         DBKey    key = constructDBKey(board, rule);
         DBRecord oldRecord, newRecord = {LABEL_NONE};
         bool     hasOldRecord = dbDst.get(key, oldRecord);
+        requireHealthy(dbDst);
         const bool positionalOnly = board.ply() == 0 || board.getLastMove() == Pos::PASS;
         std::string passTextComment;
 
@@ -289,6 +324,7 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
             // Write empty record if no record exists
             if (!hasOldRecord) {
                 dbDst.set(key, newRecord, RECORD_MASK_LVDB);
+                requireHealthy(dbDst);
                 writeCount++;
             }
 
@@ -355,6 +391,8 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
                     ScopedRuleUndo rewind(board, rule);
                     DBClient       dbClient(dbDst, RECORD_MASK_TEXT);
                     dbClient.setBoardText(board, rule, rewind.lastMove(), std::move(boardText));
+                    dbClient.sync();
+                    requireHealthy(dbDst);
                 }
             }
         }
@@ -386,17 +424,20 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
                       DBRecordMask((text ? RECORD_MASK_LVDB : RECORD_MASK_NONE)
                                    | ((importComment || convertedPassText) ? RECORD_MASK_TEXT
                                                                          : RECORD_MASK_NONE)));
+            requireHealthy(dbDst);
             writeCount++;
         }
         else if (positionalOnly && (importComment || convertedPassText)) {
             // Keep a stronger existing PASS/root label while importing annotations.
             oldRecord.setComment(newRecord.comment());
             dbDst.set(key, oldRecord, RECORD_MASK_TEXT);
+            requireHealthy(dbDst);
             writeCount++;
         }
     };
 
     Renlib::traverseLib(libStream, boardSize, rule, callback);
+    requireHealthy(dbDst);
 
     return writeCount;
 }
@@ -404,7 +445,9 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
 size_t
 exportDatabaseToLib(DBClient &dbClient, std::ostream &libStream, const Board &board, Rule rule)
 {
+    requireHealthy(dbClient.getStorage());
     size_t nodeCount = Renlib::exportDatabase(libStream, dbClient, board, rule);
+    requireHealthy(dbClient.getStorage());
     libStream.flush();
     requireWritable(libStream, "lib");
     return nodeCount;

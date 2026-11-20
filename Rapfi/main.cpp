@@ -136,7 +136,12 @@ int main(int argc, char *argv[])
     }
 #endif
 
-    if (!Command::loadConfig()) {
+#ifdef COMMAND_MODULES
+    const bool attachDatabase = runMode != DATABASE;
+#else
+    constexpr bool attachDatabase = true;
+#endif
+    if (!Command::loadConfig(attachDatabase)) {
         ERRORL("Failed to load config, please check if config is correct.");
         return EXIT_FAILURE;
     }

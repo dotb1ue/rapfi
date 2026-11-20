@@ -74,6 +74,13 @@ struct DatabaseConfig
         bool ignoreCorrupted  = false;
     } yixindb;
 
+    // [database.rapfidb]
+    struct Rapfidb
+    {
+        /// Budget for native storage-owned memory, in MiB.
+        uint64_t memoryMiB = 512;
+    } rapfidb;
+
     /// Parse state, not a TOML knob. True when the committed "[database]" table
     /// selects a supported backend whose options parsed; false when the type is
     /// empty (database disabled). createDBStorage returns a silent nullptr while
@@ -153,6 +160,11 @@ extern DatabaseConfig DatabaseCfg;
 /// requested count. Single-threaded builds always return one. Schedulers may
 /// reduce this count further to fit useful work.
 size_t databaseMaintenanceThreads() noexcept;
+
+/// Validate and convert the native owned-memory budget to bytes.
+/// @throws std::invalid_argument if the budget is below the native minimum
+///     or cannot be represented within the platform's address space.
+uint64_t rapfiDBMemoryBudgetBytes(uint64_t memoryMiB);
 
 enum class DatabaseOpenMode { CreateIfMissing, ExistingOnly };
 

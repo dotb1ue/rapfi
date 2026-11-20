@@ -20,6 +20,10 @@
 
 #include "../core/iohelper.h"
 #include "../core/utils.h"
+#include "dbwal.h"
+#include "dbwriterlock.h"
+#include "nativemanifest.h"
+#include "rapfidbstorage.h"
 #include "yxdbstorage.h"
 
 #include <algorithm>
@@ -40,7 +44,8 @@ namespace fs = std::filesystem;
 
 fs::path databasePath(const DatabaseConfig &cfg, const std::string &utf8URL = "")
 {
-    return fs::u8path(utf8URL.empty() ? cfg.url : utf8URL);
+    auto path = fs::u8path(utf8URL.empty() ? cfg.url : utf8URL);
+    return cfg.type == "rapfidb" ? RapfiDBStorage::manifestPathFor(std::move(path)) : path;
 }
 
 bool sameResolvedPath(const fs::path &left, const fs::path &right)
@@ -108,6 +113,20 @@ size_t databaseMaintenanceThreads() noexcept
 #endif
 }
 
+uint64_t rapfiDBMemoryBudgetBytes(uint64_t memoryMiB)
+{
+    constexpr uint64_t MiB = 1024 * 1024;
+    constexpr uint64_t Minimum = RapfiDBStorageOptions::MinimumMemoryBudgetBytes;
+    constexpr uint64_t Maximum = std::numeric_limits<size_t>::max();
+    if (memoryMiB > Maximum / MiB)
+        throw std::invalid_argument("rapfidb memory_mib exceeds the platform address-space limit");
+    const uint64_t bytes = memoryMiB * MiB;
+    if (bytes < Minimum)
+        throw std::invalid_argument("rapfidb memory_mib must be at least "
+                                    + std::to_string((Minimum + MiB - 1) / MiB));
+    return bytes;
+}
+
 void requireDatabaseExportPath(const DatabaseConfig &cfg, const fs::path &output)
 {
     const auto book        = fs::absolute(databasePath(cfg));
@@ -128,19 +147,45 @@ void requireDatabaseExportPath(const DatabaseConfig &cfg, const fs::path &output
     check(book);
     check(fs::path(book).concat(".tmp"));
     check(fs::path(book).concat(".replace.bak"));
-    const auto parent = book.parent_path();
-    const auto resolvedParent = fs::weakly_canonical(parent);
-    for (const auto &path : {normalized, destination}) {
-        if (isYXDBBackupName(book, path.filename())
-            && (sameResolvedPath(path.parent_path(), resolvedParent)
-                || equivalentExisting(path.parent_path(), parent)))
-            reject();
+    if (cfg.type == "rapfidb") {
+        const auto wal   = NativeManifest::walPath(book);
+        const auto parts = NativeManifest::partsPath(book);
+        check(wal);
+        check(DBWAL::checkpointTemporaryPath(wal));
+        check(DBWAL::checkpointBackupPath(wal));
+        check(DBWriterLock::lockPathFor(book));
+        check(NativeManifest::temporaryPath(book));
+        check(NativeManifest::backupPath(book));
+        check(parts);
+        const auto resolvedParts = fs::weakly_canonical(parts);
+        for (const auto &path : {normalized, destination}) {
+            for (auto parent = path.parent_path(); parent != parent.parent_path();
+                 parent = parent.parent_path()) {
+                if (sameResolvedPath(parent, resolvedParts) || equivalentExisting(parent, parts))
+                    reject();
+            }
+        }
+        if (fs::exists(output) && fs::is_directory(parts)) {
+            for (const auto &entry : fs::directory_iterator(parts))
+                if (equivalentExisting(output, entry.path()))
+                    reject();
+        }
     }
-    if (fs::exists(output) && fs::is_directory(parent)) {
-        for (const auto &entry : fs::directory_iterator(parent))
-            if (isYXDBBackupName(book, entry.path().filename())
-                && equivalentExisting(output, entry.path()))
+    else {
+        const auto parent = book.parent_path();
+        const auto resolvedParent = fs::weakly_canonical(parent);
+        for (const auto &path : {normalized, destination}) {
+            if (isYXDBBackupName(book, path.filename())
+                && (sameResolvedPath(path.parent_path(), resolvedParent)
+                    || equivalentExisting(path.parent_path(), parent)))
                 reject();
+        }
+        if (fs::exists(output) && fs::is_directory(parent)) {
+            for (const auto &entry : fs::directory_iterator(parent))
+                if (isYXDBBackupName(book, entry.path().filename())
+                    && equivalentExisting(output, entry.path()))
+                    reject();
+        }
     }
 }
 
@@ -150,7 +195,8 @@ std::unique_ptr<DBStorage> openDBStorage(const DatabaseConfig &cfg,
 {
     auto dbPath = databasePath(cfg, utf8URL);
     if (mode == DatabaseOpenMode::ExistingOnly) {
-        const auto backup = fs::path(dbPath).concat(".replace.bak");
+        const auto backup = cfg.type == "rapfidb" ? NativeManifest::backupPath(dbPath)
+                                                  : fs::path(dbPath).concat(".replace.bak");
         if (dbPath.empty() || (!fs::exists(dbPath) && !fs::exists(backup)))
             throw DBStorageError("merge source does not exist: " + pathToConsoleString(dbPath));
     }
@@ -161,6 +207,11 @@ std::unique_ptr<DBStorage> openDBStorage(const DatabaseConfig &cfg,
                                              cfg.yixindb.numBackupsOnSave,
                                              cfg.yixindb.ignoreCorrupted,
                                              cfg.yixindb.compressionLevel);
+    }
+    if (cfg.type == "rapfidb") {
+        RapfiDBStorageOptions options;
+        options.memoryBudgetBytes = rapfiDBMemoryBudgetBytes(cfg.rapfidb.memoryMiB);
+        return std::make_unique<RapfiDBStorage>(std::move(dbPath), options);
     }
     throw std::invalid_argument("unknown database type " + cfg.type);
 }

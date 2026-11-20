@@ -186,6 +186,7 @@ set(CORE_SOURCES
     database/nativemanifest.cpp
     database/nativerun.cpp
     database/randomaccessfile.cpp
+    database/rapfidbstorage.cpp
     database/renlib.cpp
     database/yxdbcompressor.cpp
     database/yxdbformat.cpp
@@ -281,6 +282,7 @@ set(HEADERS
     database/nativemanifest.h
     database/nativerun.h
     database/randomaccessfile.h
+    database/rapfidbstorage.h
     database/renlib.h
     database/yxdbcompressor.h
     database/yxdbformat.h
