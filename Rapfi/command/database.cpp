@@ -22,6 +22,7 @@
 #include "../database/dbconfig.h"
 #include "../database/dbstorage.h"
 #include "../database/dbutils.h"
+#include "../database/rapfidbstorage.h"
 #include "../game/board.h"
 #include "argutils.h"
 #include "command.h"
@@ -50,6 +51,31 @@ int parseDBInteger(std::string_view text, int min, int max, const char *field)
         || value < min || value > max)
         throw std::invalid_argument(std::string("invalid ") + field);
     return value;
+}
+
+uint64_t parseRapfiDBMemoryMiB(std::string_view text)
+{
+    uint64_t memoryMiB = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), memoryMiB);
+    if (text.empty() || result.ec != std::errc {} || result.ptr != text.data() + text.size())
+        throw std::invalid_argument("rapfidb-memory-mib must be a nonnegative integer");
+    (void)rapfiDBMemoryBudgetBytes(memoryMiB);
+    return memoryMiB;
+}
+
+bool checkDBStorageStatus(const DBStorage &storage, const char *operation)
+{
+    if (storage.hasError()) {
+        ERRORL(operation << " failed: database storage has a latched error");
+        return false;
+    }
+    return true;
+}
+
+void printDBMutationResult(const DBStorage &storage, const char *operation)
+{
+    if (checkDBStorageStatus(storage, operation))
+        std::cout << "OK" << std::endl;
 }
 
 BranchScope commandBranchScope(const std::string &command, const char *passCommand)
@@ -104,8 +130,11 @@ auto makeDBCreationOptions(std::string headline)
     options.add_options()                                       //
         ("url", "Database URL", cxxopts::value<std::string>())  //
         ("type",
-         "Database type",
+         "Database type (yixindb or rapfidb)",
          cxxopts::value<std::string>()->default_value("yixindb"))  //
+        ("rapfidb-memory-mib",
+         "RapfiDB - native owned-memory budget in MiB",
+         cxxopts::value<std::string>()->default_value("512"))  //
         ("yixindb-compressed-save",
          "YixinDB - compressed save",
          cxxopts::value<bool>()->default_value("true"))  //
@@ -141,6 +170,9 @@ std::unique_ptr<DBStorage> openDBStorageFromArgs(
     cfg.yixindb.saveOnClose      = args["yixindb-save-on-close"].as<bool>();
     cfg.yixindb.numBackupsOnSave = args["yixindb-backup-on-save"].as<bool>();
     cfg.yixindb.ignoreCorrupted  = args["yixindb-ignore-corrupted"].as<bool>();
+    if (cfg.type == "rapfidb")
+        cfg.rapfidb.memoryMiB =
+            parseRapfiDBMemoryMiB(args["rapfidb-memory-mib"].as<std::string>());
 
     auto dbStorage = openDBStorage(cfg, "", mode);
     if (dbStorage->size() > 0)
@@ -388,15 +420,21 @@ DBRecord parseDBRecord(std::istream &is, const DBRecord &defaultRecordValue)
     return record;
 }
 
-void setRecordFromInput(DBStorage &storage, const DBKey &key, std::istream &input)
+void setRecordFromInput(DBStorage &storage, const DBKey &key, std::istream &input,
+                        const char *operation)
 {
     try {
         DBRecord defaultRecord;
-        if (!storage.get(key, defaultRecord))
+        const bool found = storage.get(key, defaultRecord);
+        if (!checkDBStorageStatus(storage, operation)) {
+            discardDBRecordInput(input);
+            return;
+        }
+        if (!found)
             defaultRecord = {};
         DBRecord record = parseDBRecord(input, defaultRecord);
         storage.set(key, record, RECORD_MASK_ALL);
-        std::cout << "OK" << std::endl;
+        printDBMutationResult(storage, operation);
     }
     catch (const std::exception &e) {
         ERRORL("Invalid record: " << e.what());
@@ -406,7 +444,10 @@ void setRecordFromInput(DBStorage &storage, const DBKey &key, std::istream &inpu
 void printDBQuery(std::ostream &os, DBStorage &dbStorage, const DBKey &dbKey)
 {
     DBRecord dbRecord;
-    if (dbStorage.get(dbKey, dbRecord)) {
+    const bool found = dbStorage.get(dbKey, dbRecord);
+    if (!checkDBStorageStatus(dbStorage, "Database query"))
+        return;
+    if (found) {
         os << "label ";
         if (dbRecord.isNull())
             os << "(null)";
@@ -553,12 +594,12 @@ void Command::database(int argc, char *argv[])
         }
         else if (cmd == "BOARDSET") {
             DBKey dbKey = constructDBKey(*board, rule);
-            setRecordFromInput(*dbStorage, dbKey, is);
+            setRecordFromInput(*dbStorage, dbKey, is, cmd.c_str());
         }
         else if (cmd == "BOARDDEL") {
             DBKey dbKey = constructDBKey(*board, rule);
             dbStorage->del(dbKey);
-            std::cout << "OK" << std::endl;
+            printDBMutationResult(*dbStorage, cmd.c_str());
         }
         else if (cmd == "KEYGET" || cmd == "KEYSET" || cmd == "KEYDEL") {
             try {
@@ -577,10 +618,10 @@ void Command::database(int argc, char *argv[])
                 if (cmd == "KEYGET")
                     printDBQuery(std::cout, *dbStorage, dbKey);
                 else if (cmd == "KEYSET")
-                    setRecordFromInput(*dbStorage, dbKey, is);
+                    setRecordFromInput(*dbStorage, dbKey, is, cmd.c_str());
                 else {
                     dbStorage->del(dbKey);
-                    std::cout << "OK" << std::endl;
+                    printDBMutationResult(*dbStorage, cmd.c_str());
                 }
             }
             catch (const std::exception &e) {
@@ -594,7 +635,16 @@ void Command::database(int argc, char *argv[])
         }
         else if (cmd == "DBFLUSH") {
             if (dbStorage->flush())
-                std::cout << "OK" << std::endl;
+                printDBMutationResult(*dbStorage, cmd.c_str());
+        }
+        else if (cmd == "DBCOMPACT") {
+            auto *native = dynamic_cast<RapfiDBStorage *>(dbStorage.get());
+            if (!native)
+                ERRORL("DBCOMPACT requires database type rapfidb");
+            else if (native->compact())
+                printDBMutationResult(*dbStorage, cmd.c_str());
+            else
+                ERRORL("DBCOMPACT failed for rapfidb");
         }
         else if (cmd == "DBTOCSV") {
             std::string csvPath;
@@ -651,6 +701,8 @@ void Command::database(int argc, char *argv[])
                     DBClient dbClient(*dbStorage, RECORD_MASK_ALL);
                     dbClient.delChildren(*board, rule, deleteFilter, scope);
                 }
+                if (!checkDBStorageStatus(*dbStorage, cmd.c_str()))
+                    continue;
                 size_t sizeAfterDelete = dbStorage->size();
                 auto   endTime         = now();
                 MESSAGEL("Done deleting " << (sizeBeforeDelete - sizeAfterDelete)

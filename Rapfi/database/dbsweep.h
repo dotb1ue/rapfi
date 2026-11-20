@@ -30,13 +30,12 @@ namespace Database {
 /// section once in ascending key order and match each entry against the branch
 /// root with a per-color stone-superset test over its 8 symmetry images.
 ///
-/// Semantics relative to the legacy board walk (decision D2): a descendant is
-/// any stored key whose stone sets are per-color supersets of a root image,
-/// which has strictly more stones, and whose stone counts and side to move are
+/// A descendant is any stored key whose stone sets are per-color supersets of a
+/// root image, which has strictly more stones, and whose stone counts and side to move are
 /// consistent with strict alternation from the root. This no-pass predicate
 /// depends on the resulting key, not the history or number of pass moves.
 /// Keys failing the predicate are retained.
-/// Unlike the walk, the unfiltered sweep does reach descendants whose
+/// The unfiltered sweep also reaches descendants whose
 /// connecting intermediate positions are absent from the storage (orphans and
 /// the subtrees below them, deleted unless a surviving parent shields them).
 /// These are the default StrictAlternation semantics. IncludePass instead
@@ -60,38 +59,34 @@ namespace Database {
 /// With the default StrictAlternation scope and no filter, a descendant survives
 /// when `checkParentLiveness` is set
 /// and it still has a stored parent key that is neither deleted nor the branch
-/// root itself -- the same transposition guard as the legacy walk's
-/// isKeyReferenced. A stored key with identical stone bytes and the opposite
+/// root itself. A stored key with identical stone bytes and the opposite
 /// side to move also conservatively protects the descendant as a pass parent.
 /// Such a key is an external survivor, never a descendant-selection or
 /// reachability edge. Disabling parent liveness disables this protection too.
 ///
-/// With StrictAlternation and a filter, the sweep computes the fixpoint of the legacy
-/// walk's DelType semantics for stone-removal edges as a ply-ordered DAG dynamic
-/// program, with the additional pass-parent protection described above.
+/// With StrictAlternation and a filter, the sweep evaluates the filter's DelType
+/// verdicts over stone-removal edges as a ply-ordered DAG dynamic program, with
+/// the additional pass-parent protection described above.
 /// Reachability follows stored one-stone chains from the root:
 ///   - The filter is consulted for entries entered from the root or from a
 ///     NoDeleteRecursive-kept entry; such a "kept gateway" never counts as the
-///     surviving parent of its own children (the walk's thisKey exclusion).
+///     surviving parent of its own children.
 ///   - A DeleteRecursive verdict deletes the entry unless another stored,
 ///     not-deleted parent shields it; below a deleted entry the filter is
 ///     dropped and descendants cascade away unless any stored parent survives.
-///     A cascade deletion overrides the filter verdict, matching the sticky
-///     deletions of the walk.
+///     A cascade deletion overrides the filter verdict.
 ///   - A NoDelete verdict keeps the entry and stops descent through it (the
 ///     umbrella is path-local: transposed descendants may still be reached and
 ///     deleted through other stored chains).
 /// In filtered mode connectivity is required, so unlike the unfiltered sweep
-/// orphans are retained, and so are stored keys the board walk can never probe
-/// (keys with repeated coordinates or not in canonical form). Parent liveness
-/// is inherent to these semantics; `checkParentLiveness` is ignored when a filter
-/// is present. A stored pass parent counts as an ordinary external survivor;
-/// it cannot establish connectivity or carry the filter to another entry.
-/// Without the additional pass-parent protection, the fixpoint selects
-/// deletion where the multithreaded walk was visit-order-dependent (a filter
-/// check racing a transposition parent's deletion), reaching the deletions of
-/// repeated walks. Pass-parent protection can retain additional entries and
-/// their descendants.
+/// orphans are retained, and so are stored keys no stone-placing traversal from
+/// the root can probe (keys with repeated coordinates or not in canonical form).
+/// Parent liveness is inherent to these semantics; `checkParentLiveness` is
+/// ignored when a filter is present. A stored pass parent counts as an ordinary
+/// external survivor; it cannot establish connectivity or carry the filter to
+/// another entry.
+/// The result is the fixpoint of these rules and does not depend on visit order.
+/// Pass-parent protection can retain additional entries and their descendants.
 ///
 /// With IncludePass and no filter, same-stone candidate twins form one
 /// component and do not protect each other; an outside surviving ordinary
@@ -135,11 +130,13 @@ sweepDeleteChildren(DBStorage                                          &storage,
 
 /// Copy all stored descendants of the branch root from src into dst, in
 /// ascending key order (sorted bulk insertion into dst). Records already
-/// present in dst are kept as-is, matching the legacy branch copy. There is no
-/// liveness filtering: every descendant is copied. The root itself is not
+/// present in dst are kept as-is. There is no liveness filtering: every
+/// descendant is copied. The root itself is not
 /// copied (the split's path-to-root copy handles it).
 /// Source and destination must be different storage instances. The caller
 /// must exclude other destination mutations until the copy completes.
+/// Also exclude source/destination aliases, reciprocal copies and reverse
+/// lock dependencies; the source may stay read-locked during a native copy.
 /// Parallel source workers copy all borrowed key/payload bytes into bounded
 /// owning queues; the caller applies destination writes in ascending key order.
 /// @return The number of records written into dst.

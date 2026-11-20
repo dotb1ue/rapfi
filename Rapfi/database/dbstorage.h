@@ -308,6 +308,10 @@ public:
     /// Return the number of entries in the database.
     virtual size_t size() noexcept = 0;
 
+    /// Whether the backend has latched an operation failure. Tooling must check
+    /// this before treating a failed read or short scan as missing records.
+    virtual bool hasError() const noexcept { return false; }
+
     /// Cursor is an opaque token indicating the current scan position. A
     /// default-constructed cursor starts from the beginning; a cursor returned
     /// by scan() resumes after the last entry of the previous batch, and
@@ -467,6 +471,20 @@ public:
 
     using KeyPredicate = std::function<bool(const DBKeyView &)>;
 
+    /// Optionally populate an empty destination from a distinct source range.
+    /// An empty predicate selects every key; otherwise it must be pure,
+    /// replayable, and must not reenter either storage or retain borrowed keys.
+    /// The caller must exclude source/destination aliases, reciprocal operations,
+    /// and reverse lock dependencies. Source reads may stay locked while copying.
+    /// A decline publishes nothing; ordinary sorted population remains available.
+    /// Publication, exception and count guarantees match tryPopulateEmptySorted().
+    virtual std::optional<size_t>
+    tryPopulateEmptyFrom(DBStorage & /*source*/, const ScanRange & /*range*/,
+                         const KeyPredicate & /*select*/ = {})
+    {
+        return std::nullopt;
+    }
+
     /// Optionally merge strictly ascending keys into the destination, preserving
     /// every existing destination key representation and full record on conflicts.
     /// The producer has the same borrowed-view, stop and reentry contract as
@@ -502,6 +520,31 @@ public:
     tryMergeSorted(const SortedRecordProducer & /*produce*/,
                    const SortedRecordConflictResolver & /*resolve*/,
                    const SortedMergeOptions & /*options*/)
+    {
+        return std::nullopt;
+    }
+
+    /// Optionally remove every visible key in the half-open comparator range.
+    /// A value is the exact published count, equal to expectedCount. Unsupported,
+    /// ineligible, stale or count-mismatched requests decline without deletion.
+    /// Construction/publication errors throw; callers must not retry after an
+    /// exception because the new state may already be authoritative.
+    virtual std::optional<size_t>
+    tryDeleteRange(const ScanRange & /*range*/, size_t /*expectedCount*/)
+    {
+        return std::nullopt;
+    }
+
+    /// Optionally remove a range only when every visible key passes allMatch.
+    /// The predicate may run concurrently, more than once per key, and in
+    /// unspecified order. It must be thread-safe, pure, non-reentrant, and must
+    /// not retain borrowed keys. The caller must exclude mutations for the full
+    /// operation. Returns the exact deleted count, including zero for an empty
+    /// range without publication. A nonmatch declines before any deletion.
+    /// Unsupported, ineligible and stale requests also decline; construction
+    /// and publication exceptions have the same no-retry contract as above.
+    virtual std::optional<size_t>
+    tryDeleteRangeIfAll(const ScanRange & /*range*/, const KeyPredicate & /*allMatch*/)
     {
         return std::nullopt;
     }
@@ -544,5 +587,11 @@ public:
                          + (message.empty() ? std::string {} : " (" + message + ")"))
     {}
 };
+
+inline void requireHealthy(const DBStorage &storage)
+{
+    if (storage.hasError())
+        throw DBStorageError("Database storage operation failed");
+}
 
 }  // namespace Database

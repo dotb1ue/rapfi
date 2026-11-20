@@ -156,8 +156,9 @@ void readValueModel(const cpptoml::table &t, SetterType setter);
 /// during parse. Binary model loads publish only after the whole file validates;
 /// an inline TOML model can still leave partial changes on a parse failure.
 /// @param configStream A input stream that contains a config file.
+/// @param attachDatabase Whether to attach the configured default database.
 /// @return Returns true if loading succeeded, otherwise returns false.
-bool Config::loadConfig(std::istream &configStream)
+bool Config::loadConfig(std::istream &configStream, bool attachDatabase)
 {
     if (!configStream || configStream.peek() == std::istream::traits_type::eof()) {
         ERRORL("Failed to load config: config stream is unreadable or empty");
@@ -212,11 +213,11 @@ bool Config::loadConfig(std::istream &configStream)
     if (pending.applyTTSize)
         Search::Engine.searcher()->setMemoryLimit(GeneralCfg.defaultTTSizeKB);
     // Detach (and thereby flush) any previous database before creating the
-    // new storage: YXDBStorage reads the file on construction, and dirty
+    // new storage: the backend reads its files on construction, and dirty
     // thread DBClients write back into the old storage only when it detaches,
     // so a same-path reload must not open the file ahead of that flush.
     Search::Engine.setupDatabase(nullptr);
-    if (pending.attachDatabase)
+    if (attachDatabase && pending.attachDatabase)
         Search::Engine.setupDatabase(Database::createDBStorage(Database::DatabaseCfg));
     Search::Engine.setupEvaluator(std::move(pending.evaluatorMaker));
     if (!pending.evaluatorName.empty())
@@ -627,6 +628,23 @@ void Config::readDatabase(const cpptoml::table &t, PendingConfig &pending)
             cfg.yixindb.ignoreCorrupted =
                 args->get_as<bool>("ignore_corrupted").value_or(cfg.yixindb.ignoreCorrupted);
         }
+        cfg.factoryEnabled = true;
+    }
+    else if (cfg.type == "rapfidb") {
+        if (cfg.url.empty())
+            cfg.url = "rapfi.rdb";
+
+        cfg.rapfidb = {};
+        if (auto args = t.get_table("rapfidb")) {
+            if (args->contains("memory_mib")) {
+                auto memoryMiB = args->get_as<int64_t>("memory_mib");
+                if (!memoryMiB || *memoryMiB < 0)
+                    throw std::runtime_error(
+                        "database.rapfidb.memory_mib must be a nonnegative integer");
+                cfg.rapfidb.memoryMiB = static_cast<uint64_t>(*memoryMiB);
+            }
+        }
+        (void)::Database::rapfiDBMemoryBudgetBytes(cfg.rapfidb.memoryMiB);
         cfg.factoryEnabled = true;
     }
     else if (!cfg.type.empty()) {

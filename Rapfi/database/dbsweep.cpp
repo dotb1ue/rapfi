@@ -18,8 +18,8 @@
 
 #include "dbsweep.h"
 
-#include "dbclient.h"
 #include "dbconfig.h"
+#include "rapfidbstorage.h"
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +43,12 @@
 namespace {
 
 using namespace Database;
+
+DBKeyView passTwin(DBKeyView key)
+{
+    key.sideToMove = ~key.sideToMove;
+    return key;
+}
 
 size_t boundWorkerCount(size_t requested)
 {
@@ -75,14 +81,7 @@ public:
 #endif
     }
 
-    size_t limit() const
-    {
-#if defined(MULTI_THREADING) && !defined(__EMSCRIPTEN__)
-        return maxWorkers;
-#else
-        return 1;
-#endif
-    }
+    size_t limit() const { return maxWorkers; }
 
     void run(size_t                                     count,
              size_t                                     chunkSize,
@@ -322,17 +321,20 @@ private:
 std::vector<DBStorage::ScanRange>
 planScanRanges(DBStorage &storage, const DBKey &startKey, const DBKey &endKey, size_t workerLimit)
 {
+    requireHealthy(storage);
     constexpr size_t MinEntriesPerRange = 8192;
     const size_t     maxRanges          = workerLimit <= std::numeric_limits<size_t>::max() / 4
                                               ? workerLimit * 4
                                               : std::numeric_limits<size_t>::max();
     auto             ranges             = storage.partitionScanRange(startKey, &endKey, 1);
+    requireHealthy(storage);
     size_t           work               = 0;
     for (const auto &range : ranges)
         work += std::min(std::numeric_limits<size_t>::max() - work, range.estimatedEntries);
     size_t desired = std::min(maxRanges, std::max(size_t(1), work / MinEntriesPerRange));
     if (desired > 1)
         ranges = storage.partitionScanRange(startKey, &endKey, desired);
+    requireHealthy(storage);
     return ranges;
 }
 
@@ -342,6 +344,7 @@ bool hasSparseBranchSample(DBStorage                               &storage,
                            const BranchMatcher                     &matcher,
                            const std::vector<DBStorage::ScanRange> &ranges)
 {
+    requireHealthy(storage);
     const size_t count   = std::min(size_t(4), ranges.size());
     size_t       sampled = 0, matches = 0;
     for (size_t i = 0; i < count; i++) {
@@ -359,25 +362,17 @@ bool hasSparseBranchSample(DBStorage                               &storage,
                 return ++seen >= 256 ? DBStorage::ScanAction::Stop : DBStorage::ScanAction::Skip;
             },
             [](const DBKeyView &, const DBRecord &) { return true; });
+        requireHealthy(storage);
     }
     // Empty sampled ranges do not prove that unsampled ranges are empty.
     return sampled && matches * 8 < sampled;
 }
 
-#if defined(MULTI_THREADING) && !defined(__EMSCRIPTEN__)
-bool useParallelCopy(DBStorage                               &storage,
-                     const BranchMatcher                     &matcher,
-                     const std::vector<DBStorage::ScanRange> &ranges)
-{
-    return hasSparseBranchSample(storage, matcher, ranges);
-}
-#endif
-
 /// Matched descendants, stored compactly (all stones in one shared arena):
 /// a branch can hold millions of keys and full DBKeys would cost ~1 KB each.
 /// The label/value/depthbound fields feed the delete filter of a filtered
-/// sweep (the walk read the same fields with RECORD_MASK_LVDB); the scan
-/// visitor must not call back into the storage, so they are captured here.
+/// sweep; the scan visitor must not call back into the storage, so they are
+/// captured here.
 struct CandidateList
 {
     struct Candidate
@@ -474,13 +469,7 @@ public:
             return;
         }
         if (havePreviousBlack) {
-            DBKeyView twin {previousBlack.rule,
-                            previousBlack.boardWidth,
-                            previousBlack.boardHeight,
-                            WHITE,
-                            previousBlack.numBlackStones,
-                            previousBlack.numWhiteStones,
-                            previousBlack.stones};
+            DBKeyView twin = passTwin(keyView(previousBlack));
             if (databaseKeyCompare(twin, key) == 0) {
                 currentHasPassParent = true;
                 if (previousBlackCandidate != NoCandidate)
@@ -496,6 +485,7 @@ public:
     /// outside this range. Call after every source scan has released its lock.
     void resolveBoundaries(DBStorage &storage, CandidateList &list) const
     {
+        requireHealthy(storage);
         if (!enabled
             || (firstWhiteCandidate == NoCandidate && lastBlackCandidate == NoCandidate))
             return;
@@ -509,6 +499,7 @@ public:
                     list.candidates[index].hasPassParent = true;
             }
         });
+        requireHealthy(storage);
     }
 
 private:
@@ -719,6 +710,7 @@ CandidateLayer collectDescendantsAtCount(DBStorage           &storage,
                                          bool                 trackPassParents,
                                          bool                 requireProbeableFields = false)
 {
+    requireHealthy(storage);
     CandidateLayer layer;
     auto select = [&](CandidateList     &selected,
                       PassParentTracker &passParents,
@@ -774,6 +766,7 @@ CandidateLayer collectDescendantsAtCount(DBStorage           &storage,
         scan(start, list, passParents, error);
         if (error)
             std::rethrow_exception(error);
+        requireHealthy(storage);
         passParents.resolveBoundaries(storage, list);
     };
     if (workers.limit() == 1) {
@@ -812,6 +805,7 @@ CandidateLayer collectDescendantsAtCount(DBStorage           &storage,
     for (const auto &error : errors)
         if (error)
             std::rethrow_exception(error);
+    requireHealthy(storage);
 
     // All scan callbacks and source reader locks have finished before the
     // boundary probes, further parent lookups, or ordered storage mutations.
@@ -841,6 +835,7 @@ std::optional<SparseDeletePlan> collectSparseDescendants(DBStorage           &st
                                                          SweepWorkers        &workers,
                                                          bool                 trackPassParents)
 {
+    requireHealthy(storage);
     constexpr size_t MaxCandidates = 65536;
     constexpr size_t MaxStoneBytes = 16 * 1024 * 1024;
     const int        maxCount      = rootKey.boardWidth * rootKey.boardHeight;
@@ -909,6 +904,7 @@ std::optional<SparseDeletePlan> collectSparseDescendants(DBStorage           &st
     for (const auto &error : errors)
         if (error)
             std::rethrow_exception(error);
+    requireHealthy(storage);
     if (stopped.load(std::memory_order_relaxed))
         return std::nullopt;
 
@@ -935,6 +931,7 @@ std::optional<std::vector<uint8_t>> planSparseDeletions(DBStorage           &sto
                                                         const DBKey         &rootKey,
                                                         SweepWorkers        &workers)
 {
+    requireHealthy(storage);
     constexpr size_t MaxParentEdges = 262144;
     struct KeyHash
     {
@@ -979,14 +976,8 @@ std::optional<std::vector<uint8_t>> planSparseDeletions(DBStorage           &sto
                         return true;
                     if (databaseKeyCompare(parent, rootKey) == 0)
                         return false;
-                    DBKeyView view {parent.rule,
-                                    parent.boardWidth,
-                                    parent.boardHeight,
-                                    parent.sideToMove,
-                                    parent.numBlackStones,
-                                    parent.numWhiteStones,
-                                    parent.stones};
-                    if (auto found = candidateIndex.find(view); found != candidateIndex.end()) {
+                    if (auto found = candidateIndex.find(keyView(parent));
+                        found != candidateIndex.end()) {
                         // Repeated canonical parents may repeat an edge;
                         // the shared cap also bounds those foreign keys.
                         if (edges.fetch_add(1, std::memory_order_relaxed) >= MaxParentEdges) {
@@ -1005,6 +996,7 @@ std::optional<std::vector<uint8_t>> planSparseDeletions(DBStorage           &sto
             }
         });
     });
+    requireHealthy(storage);
     if (declined.load(std::memory_order_relaxed))
         return std::nullopt;
 
@@ -1035,16 +1027,14 @@ enum class EntryFate : uint8_t {
     Deleted,
     /// Kept by a NoDeleteRecursive verdict (filtered sweeps only). The filter
     /// keeps applying to children reached through this entry, and the entry
-    /// does not count as the surviving parent of those children -- the same
-    /// exclusion the legacy walk gave its recursion anchor (thisKey).
+    /// does not count as the surviving parent of those children.
     KeptRecursive,
 };
 
 /// Whether a stored key is one the board walk could ever probe: probe keys are
 /// built by constructDBKey, so their coordinates are unique, their per-color
 /// blocks are sorted, and the key is the smallest among its symmetry images.
-/// Stored keys not in this form (e.g. artifacts of the pass-sentinel load bug)
-/// are invisible to the walk.
+/// Stored keys not in this form are invisible to the walk.
 bool isCanonicalKey(const DBKey &key)
 {
     if (!std::is_sorted(key.blackStonesBegin(), key.blackStonesEnd())
@@ -1115,6 +1105,54 @@ private:
     std::unordered_map<std::string, EntryFate> previous, current;
 };
 
+enum class DeleteFatePolicy { None, OnShortfall };
+
+class DeleteBatch
+{
+public:
+    DeleteBatch(DBStorage       &storage,
+                size_t          &numDeleted,
+                PlyFateMap      &fates,
+                DeleteFatePolicy fatePolicy)
+        : storage(storage)
+        , numDeleted(numDeleted)
+        , fates(fates)
+        , fatePolicy(fatePolicy)
+    {
+        keys.reserve(FlushThreshold);
+    }
+
+    template <typename Key>
+    void add(const Key &key)
+    {
+        keys.emplace_back(key);
+        if (keys.size() >= FlushThreshold)
+            flush();
+    }
+
+    void flush()
+    {
+        if (keys.empty())
+            return;
+        requireHealthy(storage);
+        size_t removed = storage.delBatch(keys.data(), keys.size());
+        requireHealthy(storage);
+        numDeleted += removed;
+        if (fatePolicy == DeleteFatePolicy::OnShortfall && removed != keys.size())
+            for (const DBKey &key : keys)
+                fates.record(key, EntryFate::Deleted);
+        keys.clear();
+    }
+
+private:
+    static constexpr size_t FlushThreshold = 1024;
+    DBStorage         &storage;
+    size_t            &numDeleted;
+    PlyFateMap        &fates;
+    DeleteFatePolicy   fatePolicy;
+    std::vector<DBKey> keys;
+};
+
 /// PASS edges connect only same-stone, same-split opposite-side twins. Settle
 /// each such component together after the preceding stone-count layer is final.
 size_t deletePassInclusiveChildren(DBStorage &storage,
@@ -1129,19 +1167,7 @@ size_t deletePassInclusiveChildren(DBStorage &storage,
     int           previousCount = rootCount - 1;
     size_t        numDeleted    = 0;
 
-    constexpr size_t   FlushThreshold = 1024;
-    std::vector<DBKey> pendingDeletes;
-    pendingDeletes.reserve(FlushThreshold);
-    auto flushPending = [&]() {
-        if (pendingDeletes.empty())
-            return;
-        size_t removed = storage.delBatch(pendingDeletes.data(), pendingDeletes.size());
-        numDeleted += removed;
-        if (removed != pendingDeletes.size())
-            for (const DBKey &key : pendingDeletes)
-                fates.record(key, EntryFate::Deleted);
-        pendingDeletes.clear();
-    };
+    DeleteBatch pendingDeletes(storage, numDeleted, fates, DeleteFatePolicy::OnShortfall);
 
     for (int stoneCount = rootCount; stoneCount <= maxCount; stoneCount++) {
         CandidateLayer layer = collectDescendantsAtCount(storage,
@@ -1159,8 +1185,7 @@ size_t deletePassInclusiveChildren(DBStorage &storage,
             componentStarts.reserve(layer.size() + 1);
             for (size_t i = 0; i < layer.size();) {
                 componentStarts.push_back(i);
-                DBKeyView twin  = layer.at(i).view();
-                twin.sideToMove = ~twin.sideToMove;
+                DBKeyView twin = passTwin(layer.at(i).view());
                 bool paired = i + 1 < layer.size()
                               && databaseKeyCompare(twin, layer.at(i + 1).view()) == 0;
                 i += paired ? 2 : 1;
@@ -1175,8 +1200,7 @@ size_t deletePassInclusiveChildren(DBStorage &storage,
                         for (size_t i = first; i < last && !protectedByParent; i++) {
                             auto entry = layer.at(i);
                             if (last - first == 1 && entry.candidate.hasPassParent) {
-                                DBKeyView twin  = entry.view();
-                                twin.sideToMove = ~twin.sideToMove;
+                                DBKeyView twin = passTwin(entry.view());
                                 protectedByParent = databaseKeyCompare(twin, rootKey) != 0;
                             }
                             if (protectedByParent)
@@ -1200,6 +1224,7 @@ size_t deletePassInclusiveChildren(DBStorage &storage,
                 });
             });
         }
+        requireHealthy(storage);
 
         // No component decisions depend on mutation order within this layer.
         layer.forEachRange(0,
@@ -1211,12 +1236,10 @@ size_t deletePassInclusiveChildren(DBStorage &storage,
                                for (size_t i = localBegin; i < localEnd; i++) {
                                    if (!deleted[layerOffset + i - localBegin])
                                        continue;
-                                   pendingDeletes.emplace_back(list.view(list.candidates[i]));
-                                   if (pendingDeletes.size() >= FlushThreshold)
-                                       flushPending();
+                                   pendingDeletes.add(list.view(list.candidates[i]));
                                }
                            });
-        flushPending();
+        pendingDeletes.flush();
     }
     return numDeleted;
 }
@@ -1266,16 +1289,8 @@ size_t deleteFilteredPassInclusiveChildren(
     int           previousCount = rootCount - 1;
     size_t        numDeleted = 0, fatesThisGroup = 0;
 
-    constexpr size_t         FlushThreshold = 1024;
-    std::vector<DBKey>       pendingDeletes;
+    DeleteBatch pendingDeletes(storage, numDeleted, fates, DeleteFatePolicy::None);
     std::vector<std::string> seenParents;
-    pendingDeletes.reserve(FlushThreshold);
-    auto flushPending = [&]() {
-        if (!pendingDeletes.empty()) {
-            numDeleted += storage.delBatch(pendingDeletes.data(), pendingDeletes.size());
-            pendingDeletes.clear();
-        }
-    };
 
     for (int stoneCount = rootCount; stoneCount <= maxCount; stoneCount++) {
         // The virtual root also reaches ordinary children directly, even when
@@ -1296,8 +1311,7 @@ size_t deleteFilteredPassInclusiveChildren(
         fatesThisGroup = 0;
 
         for (size_t first = 0; first < layer.size();) {
-            DBKeyView twin  = layer.at(first).view();
-            twin.sideToMove = ~twin.sideToMove;
+            DBKeyView twin = passTwin(layer.at(first).view());
             const size_t count =
                 first + 1 < layer.size()
                         && databaseKeyCompare(twin, layer.at(first + 1).view()) == 0
@@ -1320,8 +1334,7 @@ size_t deleteFilteredPassInclusiveChildren(
                 for (size_t i = 0; i < count; i++) {
                     auto &member = members[i];
                     if (count == 1) {
-                        DBKeyView passParent  = layer.at(first + i).view();
-                        passParent.sideToMove = ~passParent.sideToMove;
+                        DBKeyView passParent = passTwin(layer.at(first + i).view());
                         if (databaseKeyCompare(passParent, rootKey) == 0)
                             member.hasFilterInput = true;
                         else if (layer.at(first + i).candidate.hasPassParent)
@@ -1356,6 +1369,7 @@ size_t deleteFilteredPassInclusiveChildren(
                         });
                 }
             });
+            requireHealthy(storage);
 
             auto callFilter = [&](size_t i) {
                 const auto &candidate = layer.at(first + i).candidate;
@@ -1390,15 +1404,14 @@ size_t deleteFilteredPassInclusiveChildren(
                 }
             }
 
+            requireHealthy(storage);
             // Publish per-entry logical fates before ordered physical erasure.
             // They also cover a best-effort backend leaving a requested key behind.
             for (size_t i = 0; i < count; i++) {
                 if (members[i].deleted) {
                     fates.record(keys[i], EntryFate::Deleted);
                     fatesThisGroup++;
-                    pendingDeletes.push_back(keys[i]);
-                    if (pendingDeletes.size() >= FlushThreshold)
-                        flushPending();
+                    pendingDeletes.add(keys[i]);
                 }
                 else if (members[i].isGateway()) {
                     fates.record(keys[i], EntryFate::KeptRecursive);
@@ -1407,7 +1420,7 @@ size_t deleteFilteredPassInclusiveChildren(
             }
             first += count;
         }
-        flushPending();
+        pendingDeletes.flush();
     }
     return numDeleted;
 }
@@ -1418,6 +1431,9 @@ size_t deleteFilteredPassInclusiveChildren(
 /// Each queue holds one bounded batch; claiming ranges in ascending order
 /// ensures that the earliest unfinished range always has a producer, even
 /// when every later producer is waiting for its queue to be drained.
+/// A producer never waits inside a source scan: it ends the scan before the
+/// first unvisited key, so no cursor, reader lease or lock is held while it
+/// waits, and then resumes from that key.
 class OrderedCopyStream
 {
 public:
@@ -1469,13 +1485,7 @@ public:
                 space.notify_all();
                 for (size_t i = 0; i < batch.records.size(); i++) {
                     const auto &candidate = batch.keys.candidates[i];
-                    DBKeyView   view {batch.keys.rule,
-                                      batch.keys.boardWidth,
-                                      batch.keys.boardHeight,
-                                      candidate.sideToMove,
-                                      candidate.numBlackStones,
-                                      candidate.numWhiteStones,
-                                      batch.keys.stoneArena.data() + candidate.stoneOffset};
+                    DBKeyView   view = batch.keys.view(candidate);
                     if (!visit(view, batch.records[i]))
                         return;
                 }
@@ -1532,51 +1542,76 @@ private:
                     break;
                 Queue &queue = queues[index];
                 Batch  batch(rootKey);
-                auto   publish = [&]() {
+                auto   publish = [&](bool wait) {
                     if (batch.records.empty())
-                        return;
+                        return true;
                     std::unique_lock<std::mutex> lock(mutex);
-                    space.wait(lock, [&]() {
+                    auto hasSpace = [&]() {
                         return cancelled.load(std::memory_order_relaxed) || queue.batches.empty();
-                    });
+                    };
+                    if (!wait && !hasSpace())
+                        return false;
+                    space.wait(lock, hasSpace);
                     if (cancelled.load(std::memory_order_relaxed))
-                        return;
+                        return true;
                     queue.batches.push_back(std::move(batch));
                     lock.unlock();
                     ready.notify_one();
                     batch = Batch(rootKey);
+                    return true;
                 };
-                source.scanRange(
-                    ranges[index],
-                    RECORD_MASK_ALL,
-                    [&](const DBKeyView &key) {
-                        if (cancelled.load(std::memory_order_relaxed) || !matcher.inSection(key))
-                            return DBStorage::ScanAction::Stop;
-                        return matcher.isCandidate(key) ? DBStorage::ScanAction::Visit
-                                                        : DBStorage::ScanAction::Skip;
-                    },
-                    [&](const DBKeyView &key, const DBRecord &record) {
-                        // scanRange is noexcept, so callback failures must
-                        // be captured before returning to the backend.
-                        try {
-                            if (cancelled.load(std::memory_order_relaxed))
-                                return true;
-                            batch.keys.add(key, record);
-                            batch.records.push_back(record);
-                            batch.bytes += sizeof(CandidateList::Candidate) + sizeof(DBRecord)
-                                           + key.numStones() * sizeof(StonePos)
-                                           + record.text.size();
-                            // A single oversized payload is kept intact;
-                            // all other buffering is bounded per range.
-                            if (batch.records.size() >= 512 || batch.bytes >= 131072)
-                                publish();
-                        }
-                        catch (...) {
-                            fail();
-                        }
-                        return true;
-                    });
-                publish();
+                const DBStorage::ScanRange         *range = &ranges[index];
+                std::optional<DBStorage::ScanRange> rest;
+                for (;;) {
+                    std::optional<DBKey> pausedAt;
+                    requireHealthy(source);
+                    source.scanRange(
+                        *range,
+                        RECORD_MASK_ALL,
+                        [&](const DBKeyView &key) {
+                            // scanRange is noexcept, so callback failures must
+                            // be captured before returning to the backend.
+                            try {
+                                if (cancelled.load(std::memory_order_relaxed)
+                                    || !matcher.inSection(key))
+                                    return DBStorage::ScanAction::Stop;
+                                // A single oversized payload is kept intact;
+                                // all other buffering is bounded per range.
+                                if ((batch.records.size() >= 512 || batch.bytes >= 131072)
+                                    && !publish(false)) {
+                                    pausedAt.emplace(key);
+                                    return DBStorage::ScanAction::Stop;
+                                }
+                                return matcher.isCandidate(key) ? DBStorage::ScanAction::Visit
+                                                                : DBStorage::ScanAction::Skip;
+                            }
+                            catch (...) {
+                                fail();
+                                return DBStorage::ScanAction::Stop;
+                            }
+                        },
+                        [&](const DBKeyView &key, const DBRecord &record) {
+                            try {
+                                if (cancelled.load(std::memory_order_relaxed))
+                                    return true;
+                                batch.keys.add(key, record);
+                                batch.records.push_back(record);
+                                batch.bytes += sizeof(CandidateList::Candidate) + sizeof(DBRecord)
+                                               + key.numStones() * sizeof(StonePos)
+                                               + record.text.size();
+                            }
+                            catch (...) {
+                                fail();
+                            }
+                            return true;
+                        });
+                    requireHealthy(source);
+                    publish(true);
+                    if (!pausedAt || cancelled.load(std::memory_order_relaxed))
+                        break;
+                    rest.emplace(DBStorage::ScanRange {*pausedAt, ranges[index].upper, 0});
+                    range = &*rest;
+                }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     queue.finished = true;
@@ -1601,12 +1636,23 @@ size_t sweepDeleteChildren(DBStorage                                          &s
                            bool                                                checkParentLiveness,
                            BranchScope                                         scope)
 {
+    requireHealthy(storage);
     if (scope == BranchScope::IncludePass) {
         if (deleteFilter)
             return deleteFilteredPassInclusiveChildren(storage, rootKey, deleteFilter);
         return deletePassInclusiveChildren(storage, rootKey, checkParentLiveness);
     }
     BranchMatcher matcher(rootKey);
+    if (!deleteFilter && !rootKey.numStones()) {
+        // A wholly matched strict empty-root section is closed under ordinary
+        // parents. Any protecting same-stone PASS twin would fail the proof.
+        auto removed = storage.tryDeleteRangeIfAll(
+            {matcher.scanStartKey(1), matcher.scanEndKey(), 0},
+            [&](const DBKeyView &key) { return matcher.inSection(key) && matcher.isCandidate(key); });
+        requireHealthy(storage);
+        if (removed)
+            return *removed;
+    }
     SweepWorkers  workers(deleteFilter ? 1 : databaseMaintenanceThreads());
 
     // Process candidates in scan order (ascending stone count), so the
@@ -1614,26 +1660,10 @@ size_t sweepDeleteChildren(DBStorage                                          &s
     // (n-1)-stone key: deleted parents are found either in the previous ply's
     // fate map or as already-flushed storage erasures. Deletions are batched;
     // flushing is a pure batching knob since liveness never depends on it.
-    constexpr size_t   FlushThreshold = 1024;
-    std::vector<DBKey> pendingDeletes;
-    pendingDeletes.reserve(FlushThreshold);
     PlyFateMap fates;
     size_t     numDeleted = 0;
-
-    auto flushPending = [&]() {
-        if (!pendingDeletes.empty()) {
-            size_t removed = storage.delBatch(pendingDeletes.data(), pendingDeletes.size());
-            numDeleted += removed;
-            // A completed unfiltered layer is physically absent before any
-            // child lookup, so it needs no duplicate fate map. Preserve the
-            // established logical-deletion semantics if a best-effort backend
-            // reports that it left any requested key behind.
-            if (!deleteFilter && removed != pendingDeletes.size())
-                for (const DBKey &key : pendingDeletes)
-                    fates.record(key, EntryFate::Deleted);
-            pendingDeletes.clear();
-        }
-    };
+    auto fatePolicy = deleteFilter ? DeleteFatePolicy::None : DeleteFatePolicy::OnShortfall;
+    DeleteBatch pendingDeletes(storage, numDeleted, fates, fatePolicy);
 
     // Scratch for the filtered pass, hoisted out of the candidate loop.
     std::vector<std::string> seenParents;
@@ -1735,9 +1765,7 @@ size_t sweepDeleteChildren(DBStorage                                          &s
                                         continue;
                                     DBKey key = list.materialize(list.candidates[i]);
                                     // Keep the key when some parent still exists in storage, was
-                                    // not deleted by this sweep, and is not the branch root: the
-                                    // same transposition guard as the legacy walk's
-                                    // isKeyReferenced.
+                                    // not deleted by this sweep, and is not the branch root.
                                     bool referenced = false;
                                     iterateParentKeys(
                                         key,
@@ -1760,6 +1788,24 @@ size_t sweepDeleteChildren(DBStorage                                          &s
                     });
                 });
             }
+            requireHealthy(storage);
+
+            // A complete comparator ply is removable only after every stored
+            // entry matched and every final parent/PASS protection was cleared.
+            if (layerSize && allEntriesMatched
+                && std::all_of(deleted.begin(), deleted.end(), [](uint8_t value) { return value; })) {
+                auto removed = storage.tryDeleteRange(
+                    {matcher.scanStartKey(numStones), matcher.scanStartKey(numStones + 1), 0},
+                    layerSize);
+                requireHealthy(storage);
+                if (removed) {
+                    if (*removed != layerSize)
+                        throw DBStorageError("Database range deletion returned an unexpected count");
+                    numDeleted += *removed;
+                    previousLayerEmpty = true;
+                    continue;
+                }
+            }
 
             // Publish fates and storage erasures only after every parent probe
             // finishes, retaining the serial key order and layer barrier.
@@ -1772,12 +1818,10 @@ size_t sweepDeleteChildren(DBStorage                                          &s
                              for (size_t i = localBegin; i < localEnd; i++) {
                                  if (!deleted[layerOffset + i - localBegin])
                                      continue;
-                                 pendingDeletes.emplace_back(list.view(list.candidates[i]));
-                                 if (pendingDeletes.size() >= FlushThreshold)
-                                     flushPending();
+                                 pendingDeletes.add(list.view(list.candidates[i]));
                              }
                          });
-            flushPending();
+            pendingDeletes.flush();
             previousLayerEmpty = allEntriesMatched && numDeleted - deletedBeforeLayer == layerSize;
             continue;
         }
@@ -1786,9 +1830,7 @@ size_t sweepDeleteChildren(DBStorage                                          &s
         for (const auto &candidate : list.candidates) {
             DBKey key = list.materialize(candidate);
 
-            // Filtered pass: the ply-ordered fixpoint of the walk's DelType
-            // semantics. Connectivity is required, so keys the walk could never
-            // probe stay untouched.
+            // Filtered deletion requires connectivity through canonical keys.
             if (!isCanonicalKey(key))
                 continue;
 
@@ -1840,6 +1882,7 @@ size_t sweepDeleteChildren(DBStorage                                          &s
                 }
                 return false;
             });
+            requireHealthy(storage);
 
             bool hasFilterEdge = hasRootParent || hasKeptRecEdge;
             if (!hasFilterEdge && !hasCascadeEdge)
@@ -1852,27 +1895,24 @@ size_t sweepDeleteChildren(DBStorage                                          &s
             }
 
             // A filter-edge deletion tolerates exactly one survivor when that
-            // survivor is itself the kept gateway (the walk's thisKey exclusion);
-            // a cascade deletion tolerates none. Cascade deletions ignore the
-            // verdict: the walk's cascade never consulted the filter, and a
-            // deletion through any path is sticky.
+            // survivor is itself the kept gateway; a cascade deletion tolerates
+            // none. Cascade deletions ignore the verdict and are sticky.
             bool deleted = (hasCascadeEdge && numSurvivors == 0)
                            || (hasFilterEdge && verdict == DBClient::DelType::DeleteRecursive
                                && (numSurvivors == 0 || (numSurvivors == 1 && survivorIsKeptRec)));
 
+            requireHealthy(storage);
             if (deleted) {
                 fates.record(key, EntryFate::Deleted);
                 fatesThisGroup++;
-                pendingDeletes.push_back(key);
-                if (pendingDeletes.size() >= FlushThreshold)
-                    flushPending();
+                pendingDeletes.add(key);
             }
             else if (hasFilterEdge && verdict == DBClient::DelType::NoDeleteRecursive) {
                 fates.record(key, EntryFate::KeptRecursive);
                 fatesThisGroup++;
             }
         }
-        flushPending();
+        pendingDeletes.flush();
     }
 
     return numDeleted;
@@ -1883,36 +1923,61 @@ size_t sweepCopyBranch(DBStorage   &dbSrc,
                        const DBKey &rootKey,
                        BranchScope  scope)
 {
+    requireHealthy(dbSrc);
+    requireHealthy(dbDst);
     if (&dbSrc == &dbDst)
         return 0;
     BranchMatcher matcher(rootKey, scope);
     const int firstCount =
         rootKey.numStones() + (scope == BranchScope::StrictAlternation ? 1 : 0);
 
+    // Sparse branches rarely cover a whole stored page, so the parallel ordered
+    // selector outruns verified page reuse; dense branches keep page reuse.
+    std::vector<DBStorage::ScanRange> sparseRanges;
+#if defined(MULTI_THREADING) && !defined(__EMSCRIPTEN__)
+    const size_t workerLimit = boundWorkerCount(databaseMaintenanceThreads());
+    if (workerLimit > 1) {
+        auto ranges = planScanRanges(dbSrc,
+                                     matcher.scanStartKey(firstCount),
+                                     matcher.scanEndKey(),
+                                     workerLimit);
+        if (ranges.size() > 1 && hasSparseBranchSample(dbSrc, matcher, ranges))
+            sparseRanges = std::move(ranges);
+    }
+#endif
+    if (sparseRanges.empty()) {
+        const DBStorage::ScanRange range {
+            matcher.scanStartKey(firstCount), matcher.scanEndKey(), 0};
+        auto copied = dbDst.tryPopulateEmptyFrom(dbSrc, range, [&](const DBKeyView &key) {
+            return matcher.inSection(key) && matcher.isCandidate(key);
+        });
+        requireHealthy(dbSrc);
+        requireHealthy(dbDst);
+        if (copied)
+            return *copied;
+    }
+
     // Both destination paths consume the same ascending stream of selected
     // descendants. No snapshot is implied across independently scanned ranges.
     auto rawProduce = [&](const DBStorage::SortedRecordSink &sink) {
+        requireHealthy(dbSrc);
 #if defined(MULTI_THREADING) && !defined(__EMSCRIPTEN__)
-        const size_t workerLimit = boundWorkerCount(databaseMaintenanceThreads());
-        if (workerLimit > 1) {
-            auto ranges = planScanRanges(dbSrc,
-                                         matcher.scanStartKey(firstCount),
-                                         matcher.scanEndKey(),
-                                         workerLimit);
-            if (ranges.size() > 1 && useParallelCopy(dbSrc, matcher, ranges)) {
-                size_t scanWork = 0;
-                for (const auto &range : ranges)
-                    scanWork += std::min(std::numeric_limits<size_t>::max() - scanWork,
-                                         range.estimatedEntries);
-                // Grow beyond four workers only when each extra worker has
-                // substantial scan work. The caller remains the sole sink.
-                const size_t copyWorkers =
-                    std::min(workerLimit, std::max(size_t(4), scanWork / (size_t(1) << 20)));
-                OrderedCopyStream stream(dbSrc, matcher, rootKey, std::move(ranges));
+        if (!sparseRanges.empty()) {
+            size_t scanWork = 0;
+            for (const auto &range : sparseRanges)
+                scanWork += std::min(std::numeric_limits<size_t>::max() - scanWork,
+                                     range.estimatedEntries);
+            // Grow beyond four workers only when each extra worker has
+            // substantial scan work. The caller remains the sole sink.
+            const size_t copyWorkers =
+                std::min(workerLimit, std::max(size_t(4), scanWork / (size_t(1) << 20)));
+            {
+                OrderedCopyStream stream(dbSrc, matcher, rootKey, sparseRanges);
                 stream.start(copyWorkers - 1);
                 stream.consume(sink);
-                return;
             }
+            requireHealthy(dbSrc);
+            return;
         }
 #endif
 
@@ -1937,37 +2002,58 @@ size_t sweepCopyBranch(DBStorage   &dbSrc,
                 }
                 return true;
             });
+        requireHealthy(dbSrc);
         if (error)
             std::rethrow_exception(error);
     };
     CopyReplayCache                replay(rootKey);
     DBStorage::SortedRecordProducer produce = [&](const DBStorage::SortedRecordSink &sink) {
+        requireHealthy(dbSrc);
         replay.produce(rawProduce, sink);
+        requireHealthy(dbSrc);
     };
 
-    if (auto populated = dbDst.tryPopulateEmptySorted(produce))
+    auto populated = dbDst.tryPopulateEmptySorted(produce);
+    requireHealthy(dbDst);
+    if (populated)
         return *populated;
-    if (auto merged = dbDst.tryMergeSorted(produce))
+    auto merged = dbDst.tryMergeSorted(produce);
+    requireHealthy(dbDst);
+    if (merged)
         return *merged;
 
     // Backends that decline retain ordinary get/setBatch semantics, including
     // preserving every record that was already present in the destination.
-    constexpr size_t                        FlushThreshold = 1024;
+    constexpr size_t FlushThreshold = 1024;
+    constexpr size_t MinimumStagingReserve = RapfiDBStorageOptions::MinimumMemoryBudgetBytes / 4;
+    constexpr size_t FlushByteLimit = MinimumStagingReserve / 2;
+    constexpr size_t EntryBytes = sizeof(std::pair<DBKey, DBRecord>);
     std::vector<std::pair<DBKey, DBRecord>> pendingWrites;
     pendingWrites.reserve(FlushThreshold);
+    size_t pendingBytes = 0;
     size_t numWritten = 0;
     auto flushPending = [&]() {
         if (!pendingWrites.empty()) {
+            requireHealthy(dbDst);
             dbDst.setBatch(pendingWrites.data(), pendingWrites.size(), RECORD_MASK_ALL);
+            requireHealthy(dbDst);
             numWritten += pendingWrites.size();
             pendingWrites.clear();
+            pendingBytes = 0;
         }
     };
     produce([&](const DBKeyView &key, const DBRecord &record) {
         DBKey    ownedKey(key);
         DBRecord existing;
-        if (!dbDst.get(ownedKey, existing, RECORD_MASK_NONE)) {
+        const bool targetFound = dbDst.get(ownedKey, existing, RECORD_MASK_NONE);
+        requireHealthy(dbDst);
+        if (!targetFound) {
+            const size_t recordBytes =
+                EntryBytes + std::min(record.text.size(), FlushByteLimit - EntryBytes);
+            if (recordBytes > FlushByteLimit - pendingBytes)
+                flushPending();
             pendingWrites.emplace_back(ownedKey, record);
+            pendingBytes += recordBytes;
             if (pendingWrites.size() >= FlushThreshold)
                 flushPending();
         }

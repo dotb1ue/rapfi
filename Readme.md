@@ -84,6 +84,41 @@ default_threads = 0
 max_threads = 16
 ```
 
+Native range-segmented storage is opt-in and uses a new experimental file format.
+Earlier experimental RDB files are not supported.
+
+```toml
+[database]
+type = "rapfidb"
+url = "rapfi.rdb"
+enable_by_default = false
+
+[database.rapfidb]
+memory_mib = 512
+```
+
+`memory_mib` is an integer budget for native storage-owned memory, with a minimum
+of 128 MiB. The budget excludes the OS file cache and mapped-file residency and
+is not a process memory limit. The selected path names the manifest, with sibling
+WAL, lock and segment files. Keep the whole family together.
+Standalone commands select it with `--type rapfidb --rapfidb-memory-mib 512`.
+These options also apply to the destination of `DBSPLIT` and source of `DBMERGE`.
+The default standalone backend remains `yixindb`.
+
+New native writes target 16 KiB pages and use HC3 compression when it reduces
+their size. Existing raw and compressed segments remain readable; existing pages
+adopt the current write policy only when re-encoded during touched-range rewrites.
+
+For native storage, `DBFLUSH` and closing the storage synchronize accepted writes
+to the WAL. Normal saves do not force a compaction. Automatic compaction runs as
+needed under write pressure; standalone `DBCOMPACT` explicitly compacts pending
+changes into the affected segments and checkpoints the covered WAL prefix.
+`DBCOMPACT` reports an error for other backends. Native compaction uses one
+background coordinator in multithreaded builds. It can rewrite independent
+touched ranges concurrently, bounded by the maintenance thread allowance below
+and its scratch-memory budget; the coordinator counts toward that allowance.
+Single-threaded builds, WASM, and jobs touching only one range run serially.
+
 `compression_level` accepts integers from 0 to 12. Levels 0-2 use fast LZ4;
 levels 3-12 use LZ4HC, spending more CPU time to reduce file size. The default
 is 3, preserving the original Rapfi compression choice. Level 0 is still
