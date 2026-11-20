@@ -52,6 +52,52 @@ int parseDBInteger(std::string_view text, int min, int max, const char *field)
     return value;
 }
 
+BranchScope commandBranchScope(const std::string &command, const char *passCommand)
+{
+    return command == passCommand ? BranchScope::IncludePass : BranchScope::StrictAlternation;
+}
+
+/// PUTBOARD accepts move history; DB keys and opening tools still use coordinate lists.
+std::vector<Pos> parseBoardHistory(std::string_view history, int boardSize)
+{
+    std::vector<Pos> moves;
+    if (history == "(empty)")
+        return moves;
+
+    int passCount = 0;
+    for (size_t i = 0; i < history.size();) {
+        if (history.substr(i, 2) == "--") {
+            if (!moves.empty() && moves.back() == Pos::PASS)
+                throw std::invalid_argument("consecutive PASS moves are not supported");
+            if (++passCount > boardSize * boardSize)
+                throw std::invalid_argument("PASS count exceeds board capacity");
+            moves.push_back(Pos::PASS);
+            i += 2;
+            continue;
+        }
+
+        const int x = history[i++] - 'a';
+        if (x < 0 || x >= boardSize)
+            throw std::invalid_argument("invalid history column");
+        if (i == history.size() || history[i] < '0' || history[i] > '9')
+            throw std::invalid_argument("missing history row");
+        int row = 0;
+        do {
+            // Checking each digit keeps even oversized numeric input bounded.
+            row = row * 10 + (history[i++] - '0');
+            if (row > boardSize)
+                throw std::invalid_argument("history row is outside the board");
+        } while (i < history.size() && history[i] >= '0' && history[i] <= '9');
+        if (row == 0)
+            throw std::invalid_argument("history row is outside the board");
+        const Pos pos {x, row - 1};
+        if (std::find(moves.begin(), moves.end(), pos) != moves.end())
+            throw std::invalid_argument("duplicate position coordinate in history");
+        moves.push_back(pos);
+    }
+    return moves;
+}
+
 auto makeDBCreationOptions(std::string headline)
 {
     cxxopts::Options options(headline);
@@ -81,48 +127,82 @@ auto makeDBCreationOptions(std::string headline)
 
 /// Open a storage from parsed command-line options. (Named distinctly from the
 /// Database::createDBStorage protocol factory: this one is CLI-facing and throws.)
-std::unique_ptr<DBStorage> openDBStorageFromArgs(const cxxopts::ParseResult &args)
+std::unique_ptr<DBStorage> openDBStorageFromArgs(
+    const cxxopts::ParseResult &args,
+    DatabaseConfig &cfg,
+    DatabaseOpenMode mode = DatabaseOpenMode::CreateIfMissing)
 {
     std::string databaseURL = args["url"].as<std::string>();
 
-    DatabaseConfig cfg;
+    cfg.url                      = pathFromConsoleString(databaseURL).u8string();
     cfg.type                     = args["type"].as<std::string>();
     cfg.yixindb.compressedSave   = args["yixindb-compressed-save"].as<bool>();
     cfg.yixindb.compressionLevel = args["yixindb-compression-level"].as<int>();
     cfg.yixindb.saveOnClose      = args["yixindb-save-on-close"].as<bool>();
-    cfg.yixindb.numBackupsOnSave = args["yixindb-backup-on-save"].as<bool>();  // bool->int (true->1), as today
+    cfg.yixindb.numBackupsOnSave = args["yixindb-backup-on-save"].as<bool>();
     cfg.yixindb.ignoreCorrupted  = args["yixindb-ignore-corrupted"].as<bool>();
 
-    auto dbStorage = openDBStorage(cfg, pathFromConsoleString(databaseURL).u8string());
+    auto dbStorage = openDBStorage(cfg, "", mode);
     if (dbStorage->size() > 0)
-        MESSAGEL("Yixindb loaded " << dbStorage->size() << " entries from " << databaseURL);
+        MESSAGEL("Loaded " << cfg.type << " database (" << dbStorage->size()
+                           << " entries) from " << databaseURL);
     return dbStorage;
 }
 
-std::unique_ptr<DBStorage> openDBStorageFromCmdline(std::string cmdline)
+std::unique_ptr<DBStorage> openDBStorageFromCmdline(
+    std::string_view cmdline,
+    DatabaseOpenMode mode = DatabaseOpenMode::CreateIfMissing)
 {
-    // Split arguments from cmdline (owned storage; cxxopts wants argv-style char*)
-    std::vector<std::string> tokens {""};  // argv[0] placeholder
-    std::istringstream       iss(cmdline);
-    for (std::string token; iss >> token;)
-        tokens.push_back(std::move(token));
-
-    std::vector<char *> arguments;
-    arguments.reserve(tokens.size());
-    for (auto &t : tokens)
-        arguments.push_back(t.data());
-
-    auto                       options   = makeDBCreationOptions("database create");
-    std::unique_ptr<DBStorage> dbStorage = nullptr;
     try {
-        auto args = options.parse(arguments.size(), &arguments[0]);
-        dbStorage = openDBStorageFromArgs(args);
+        std::vector<std::string> tokens {""};
+        while (!cmdline.empty()) {
+            if (std::isspace(static_cast<unsigned char>(cmdline.front()))) {
+                cmdline.remove_prefix(1);
+                continue;
+            }
+
+            std::string token;
+            if (cmdline.substr(0, 2) == "--") {
+                const auto separator = cmdline.find_first_of("= \t\n\r\f\v");
+                if (separator != std::string_view::npos && cmdline[separator] == '=') {
+                    token.append(cmdline.substr(0, separator + 1));
+                    cmdline.remove_prefix(separator + 1);
+                }
+            }
+            if (!cmdline.empty() && cmdline.front() == '"') {
+                const auto closingQuote = cmdline.find('"', 1);
+                if (closingQuote == std::string_view::npos)
+                    throw std::invalid_argument("unclosed quote in database arguments");
+                token.append(cmdline.substr(1, closingQuote - 1));
+                cmdline.remove_prefix(closingQuote + 1);
+            }
+            while (!cmdline.empty() && !std::isspace(static_cast<unsigned char>(cmdline.front()))) {
+                token.push_back(cmdline.front());
+                cmdline.remove_prefix(1);
+            }
+            tokens.push_back(std::move(token));
+        }
+
+        std::vector<char *> arguments;
+        arguments.reserve(tokens.size());
+        for (auto &token : tokens)
+            arguments.push_back(token.data());
+
+        auto options = makeDBCreationOptions("database create");
+        const auto args = options.parse(arguments.size(), arguments.data());
+        if (!args.unmatched().empty())
+            throw std::invalid_argument("unexpected database argument: " + args.unmatched().front());
+        if (args["url"].as<std::string>().empty())
+            throw std::invalid_argument("database URL must not be empty");
+
+        DatabaseConfig cfg;
+        return openDBStorageFromArgs(args, cfg, mode);
     }
     catch (const std::exception &e) {
         ERRORL("Failed to create database: " << e.what());
     }
 
-    return dbStorage;
+    return nullptr;
 }
 
 DBKey parseDBKey(std::string keyStr)
@@ -357,15 +437,16 @@ void printDBQuery(std::ostream &os, DBStorage &dbStorage, const DBKey &dbKey)
 void Command::database(int argc, char *argv[])
 {
     std::unique_ptr<DBStorage> dbStorage;
+    DatabaseConfig            storageConfig;
     std::istringstream         commandStream;
 
     auto options = makeDBCreationOptions("rapfi database");
     options.add_options()  //
         ("database-threads",
-         "YXDB load/save workers (0 uses hardware concurrency)",
+         "Database maintenance workers (0 uses hardware concurrency)",
          cxxopts::value<int>())  //
         ("database-max-threads",
-         "Maximum YXDB load/save workers (0 uses hardware concurrency)",
+         "Maximum database maintenance workers (0 uses hardware concurrency)",
          cxxopts::value<int>())  //
         ("commands",
          "Database commands (separate multiple commands with ';')",
@@ -397,13 +478,14 @@ void Command::database(int argc, char *argv[])
 
         // Initial loading must use the same overrides as later maintenance commands.
         DatabaseCfg.maintenance = maintenance;
-        dbStorage = openDBStorageFromArgs(args);
+        dbStorage = openDBStorageFromArgs(args, storageConfig);
     });
 
     std::istream &is =
         commandStream.peek() == std::istringstream::traits_type::eof() ? std::cin : commandStream;
     std::unique_ptr<Board> board = std::make_unique<Board>(15);
     Rule                   rule  = FREESTYLE;
+    board->newGame(rule);
 
     for (;;) {
         std::string cmd;
@@ -420,12 +502,17 @@ void Command::database(int argc, char *argv[])
         if (cmd == "QUIT")
             break;
         else if (cmd == "PUTBOARD") {
-            std::string ruleStr;
-            std::string posStr;
-            int         boardWidth, boardHeight;
-            is >> ruleStr >> boardWidth >> boardHeight >> posStr;
+            std::string arguments;
+            std::getline(is, arguments);
 
             try {
+                std::istringstream input(arguments);
+                std::string        ruleStr, posStr;
+                int                boardWidth, boardHeight;
+                if (!(input >> ruleStr >> boardWidth >> boardHeight >> posStr)
+                    || !(input >> std::ws).eof())
+                    throw std::invalid_argument(
+                        "expected PUTBOARD <rule> <width> <height> <history>; use (empty) to clear");
                 if (boardWidth < 5 || boardWidth > MAX_BOARD_SIZE)
                     throw std::invalid_argument("board width out of range [5,22]");
                 if (boardHeight < 5 || boardHeight > MAX_BOARD_SIZE)
@@ -434,14 +521,14 @@ void Command::database(int argc, char *argv[])
                     throw std::invalid_argument(
                         "currently board width and board height must be the same");
 
-                rule                      = parseRule(ruleStr);
-                std::vector<Pos> position = parsePositionString(posStr, boardWidth, boardHeight);
-
-                if (board->size() != boardWidth)
-                    board = std::make_unique<Board>(boardWidth);
-                board->newGame(rule);
+                const Rule       nextRule  = parseRule(ruleStr);
+                std::vector<Pos> position  = parseBoardHistory(posStr, boardWidth);
+                auto             nextBoard = std::make_unique<Board>(boardWidth);
+                nextBoard->newGame(nextRule);
                 for (Pos pos : position)
-                    board->move(rule, pos);
+                    nextBoard->move(nextRule, pos);
+                board = std::move(nextBoard);
+                rule  = nextRule;
                 std::cout << "OK" << std::endl;
             }
             catch (const std::exception &e) {
@@ -450,7 +537,7 @@ void Command::database(int argc, char *argv[])
         }
         else if (cmd == "CURRENTBOARD") {
             std::cout << rule << ' ' << board->size() << ' ' << board->size() << ' ';
-            if (board->nonPassMoveCount() == 0)
+            if (board->ply() == 0)
                 std::cout << "(empty)";
             else
                 std::cout << board->positionString();
@@ -514,52 +601,103 @@ void Command::database(int argc, char *argv[])
             std::getline(is, csvPath);
             trimInplace(csvPath);
 
-            if (csvPath.empty())
-                databaseToCSVFile(*dbStorage, std::cout);
-            else {
-                std::ofstream csvStream(csvPath);
-                if (csvStream.is_open() && csvStream) {
-                    databaseToCSVFile(*dbStorage, csvStream);
-                    std::cout << "OK" << std::endl;
+            try {
+                if (csvPath.empty())
+                    databaseToCSVFile(*dbStorage, std::cout);
+                else {
+                    const auto output = pathFromConsoleString(csvPath);
+                    requireDatabaseExportPath(storageConfig, output);
+                    std::ofstream csvStream(output);
+                    if (csvStream.is_open() && csvStream) {
+                        databaseToCSVFile(*dbStorage, csvStream);
+                        std::cout << "OK" << std::endl;
+                    }
+                    else
+                        ERRORL("Failed to open csv file " << csvPath);
                 }
-                else
-                    ERRORL("Failed to open csv file " << csvPath);
+            }
+            catch (const std::exception &e) {
+                ERRORL("Failed to export database to csv: " << e.what());
             }
         }
-        else if (cmd == "DBDELETEALL") {
-            MESSAGEL("Deleting all child records, this might take a while...");
-            auto   startTime        = now();
-            size_t sizeBeforeDelete = dbStorage->size();
-            {
-                DBClient dbClient(*dbStorage, RECORD_MASK_ALL);
-                dbClient.delChildren(*board, rule);
+        else if (cmd == "DBDELETEALL" || cmd == "DBDELETEALLPASS") {
+            // Optional delete-filter type on the same line, with the same
+            // tokens as the protocol's YXDELETEDATABASEALL. Line framing
+            // keeps a following command from being mistaken for a type.
+            std::string filterSpec;
+            std::getline(is, filterSpec);
+            trimInplace(filterSpec);
+
+            std::function<DBClient::DelType(DBRecord &)> deleteFilter = nullptr;
+            if (!filterSpec.empty()) {
+                std::istringstream filterStream(filterSpec);
+                auto parsedFilter = Command::parseDeleteFilter(filterStream);
+                if (!parsedFilter)
+                    continue;  // invalid syntax: do nothing rather than delete everything
+                filterStream >> std::ws;
+                if (!filterStream.eof()) {
+                    ERRORL("Unexpected trailing database delete filter input");
+                    continue;
+                }
+                deleteFilter = std::move(*parsedFilter);
             }
-            size_t sizeAfterDelete = dbStorage->size();
-            auto   endTime         = now();
-            MESSAGEL("Done deleting " << (sizeBeforeDelete - sizeAfterDelete) << " records using "
-                                      << (endTime - startTime) << " ms.");
+
+            const auto scope = commandBranchScope(cmd, "DBDELETEALLPASS");
+            MESSAGEL("Deleting all child records, this might take a while...");
+            try {
+                auto   startTime        = now();
+                size_t sizeBeforeDelete = dbStorage->size();
+                {
+                    DBClient dbClient(*dbStorage, RECORD_MASK_ALL);
+                    dbClient.delChildren(*board, rule, deleteFilter, scope);
+                }
+                size_t sizeAfterDelete = dbStorage->size();
+                auto   endTime         = now();
+                MESSAGEL("Done deleting " << (sizeBeforeDelete - sizeAfterDelete)
+                                          << " records using " << (endTime - startTime)
+                                          << " ms.");
+            }
+            catch (const std::exception &e) {
+                ERRORL("Failed to delete child records: " << e.what());
+            }
         }
         else if (cmd == "DBMERGE") {
             std::string cmdline;
             std::getline(is, cmdline);
-            if (auto dbToMerge = openDBStorageFromCmdline(cmdline)) {
-                size_t writeCount =
-                    mergeDatabase(*dbStorage, *dbToMerge, Database::DatabaseCfg.search.overwriteRule);
-                MESSAGEL("Merged " << writeCount << " out of " << dbToMerge->size()
-                                   << " records into the database.");
+            if (auto dbToMerge = openDBStorageFromCmdline(cmdline, DatabaseOpenMode::ExistingOnly)) {
+                try {
+                    size_t writeCount =
+                        mergeDatabase(*dbStorage,
+                                      *dbToMerge,
+                                      Database::DatabaseCfg.search.overwriteRule,
+                                      Database::DBStorage::SortedMergeSnapshot::BorrowedReadOnly);
+                    MESSAGEL("Merged " << writeCount << " out of " << dbToMerge->size()
+                                       << " records into the database.");
+                }
+                catch (const std::exception &e) {
+                    ERRORL("Failed to merge database: " << e.what());
+                }
             }
         }
-        else if (cmd == "DBSPLIT") {
+        else if (cmd == "DBSPLIT" || cmd == "DBSPLITPASS") {
             std::string cmdline;
             std::getline(is, cmdline);
             if (auto dbToSplit = openDBStorageFromCmdline(cmdline)) {
                 MESSAGEL("Spliting branch " << board->positionString()
                                             << ", this might take a while...");
-                auto   startTime  = now();
-                size_t writeCount = splitDatabase(*dbStorage, *dbToSplit, *board, rule);
-                auto   endTime    = now();
-                MESSAGEL("Write " << writeCount << " records into the split database using "
-                                  << (endTime - startTime) << " ms.");
+                try {
+                    auto   startTime  = now();
+                    const auto scope = commandBranchScope(cmd, "DBSPLITPASS");
+                    size_t writeCount = splitDatabase(*dbStorage, *dbToSplit, *board, rule, scope);
+                    if (!dbToSplit->flush())
+                        throw DBStorageError("could not save split destination");
+                    auto   endTime    = now();
+                    MESSAGEL("Write " << writeCount << " records into the split database using "
+                                      << (endTime - startTime) << " ms.");
+                }
+                catch (const std::exception &e) {
+                    ERRORL("Failed to split database: " << e.what());
+                }
             }
         }
         else if (cmd == "LIBTODB") {
@@ -586,23 +724,25 @@ void Command::database(int argc, char *argv[])
             std::getline(is, libPath);
             trimInplace(libPath);
 
-            std::ofstream libStream(libPath, std::ios::binary);
-            if (libStream.is_open() && libStream) {
+            try {
+                const auto output = pathFromConsoleString(libPath);
+                requireDatabaseExportPath(storageConfig, output);
+                std::ofstream libStream(output, std::ios::binary);
+                if (!libStream) {
+                    ERRORL("Failed to open lib file " << libPath);
+                    continue;
+                }
                 MESSAGEL("Exporting to lib file " << libPath << ", this might take a while...");
-                try {
-                    auto     startTime = now();
-                    DBClient dbClient(*dbStorage, RECORD_MASK_ALL);
-                    size_t   nodeCount = exportDatabaseToLib(dbClient, libStream, *board, rule);
-                    auto     endTime   = now();
-                    MESSAGEL("Exported " << nodeCount << " nodes to lib file " << libPath
-                                         << " using " << (endTime - startTime) << " ms.");
-                }
-                catch (const std::exception &e) {
-                    ERRORL("Failed to export database to lib file: " << e.what());
-                }
+                auto     startTime = now();
+                DBClient dbClient(*dbStorage, RECORD_MASK_ALL);
+                size_t   nodeCount = exportDatabaseToLib(dbClient, libStream, *board, rule);
+                auto     endTime   = now();
+                MESSAGEL("Exported " << nodeCount << " nodes to lib file " << libPath
+                                     << " using " << (endTime - startTime) << " ms.");
             }
-            else
-                ERRORL("Failed to open lib file " << libPath);
+            catch (const std::exception &e) {
+                ERRORL("Failed to export database to lib file: " << e.what());
+            }
         }
     }
 }

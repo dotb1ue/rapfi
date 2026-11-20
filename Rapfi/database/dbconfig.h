@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -62,7 +63,7 @@ struct DatabaseConfig
         int maxThreads = 16;
     } maintenance;
 
-    // [database.yixindb] - was function-locals captured into DatabaseMaker
+    // [database.yixindb]
     struct Yixindb
     {
         bool compressedSave   = true;
@@ -73,12 +74,12 @@ struct DatabaseConfig
         bool ignoreCorrupted  = false;
     } yixindb;
 
-    /// Parse state, not a TOML knob: mirrors the legacy null-DatabaseMaker
-    /// sentinel. True only when the last committed "[database]" parse got
-    /// through the yixindb options; createDBStorage returns a silent nullptr
-    /// while false. loadConfig publishes the parsed table atomically, so the
-    /// live value always pairs with a consistently committed type/url/yixindb
-    /// (a failed reload keeps the previous values, including this flag).
+    /// Parse state, not a TOML knob. True when the committed "[database]" table
+    /// selects a supported backend whose options parsed; false when the type is
+    /// empty (database disabled). createDBStorage returns a silent nullptr while
+    /// false. loadConfig publishes the parsed table atomically, so the live value
+    /// always pairs with a consistently committed type/url/options (a failed
+    /// reload keeps the previous values, including this flag).
     bool factoryEnabled = false;
 
     // [database.libfile]
@@ -153,19 +154,26 @@ extern DatabaseConfig DatabaseCfg;
 /// reduce this count further to fit useful work.
 size_t databaseMaintenanceThreads() noexcept;
 
+enum class DatabaseOpenMode { CreateIfMissing, ExistingOnly };
+
+void requireDatabaseExportPath(const DatabaseConfig &cfg, const std::filesystem::path &output);
+
 /// Open a database storage from config - the throwing core. Does NOT log.
 /// @param cfg Database configuration (type + backend options).
 /// @param utf8URL URL of the database (utf-8); empty to use cfg.url.
 /// @return The storage instance (never nullptr).
 /// @throws std::invalid_argument for an unknown (or empty) cfg.type;
 ///     backend construction failures (e.g. DBStorageError) propagate.
-std::unique_ptr<DBStorage> openDBStorage(const DatabaseConfig &cfg, std::string utf8URL = "");
+std::unique_ptr<DBStorage> openDBStorage(const DatabaseConfig &cfg,
+                                        std::string utf8URL = "",
+                                        DatabaseOpenMode mode = DatabaseOpenMode::CreateIfMissing);
 
 /// Create a database storage from config - the protocol-facing wrapper.
-/// Returns nullptr silently unless cfg.factoryEnabled (the old
-/// null-DatabaseMaker sentinel: empty type, unknown-type leftovers from a
-/// failed parse, or a parse that threw mid-[database]); otherwise logs the
-/// opening/loaded messages and converts any failure into ERRORL + nullptr.
-std::unique_ptr<DBStorage> createDBStorage(const DatabaseConfig &cfg, std::string utf8URL = "");
+/// Returns nullptr silently unless cfg.factoryEnabled (the database is
+/// disabled); otherwise logs the opening/loaded messages and converts any
+/// failure into ERRORL + nullptr.
+std::unique_ptr<DBStorage> createDBStorage(const DatabaseConfig &cfg,
+                                          std::string utf8URL = "",
+                                          DatabaseOpenMode mode = DatabaseOpenMode::CreateIfMissing);
 
 }  // namespace Database

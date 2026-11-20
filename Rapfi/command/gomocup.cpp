@@ -926,8 +926,10 @@ bool runProtocol()
     else if (cmd == "YXEDITLABELDATABASE") CheckBoardOK([] { auto ctx = dbCommandContext(); editDatabaseBoardLabel(ctx); });
     else if (cmd == "YXDELETEDATABASEONE") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseOne(ctx, true); });
     else if (cmd == "YXDELETEDATABASEALL") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true); });
+    else if (cmd == "YXDELETEDATABASEALLPASS") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true, Database::BranchScope::IncludePass); });
     else if (cmd == "YXSEARCHDEFEND")      CheckBoardOK(searchDefend);
     else if (cmd == "YXDBSPLIT")           CheckBoardOK([] { auto ctx = dbCommandContext(); splitDatabase(ctx); });
+    else if (cmd == "YXDBSPLITPASS")       CheckBoardOK([] { auto ctx = dbCommandContext(); splitDatabase(ctx, Database::BranchScope::IncludePass); });
     else if (cmd == "YXDBMERGE")           CheckBoardOK([] { auto ctx = dbCommandContext(); mergeDatabase(ctx); });
     else if (cmd == "SWAP2BOARD")          CheckBoardOK(swap2board);
     else if (cmd == "TRACEBOARD")          CheckBoardOK(traceBoard);

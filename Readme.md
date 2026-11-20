@@ -91,6 +91,23 @@ compressed; use `compressed_save = false` for uncompressed output. The level
 does not affect reading existing files or model weights. Each opened storage
 keeps its selected level until it is reopened.
 
+`default_threads` and `max_threads` control database branch copy/delete maintenance
+independently of search threads. Both accept nonnegative integers up to 2147483647.
+For either setting, 0 means hardware concurrency, with a fallback of 1 when the
+hardware count is unknown. Each operation captures the smaller resolved count;
+the scheduler caps actual workers at hardware concurrency and can use fewer for
+the available work. Single-threaded builds always use 1. The defaults request
+hardware concurrency capped at 16. Set both to
+0 to allow all hardware threads, or set `default_threads = 1` to run serially.
+Config reloads retain an omitted thread setting's previous value.
+
+The standalone `database` command accepts `--database-threads` and
+`--database-max-threads` to override these maintenance settings for its command
+session. For example, `pbrain-rapfi database --url rapfi.db --database-threads 4
+--database-max-threads 8` permits up to 4 maintenance workers. Omitted overrides
+use the loaded configuration. These flags apply to maintenance operations, rather
+than the storage creation options for a nested `DBSPLIT` or `DBMERGE` command.
+
 The standalone `database` command uses its own creation options:
 
 | TOML option under `database.yixindb` | Command-line option | Default |
@@ -105,7 +122,10 @@ For example, `pbrain-rapfi database --url rapfi.db --yixindb-compression-level 0
 selects fast compression. Use `--yixindb-compressed-save=false` for uncompressed
 output. The same creation options are accepted by `DBSPLIT` for its destination
 and by `DBMERGE` for its source; specify the level separately for each opened
-database.
+database. For paths with spaces, use double quotes, as in
+`DBSPLIT --url "Books\opening branch.db"`. Backslashes inside these quotes
+are literal. `DBMERGE` requires an existing source book or its recovery backup.
+`DBSPLIT` and `DBSPLITPASS` save their destination before reporting success.
 Run `pbrain-rapfi database --help` for the complete command-line help.
 
 Database key identity includes the black/white stone split as well as coordinates
@@ -196,6 +216,84 @@ text and null-label payloads before mutation. Use `label "(none)"` for an
 undetermined record with text or numeric data. Key dimensions and combined
 stone counts are checked before constructing the key; PASS color imbalances,
 rectangular keys and supported legacy coordinate representations remain valid.
+
+The standalone `PUTBOARD <rule> <width> <height> <history>` command accepts
+coordinate history such as `h8i8`, PASS as `--` (for example `--h8` or `h8--`),
+and `(empty)` to clear the history. Use one complete command per line, or separate
+commands with `;` in `--commands`. `CURRENTBOARD` returns the same rule, dimensions
+and history syntax. Duplicate coordinates, consecutive PASS moves and histories
+exceeding the board's PASS capacity are rejected. Invalid input leaves the current
+board and rule unchanged. These history extensions do not apply to DB key coordinate
+lists or the opening/benchmark position parsers.
+
+Database display queries include a legal PASS last, displayed as `-1,-1`. Renlib
+exports preserve real PASS moves after an explicit synthetic root; ordinary-first
+legacy libraries remain readable. Empty-root annotations are imported on the
+empty position, while an unannotated synthetic root creates no database record.
+PASS has no board-text coordinate. On import, recognized positional labels and
+comments stay on the PASS position; other PASS node text is converted into a
+positional comment, before the node comment, using the existing comment separator.
+This annotation conversion is not a byte-identical Renlib text round-trip. The
+`ignoreBoardText` and `ignoreComment` import settings still govern their respective
+source annotations. Consecutive PASS moves are rejected.
+
+Branch deletion and splitting retain their existing strict-alternation defaults.
+The standalone database commands `DBDELETEALLPASS` and `DBSPLITPASS` explicitly
+select PASS-inclusive structural maintenance; their protocol counterparts are
+`YXDELETEDATABASEALLPASS` and `YXDBSPLITPASS`. They accept the same position and
+destination syntax as the original commands. PASS-inclusive deletion also
+accepts the existing label filters: `W`, `L`, `WL`, `WLD`, `NONWL`, `NONWLD`,
+`WLNOSTEP`, and `WLINSTEP <step>`, each with an optional `RECURSIVE` suffix.
+For example, `DBDELETEALLPASS WRECURSIVE` continues through non-W records,
+while `DBDELETEALLPASS W` stops at them; `DBDELETEALLPASS WLINSTEPRECURSIVE 5`
+uses the same step predicate as strict deletion.
+
+This scope selects stored per-color stone supersets of a root symmetry,
+irrespective of stone-count alternation or side to move. It includes the root's
+opposite-side twin while keeping the root key itself. It does not reconstruct
+legal move histories or enforce Renju terminal rules. Without a filter, connecting
+positions need not be stored: candidate twins form one component, and an internal
+PASS edge cannot protect that component. A surviving outside ordinary parent or
+noncandidate twin protects it, with the root excluded as a protector. Splitting
+still keeps existing destination records and copies the path to the root separately.
+
+With a filter, traversal requires connected canonical stored ordinary/PASS keys.
+Matching orphans, disconnected PASS cycles, and noncanonical or repeated-coordinate
+records are retained, as are keys with out-of-board coordinates, unsupported counts,
+or invalid side to move. The root is a virtual filter source even when not stored;
+its PASS twin and ordinary children can both be reached directly. It never
+protects a descendant. A nonmatching record stops its path (`NoDelete`), or passes
+the filter onward with a `RECURSIVE` suffix (`NoDeleteRecursive`). An admissible
+deletion passes an unfiltered cascade onward. A blocked deletion stays stopped.
+An independent cascade can override either keep verdict.
+
+For a true PASS pair, both entries can be deleted together only with an independent
+incoming deletion and admissible outside-parent protection for both. Otherwise,
+a retained recursive gateway can pass its filter across PASS and delete its twin
+when that twin has no additional surviving parent. That deletion cannot feed back
+through PASS to delete its own gateway. These examples assume no extra protectors
+except where stated; A and B are opposite-side keys with identical colored stones:
+
+| Incoming paths and verdicts | Result |
+| --- | --- |
+| Root reaches A=NoDeleteRecursive; PASS reaches B=DeleteRecursive | Keep A; delete B; reverse PASS does not delete A |
+| Same, with B independently filter-reached through exactly one outside KeptRecursive gateway | Delete both; the outside gateway supplies an independent deletion seed |
+| Outside input deletes A; B has no filter input | Delete both by cascade; do not call B's filter |
+| Outside filters request DeleteRecursive for A and NoDelete for B | Delete both if B admits A's cascade |
+| Root reaches A=NoDeleteRecursive; B=DeleteRecursive; B has one stopped outside parent | Keep both; the outside survivor blocks deletion |
+| Root reaches A=NoDeleteRecursive; B=DeleteRecursive; B has two distinct outside KeptRecursive gateways | Keep both; neither outside gateway can exclude the other |
+| Only B has an outside filter input and returns NoDelete | Keep both; A receives no filter call |
+| Neither member has an outside filter or cascade input | Keep both; the PASS cycle creates no connectivity |
+
+Filter callbacks run serially, once per filter-reached entry. Stone layers and
+PASS components follow database key order. Within a component, outside-filter-reached
+members are called BLACK first; after the joint-deletion decision, retained gateways
+may cause a first call to their twin. A WHITE gateway is therefore called before
+a newly reached BLACK twin. Cascade-only entries receive no callback unless a
+retained gateway later reaches them with a filter. Each callback receives a temporary
+record with captured label/value/depth/bound and empty text; changes are discarded.
+Callback code must not retain that reference, mutate the same storage, or recursively
+maintain it. Exceptions propagate; already applied deletions are not rolled back.
 
 ## Build from source
 
