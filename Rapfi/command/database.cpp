@@ -22,6 +22,7 @@
 #include "../database/dbconfig.h"
 #include "../database/dbstorage.h"
 #include "../database/dbutils.h"
+#include "../database/nativeexchange.h"
 #include "../database/rapfidbstorage.h"
 #include "../game/board.h"
 #include "argutils.h"
@@ -480,6 +481,7 @@ void Command::database(int argc, char *argv[])
     std::unique_ptr<DBStorage> dbStorage;
     DatabaseConfig            storageConfig;
     std::istringstream         commandStream;
+    bool                      conversionCompleted = false;
 
     auto options = makeDBCreationOptions("rapfi database");
     options.add_options()  //
@@ -492,10 +494,54 @@ void Command::database(int argc, char *argv[])
         ("commands",
          "Database commands (separate multiple commands with ';')",
          cxxopts::value<std::string>()->default_value(""))  //
+        ("import-yxdb",
+         "Import Legacy/V2 YXDB source into a fresh native --url, then exit",
+         cxxopts::value<std::string>())  //
+        ("export-yxdb",
+         "Export native --url into a fresh YXDB V2 destination, then exit",
+         cxxopts::value<std::string>())  //
         ("h,help", "Print database usage");
 
     parseSubcommandArguments(options, argc, argv, "database command",
                              [&](const cxxopts::ParseResult &args) {
+
+        const bool importing = args.count("import-yxdb") != 0;
+        const bool exporting = args.count("export-yxdb") != 0;
+        if (importing || exporting) {
+            if (importing && exporting)
+                throw std::invalid_argument("import-yxdb and export-yxdb are mutually exclusive");
+            if (args.count("commands") || !args.unmatched().empty())
+                throw std::invalid_argument(
+                    "database conversion cannot be combined with commands or positional inputs");
+            if (args.count("type") && args["type"].as<std::string>() != "rapfidb")
+                throw std::invalid_argument("database conversion requires a native --url; "
+                                            "use --type rapfidb or omit --type");
+
+            const auto nativeURL = args["url"].as<std::string>();
+            const auto yxdbURL = args[importing ? "import-yxdb" : "export-yxdb"].as<std::string>();
+            if (nativeURL.empty() || yxdbURL.empty())
+                throw std::invalid_argument("database conversion paths must not be empty");
+
+            NativeExchangeOptions exchange;
+            exchange.legacyFileCodePage = DatabaseCfg.legacyFileCodePage;
+            if (exporting) {
+                exchange.yxdbContainer = args["yixindb-compressed-save"].as<bool>()
+                                           ? YXDBFormat::Container::LZ4Frame
+                                           : YXDBFormat::Container::Raw;
+                exchange.yxdbCompressionLevel = args["yixindb-compression-level"].as<int>();
+            }
+            const auto nativePath = pathFromConsoleString(nativeURL);
+            const auto yxdbPath = pathFromConsoleString(yxdbURL);
+            const auto result = importing ? convertYXDBToNative(yxdbPath, nativePath, exchange)
+                                          : convertNativeToYXDB(nativePath, yxdbPath, exchange);
+            MESSAGEL((importing ? "Imported YXDB to native: " : "Exported native to YXDB V2: ")
+                     << result.recordCount << " records from " << result.sourceRecords
+                     << " source records, " << result.duplicateRecords << " duplicates, "
+                     << result.sourceBytes << " -> " << result.destinationBytes
+                     << " bytes, external sort " << (result.usedExternalSort ? "yes" : "no") << '.');
+            conversionCompleted = true;
+            return;
+        }
 
         auto maintenance = DatabaseCfg.maintenance;
         auto readThreads = [&](const char *key, int &value) {
@@ -521,6 +567,9 @@ void Command::database(int argc, char *argv[])
         DatabaseCfg.maintenance = maintenance;
         dbStorage = openDBStorageFromArgs(args, storageConfig);
     });
+
+    if (conversionCompleted)
+        return;
 
     std::istream &is =
         commandStream.peek() == std::istringstream::traits_type::eof() ? std::cin : commandStream;

@@ -64,6 +64,14 @@ struct ReadResult
     uint64_t    physicalBytes = 0;
 };
 
+struct WriteResult
+{
+    Container container       = Container::LZ4Frame;
+    uint64_t  dataRecordCount = 0;
+    uint64_t  logicalBytes    = 0;
+    uint64_t  physicalBytes   = 0;
+};
+
 class FormatError : public DBStorageError
 {
 public:
@@ -76,10 +84,54 @@ public:
 using RecordVisitor =
     std::function<void(uint64_t sourceRecordIndex, const DBKeyView &, const DBRecord &)>;
 
+/// Read and validate one complete raw YXDB stream or one complete checksummed
+/// LZ4 frame. No ordering requirement is imposed on ordinary records. Metadata
+/// is validated and reported but is not delivered to the ordinary-record visitor.
+/// Legacy and declared V2 use the current YXDB loader's metadata, color, pass,
+/// partial-record and normalization rules. Legacy text without UTF8 metadata is
+/// converted with the configured code page. Coordinates are never sorted or
+/// deduplicated. Callbacks may precede a later failure; publish only after success.
+ReadResult read(std::istream        &source,
+                const RecordVisitor &visit               = {},
+                uint16_t             legacyFileCodePage  = 0);
+
 /// Validate the complete recovery candidate, verifying any checksums its frame declares.
 void validateRecoveryInput(std::istream &source);
 
 /// True exactly when a key fits the current V2 Compact/Extended key domain.
 bool isExpressible(const DBKeyView &key) noexcept;
+
+/// Validate one record without truncation. A NULL label with payload is
+/// normalized to NONE by add(), as on current storage admission.
+void validateRecordForWrite(const DBKeyView &key, const DBRecord &record);
+
+/// Streaming writer for a caller-owned staging stream. The expected count must
+/// be known, but does not require materializing or preflighting a whole book.
+/// The count is checked against the V2 uint32 header before any output is written.
+/// Raw output also rejects counts reserved for LZ4 container discrimination.
+/// add() validates each emitted record; finish() verifies the exact emitted count
+/// and completes the frame. Destruction never finalizes unfinished/failed output.
+/// Output is always V2, with the existing default LZ4 compression level 3.
+class Writer
+{
+public:
+    Writer(std::ostream &destination,
+           Container     container,
+           uint64_t      expectedDataRecordCount,
+           int           compressionLevel = 3);
+    ~Writer();
+
+    Writer(const Writer &)            = delete;
+    Writer(Writer &&)                 = delete;
+    Writer &operator=(const Writer &) = delete;
+    Writer &operator=(Writer &&)      = delete;
+
+    void        add(const DBKeyView &key, const DBRecord &record);
+    WriteResult finish();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl;
+};
 
 }  // namespace Database::YXDBFormat

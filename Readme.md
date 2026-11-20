@@ -119,6 +119,33 @@ touched ranges concurrently, bounded by the maintenance thread allowance below
 and its scratch-memory budget; the coordinator counts toward that allowance.
 Single-threaded builds, WASM, and jobs touching only one range run serially.
 
+Standalone conversion uses a fresh destination:
+
+```text
+pbrain-rapfi database --import-yxdb source.db --url converted.rdb
+pbrain-rapfi database --export-yxdb exported.db --url converted.rdb
+```
+
+These flags explicitly select native conversion; `--type rapfidb` is optional.
+Import accepts raw Legacy/V2 YXDB or Legacy/V2 YXDB in a single complete LZ4 frame
+with a content checksum, and rejects trailing input. Ordinary YXDB opens accept
+a wider range of input. Conversion preserves the first source occurrence of
+each colored key. Foreign key order uses bounded external sorting with a
+64 MiB sort budget plus codec scratch. Legacy text uses the configured
+`database.legacy_file_code_page`. Export includes the complete committed WAL view
+without opening the source as writable storage, repairing it, or compacting it.
+The native source must be closed by other writers and retain its existing lock
+sidecar. Standalone database tooling parses the configured database settings
+without attaching its default storage.
+
+Export writes YXDB V2 with LZ4 level 3 by default; existing
+`--yixindb-compressed-save=false` and `--yixindb-compression-level` options select
+raw output or another level. The destination and its sidecars must not already
+exist; conversion has no overwrite option. Import and export are mutually
+exclusive and cannot be combined with `--commands` or extra positional inputs.
+Each conversion exits after reporting record counts, bytes and whether external
+sorting was used.
+
 `compression_level` accepts integers from 0 to 12. Levels 0-2 use fast LZ4;
 levels 3-12 use LZ4HC, spending more CPU time to reduce file size. The default
 is 3, preserving the original Rapfi compression choice. Level 0 is still

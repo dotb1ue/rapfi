@@ -26,6 +26,7 @@
 #include <cstring>
 #include <istream>
 #include <lz4frame.h>
+#include <ostream>
 #include <string_view>
 #include <vector>
 
@@ -38,10 +39,25 @@ using Database::Binary::readU16;
 using Database::Binary::readU32;
 
 constexpr size_t           PhysicalBufferSize    = 64 * 1024;
+constexpr size_t           LogicalBufferSize     = 256 * 1024;
 
 [[noreturn]] void fail(std::string message)
 {
     throw FormatError("YXDB format error: " + std::move(message));
+}
+
+void appendU16(std::vector<uint8_t> &bytes, uint16_t value)
+{
+    bytes.push_back(uint8_t(value));
+    bytes.push_back(uint8_t(value >> 8));
+}
+
+void appendU32(std::vector<uint8_t> &bytes, uint32_t value)
+{
+    bytes.push_back(uint8_t(value));
+    bytes.push_back(uint8_t(value >> 8));
+    bytes.push_back(uint8_t(value >> 16));
+    bytes.push_back(uint8_t(value >> 24));
 }
 
 std::string recordContext(uint64_t recordIndex, std::string message)
@@ -356,6 +372,12 @@ uint32_t checkedHeaderRecordCount(Container container, uint64_t dataRecordCount)
     return declaredCount;
 }
 
+ReadResult read(std::istream &source, const RecordVisitor &visit, uint16_t legacyFileCodePage)
+{
+    StrictInput input(source, ReadMode::Interchange);
+    return readRecords(input, visit, legacyFileCodePage);
+}
+
 void validateRecoveryInput(std::istream &source)
 {
     StrictInput input(source, ReadMode::Recovery);
@@ -380,6 +402,270 @@ bool isExpressible(const DBKeyView &key) noexcept
             return false;
     }
     return true;
+}
+
+void validateRecordForWrite(const DBKeyView &key, const DBRecord &record)
+{
+    if (!isExpressible(key))
+        fail("record key is not exactly representable in YXDB V2");
+    if (record.text.size() > MaxTextLength)
+        fail("record text exceeds 65,530 bytes");
+}
+
+class Writer::Impl
+{
+public:
+    Impl(std::ostream &destination, Container container, uint64_t expectedDataRecordCount,
+         int compressionLevel)
+        : destination(destination)
+        , container(container)
+        , expectedDataRecordCount(expectedDataRecordCount)
+        , compressionLevel(compressionLevel)
+        , logicalBuffer(LogicalBufferSize)
+    {
+        if (container != Container::Raw && container != Container::LZ4Frame)
+            fail("invalid container type");
+        if (compressionLevel < 0 || compressionLevel > 12)
+            fail("compression level must be between 0 and 12");
+    }
+
+    ~Impl() { LZ4F_freeCompressionContext(compression); }
+
+    void begin()
+    {
+        const uint32_t declaredCount = checkedHeaderRecordCount(container, expectedDataRecordCount);
+        if (container == Container::LZ4Frame) {
+            preferences                               = LZ4F_preferences_t {};
+            preferences.frameInfo.blockSizeID         = LZ4F_max64KB;
+            preferences.frameInfo.blockMode           = LZ4F_blockLinked;
+            preferences.frameInfo.contentChecksumFlag = LZ4F_contentChecksumEnabled;
+            preferences.frameInfo.frameType           = LZ4F_frame;
+            preferences.frameInfo.blockChecksumFlag   = LZ4F_noBlockChecksum;
+            preferences.compressionLevel              = compressionLevel;
+
+            const size_t createResult = LZ4F_createCompressionContext(&compression, LZ4F_VERSION);
+            if (LZ4F_isError(createResult))
+                fail("could not create LZ4 compression context ("
+                     + std::string(LZ4F_getErrorName(createResult)) + ")");
+
+            std::array<uint8_t, LZ4F_HEADER_SIZE_MAX> header {};
+            const size_t                              headerSize =
+                LZ4F_compressBegin(compression, header.data(), header.size(), &preferences);
+            if (LZ4F_isError(headerSize))
+                fail("could not begin LZ4 frame (" + std::string(LZ4F_getErrorName(headerSize))
+                     + ")");
+            writePhysical(header.data(), headerSize);
+        }
+
+        std::vector<uint8_t> metadata;
+        metadata.reserve(4 + 2 + 3 + 2 + 5 + V2Metadata.size());
+        appendU32(metadata, declaredCount);
+        appendU16(metadata, 3);
+        metadata.insert(metadata.end(), {0, 0, 0});
+        appendU16(metadata, static_cast<uint16_t>(5 + V2Metadata.size()));
+        metadata.insert(metadata.end(), 5, 0);
+        metadata.insert(metadata.end(), V2Metadata.begin(), V2Metadata.end());
+        writeLogical(metadata.data(), metadata.size());
+    }
+
+    void add(const DBKeyView &key, const DBRecord &record)
+    try
+    {
+        if (finished)
+            fail("cannot add a YXDB record after finish");
+        if (failed)
+            fail("cannot continue a failed YXDB write");
+        if (addedDataRecordCount == expectedDataRecordCount)
+            fail("YXDB writer received more records than declared");
+
+        validateRecordForWrite(key, record);
+
+        const int numStones = key.numStones();
+        const bool compact = (key.numBlackStones == key.numWhiteStones && key.sideToMove == BLACK)
+                             || (int(key.numBlackStones) == int(key.numWhiteStones) + 1
+                                 && key.sideToMove == WHITE);
+        const bool extended = !compact;
+        const uint16_t keyLength = static_cast<uint16_t>(3 + 2 * extended + 2 * numStones);
+        const DBLabel label = normalizedRecordLabel(record.label, record.value, record.depthbound,
+                                                    record.text.size());
+        const bool isNull = (int8_t)label == (int8_t)LABEL_NULL;
+
+        encoded.clear();
+        encoded.reserve(2 + keyLength + 2 + (isNull ? 0 : 5 + record.text.size()));
+        appendU16(encoded, keyLength);
+        const uint8_t rule = key.rule == FREESTYLE ? 0 : key.rule == STANDARD ? 1 : 2;
+        encoded.push_back(static_cast<uint8_t>(((extended ? 2 : 1) << 4) | rule));
+        encoded.push_back(static_cast<uint8_t>(key.boardWidth));
+        encoded.push_back(static_cast<uint8_t>(key.boardHeight));
+        if (extended)
+            appendU16(encoded, uint16_t((key.numBlackStones << 1)
+                                       | (key.sideToMove == WHITE ? 1 : 0)));
+        for (int i = 0; i < numStones; i++) {
+            encoded.push_back(static_cast<uint8_t>(key.stones[i].x));
+            encoded.push_back(static_cast<uint8_t>(key.stones[i].y));
+        }
+
+        if (isNull)
+            appendU16(encoded, 0);
+        else {
+            appendU16(encoded, static_cast<uint16_t>(5 + record.text.size()));
+            encoded.push_back(static_cast<uint8_t>(static_cast<int8_t>(label)));
+            appendU16(encoded, static_cast<uint16_t>(record.value));
+            appendU16(encoded, static_cast<uint16_t>(record.depthbound));
+            encoded.insert(encoded.end(), record.text.begin(), record.text.end());
+        }
+
+        writeLogical(encoded.data(), encoded.size());
+        addedDataRecordCount++;
+    }
+    catch (...) {
+        failed = true;
+        throw;
+    }
+
+    WriteResult finish()
+    try
+    {
+        if (finished)
+            return result;
+        if (failed)
+            fail("cannot finish a failed YXDB write");
+        if (addedDataRecordCount != expectedDataRecordCount)
+            fail("YXDB writer record count does not match the declared count");
+
+        flushLogical();
+        if (container == Container::LZ4Frame) {
+            const size_t bound = LZ4F_compressBound(0, &preferences);
+            compressedBuffer.resize(bound);
+            const size_t footerSize = LZ4F_compressEnd(compression,
+                                                       compressedBuffer.data(),
+                                                       compressedBuffer.size(),
+                                                       nullptr);
+            if (LZ4F_isError(footerSize)) {
+                failed = true;
+                fail("could not finish LZ4 frame (" + std::string(LZ4F_getErrorName(footerSize))
+                     + ")");
+            }
+            writePhysical(compressedBuffer.data(), footerSize);
+        }
+        try {
+            destination.flush();
+        }
+        catch (const std::ios_base::failure &e) {
+            fail("YXDB output stream flush failed (" + std::string(e.what()) + ")");
+        }
+        if (!destination)
+            failOutput();
+
+        finished               = true;
+        result.container       = container;
+        result.dataRecordCount = addedDataRecordCount;
+        result.logicalBytes    = logicalBytes;
+        result.physicalBytes   = physicalBytes;
+        return result;
+    }
+    catch (...) {
+        failed = true;
+        throw;
+    }
+
+private:
+    [[noreturn]] void failOutput()
+    {
+        failed = true;
+        fail("YXDB output stream failed");
+    }
+
+    void writePhysical(const uint8_t *bytes, size_t size)
+    {
+        try {
+            destination.write(reinterpret_cast<const char *>(bytes),
+                              static_cast<std::streamsize>(size));
+        }
+        catch (const std::ios_base::failure &e) {
+            failed = true;
+            fail("YXDB output stream failed (" + std::string(e.what()) + ")");
+        }
+        if (!destination)
+            failOutput();
+        physicalBytes += size;
+    }
+
+    void flushLogical()
+    {
+        if (logicalUsed == 0)
+            return;
+
+        if (container == Container::Raw)
+            writePhysical(logicalBuffer.data(), logicalUsed);
+        else {
+            const size_t bound = LZ4F_compressBound(logicalUsed, &preferences);
+            compressedBuffer.resize(bound);
+            const size_t compressedSize = LZ4F_compressUpdate(compression,
+                                                              compressedBuffer.data(),
+                                                              compressedBuffer.size(),
+                                                              logicalBuffer.data(),
+                                                              logicalUsed,
+                                                              nullptr);
+            if (LZ4F_isError(compressedSize)) {
+                failed = true;
+                fail("could not encode LZ4 frame (" + std::string(LZ4F_getErrorName(compressedSize))
+                     + ")");
+            }
+            writePhysical(compressedBuffer.data(), compressedSize);
+        }
+        logicalUsed = 0;
+    }
+
+    void writeLogical(const uint8_t *bytes, size_t size)
+    {
+        logicalBytes += size;
+        while (size != 0) {
+            const size_t count = std::min(size, logicalBuffer.size() - logicalUsed);
+            std::memcpy(logicalBuffer.data() + logicalUsed, bytes, count);
+            logicalUsed += count;
+            bytes += count;
+            size -= count;
+            if (logicalUsed == logicalBuffer.size())
+                flushLogical();
+        }
+    }
+
+    std::ostream             &destination;
+    Container                 container;
+    uint64_t                  expectedDataRecordCount;
+    int                       compressionLevel;
+    uint64_t                  addedDataRecordCount = 0;
+    uint64_t                  logicalBytes         = 0;
+    uint64_t                  physicalBytes        = 0;
+    bool                      finished             = false;
+    bool                      failed               = false;
+    LZ4F_compressionContext_t compression          = nullptr;
+    LZ4F_preferences_t        preferences {};
+    std::vector<uint8_t>      encoded;
+    std::vector<uint8_t>      logicalBuffer;
+    size_t                    logicalUsed = 0;
+    std::vector<uint8_t>      compressedBuffer;
+    WriteResult               result;
+};
+
+Writer::Writer(std::ostream &destination, Container container, uint64_t expectedDataRecordCount,
+               int compressionLevel)
+    : impl(std::make_unique<Impl>(destination, container, expectedDataRecordCount, compressionLevel))
+{
+    impl->begin();
+}
+
+Writer::~Writer() = default;
+
+void Writer::add(const DBKeyView &key, const DBRecord &record)
+{
+    impl->add(key, record);
+}
+
+WriteResult Writer::finish()
+{
+    return impl->finish();
 }
 
 }  // namespace Database::YXDBFormat

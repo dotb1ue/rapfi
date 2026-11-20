@@ -182,6 +182,7 @@ set(CORE_SOURCES
     database/dbwal.cpp
     database/dbwriterlock.cpp
     database/durablefile.cpp
+    database/nativeexchange.cpp
     database/nativeformat.cpp
     database/nativemanifest.cpp
     database/nativerun.cpp
@@ -278,6 +279,7 @@ set(HEADERS
     database/dbwal.h
     database/dbwriterlock.h
     database/durablefile.h
+    database/nativeexchange.h
     database/nativeformat.h
     database/nativemanifest.h
     database/nativerun.h
