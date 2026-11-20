@@ -179,8 +179,11 @@ set(CORE_SOURCES
     database/dbsweep.cpp
     database/dbutils.cpp
     database/dbtypes.cpp
+    database/dbwal.cpp
+    database/dbwriterlock.cpp
     database/durablefile.cpp
     database/nativeformat.cpp
+    database/nativemanifest.cpp
     database/nativerun.cpp
     database/randomaccessfile.cpp
     database/renlib.cpp
@@ -271,8 +274,11 @@ set(HEADERS
     database/dbsweep.h
     database/dbtypes.h
     database/dbutils.h
+    database/dbwal.h
+    database/dbwriterlock.h
     database/durablefile.h
     database/nativeformat.h
+    database/nativemanifest.h
     database/nativerun.h
     database/randomaccessfile.h
     database/renlib.h

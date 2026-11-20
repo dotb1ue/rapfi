@@ -38,6 +38,10 @@ enum class ReplaceOutcome {
 /// Flushes all buffered data for an already closed file to durable storage.
 bool syncFile(const std::filesystem::path &path, std::error_code &error) noexcept;
 
+bool moveFreshFile(const std::filesystem::path &source,
+                   const std::filesystem::path &destination,
+                   std::error_code &error) noexcept;
+
 /// Publishes source at destination using a stable recovery backup when replacing
 /// an existing Windows file. All paths must be distinct siblings and recoveryBackup
 /// must not exist when this function is called. POSIX retains its single atomic
