@@ -22,11 +22,28 @@
 #include "../core/utils.h"
 #include "yxdbstorage.h"
 
+#include <algorithm>
 #include <filesystem>
+#ifdef MULTI_THREADING
+    #include <thread>
+#endif
 
 namespace Database {
 
 DatabaseConfig DatabaseCfg;
+
+size_t databaseMaintenanceThreads() noexcept
+{
+#ifdef MULTI_THREADING
+    const auto   maintenance = DatabaseCfg.maintenance;
+    const size_t hardware    = std::max(1u, std::thread::hardware_concurrency());
+    const size_t requested = maintenance.defaultThreads > 0 ? maintenance.defaultThreads : hardware;
+    const size_t maximum   = maintenance.maxThreads > 0 ? maintenance.maxThreads : hardware;
+    return std::min(requested, maximum);
+#else
+    return 1;
+#endif
+}
 
 std::unique_ptr<DBStorage> openDBStorage(const DatabaseConfig &cfg, std::string utf8URL)
 {
@@ -36,7 +53,8 @@ std::unique_ptr<DBStorage> openDBStorage(const DatabaseConfig &cfg, std::string 
                                              cfg.yixindb.compressedSave,
                                              cfg.yixindb.saveOnClose,
                                              cfg.yixindb.numBackupsOnSave,
-                                             cfg.yixindb.ignoreCorrupted);
+                                             cfg.yixindb.ignoreCorrupted,
+                                             cfg.yixindb.compressionLevel);
     }
     throw std::invalid_argument("unknown database type " + cfg.type);
 }

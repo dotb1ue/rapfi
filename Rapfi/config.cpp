@@ -647,6 +647,21 @@ void Config::readDatabase(const cpptoml::table &t, PendingConfig &pending)
         t.get_as<int>("legacy_file_code_page").value_or(cfg.legacyFileCodePage);
     cfg.factoryEnabled = false;
 
+    if (auto maintenance = t.get_table("maintenance")) {
+        auto readThreads = [&](const char *key, int &value) {
+            if (!maintenance->contains(key))
+                return;
+            auto parsed = maintenance->get_as<int64_t>(key);
+            if (!parsed || *parsed < 0 || *parsed > std::numeric_limits<int>::max())
+                throw std::runtime_error(std::string("database.maintenance.") + key
+                                         + " must be a nonnegative integer no greater than "
+                                         + std::to_string(std::numeric_limits<int>::max()));
+            value = static_cast<int>(*parsed);
+        };
+        readThreads("default_threads", cfg.maintenance.defaultThreads);
+        readThreads("max_threads", cfg.maintenance.maxThreads);
+    }
+
     if (cfg.type == "yixindb") {
         if (cfg.url.empty())
             cfg.url = "rapfi.db";
@@ -655,6 +670,13 @@ void Config::readDatabase(const cpptoml::table &t, PendingConfig &pending)
         if (auto args = t.get_table("yixindb")) {
             cfg.yixindb.compressedSave =
                 args->get_as<bool>("compressed_save").value_or(cfg.yixindb.compressedSave);
+            if (args->contains("compression_level")) {
+                auto level = args->get_as<int64_t>("compression_level");
+                if (!level || *level < 0 || *level > 12)
+                    throw std::runtime_error(
+                        "database.yixindb.compression_level must be an integer between 0 and 12");
+                cfg.yixindb.compressionLevel = static_cast<int>(*level);
+            }
             cfg.yixindb.saveOnClose =
                 args->get_as<bool>("save_on_close").value_or(cfg.yixindb.saveOnClose);
             cfg.yixindb.numBackupsOnSave =

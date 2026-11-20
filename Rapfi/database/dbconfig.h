@@ -53,10 +53,21 @@ struct DatabaseConfig
     size_t cacheSize       = 4096;
     size_t recordCacheSize = 32768;
 
+    // [database.maintenance]
+    struct Maintenance
+    {
+        /// Requested maintenance workers; zero uses hardware concurrency.
+        int defaultThreads = 0;
+        /// Maximum maintenance workers; zero uses hardware concurrency.
+        int maxThreads = 16;
+    } maintenance;
+
     // [database.yixindb] - was function-locals captured into DatabaseMaker
     struct Yixindb
     {
         bool compressedSave   = true;
+        /// LZ4 level: 0-2 use fast compression, 3-12 use high compression.
+        int  compressionLevel = 3;
         bool saveOnClose      = true;
         int  numBackupsOnSave = 1;
         bool ignoreCorrupted  = false;
@@ -135,6 +146,12 @@ struct DatabaseConfig
 
 /// The global live database configuration.
 extern DatabaseConfig DatabaseCfg;
+
+/// Capture the configured maintenance worker limit once per operation. Each
+/// zero resolves to hardware concurrency (at least one); the maximum caps the
+/// requested count. Single-threaded builds always return one. Schedulers may
+/// reduce this count further to fit useful work.
+size_t databaseMaintenanceThreads() noexcept;
 
 /// Open a database storage from config - the throwing core. Does NOT log.
 /// @param cfg Database configuration (type + backend options).

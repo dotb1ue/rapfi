@@ -172,11 +172,15 @@ set(CORE_SOURCES
     core/platform.cpp
     core/version.cpp
 
+    database/dbarena.cpp
     database/dbclient.cpp
     database/dbconfig.cpp
     database/dbutils.cpp
     database/dbtypes.cpp
+    database/durablefile.cpp
     database/renlib.cpp
+    database/yxdbcompressor.cpp
+    database/yxdbformat.cpp
     database/yxdbstorage.cpp
 
     eval/classicalpolicy.cpp
@@ -254,14 +258,19 @@ set(HEADERS
     core/version.h
 
     database/cache.h
+    database/dbarena.h
     database/dbclient.h
     database/dbconfig.h
     database/dbstorage.h
     database/dbtypes.h
     database/dbutils.h
+    database/durablefile.h
     database/parallelwalk.h
     database/renlib.h
+    database/yxdbcompressor.h
+    database/yxdbformat.h
     database/yxdbstorage.h
+    database/yxdbwire.h
 
     eval/classicalpolicy.h
     eval/eval.h
