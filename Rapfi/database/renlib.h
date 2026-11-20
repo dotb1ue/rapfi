@@ -43,15 +43,18 @@ namespace Renlib {
 constexpr int MAX_RENLIB_BOARD_SIZE = 15;
 
 /// Callback invoked once per lib node during traversal, after the node's move
-/// has been played on the board. `text`/`comment` are null when the node does
-/// not carry them.
+/// has been played on the board, including actual PASS moves. An annotated
+/// synthetic root invokes it on the empty board without playing a move;
+/// an unannotated synthetic root is skipped. `text`/`comment` are null when absent.
 using TraverseCallback = void(const Board       &board,
                               bool               hasTag,
                               const std::string *text,
                               const std::string *comment);
 
 /// Parse a lib stream and traverse its game tree, replaying moves on a fresh
-/// board of the given size and invoking the callback at each node.
+/// board of the given size and invoking the callback at each actual move and
+/// annotated synthetic root. A first zero move is the synthetic root; a real
+/// leading PASS therefore follows it. Ordinary-first legacy input is accepted.
 /// @return The number of nodes read.
 /// @note Throws std::runtime_error on malformed or truncated input.
 size_t traverseLib(std::istream                  &libStream,
@@ -60,8 +63,9 @@ size_t traverseLib(std::istream                  &libStream,
                    std::function<TraverseCallback> callback);
 
 /// Export the database game tree reachable from the given board position
-/// to a lib stream.
-/// @return The number of nodes written.
+/// to a lib stream. Output always starts with a synthetic empty-board root;
+/// root metadata is attached there only when exporting from the empty board.
+/// @return The number of nodes written, including the synthetic root and prefix.
 /// @note Throws std::runtime_error if the board size is not supported.
 size_t exportDatabase(std::ostream       &libStream,
                       Database::DBClient &dbClient,

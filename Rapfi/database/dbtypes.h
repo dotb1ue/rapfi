@@ -30,6 +30,12 @@
 
 namespace Database {
 
+/// Operation-local branch membership for structural database maintenance.
+enum class BranchScope {
+    StrictAlternation,  /// Require no-pass stone counts and side-to-move alternation.
+    IncludePass,        /// Include every per-color root superset, excluding the root key.
+};
+
 /// DBLabel represents a one-byte tag that attached to a node in the game DAG.
 enum DBLabel : int8_t {
     LABEL_NULL = 0,   /// Null record, default constructed, only stores key in database

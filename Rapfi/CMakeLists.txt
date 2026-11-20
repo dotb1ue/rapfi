@@ -175,6 +175,7 @@ set(CORE_SOURCES
     database/dbarena.cpp
     database/dbclient.cpp
     database/dbconfig.cpp
+    database/dbsweep.cpp
     database/dbutils.cpp
     database/dbtypes.cpp
     database/durablefile.cpp
@@ -262,10 +263,10 @@ set(HEADERS
     database/dbclient.h
     database/dbconfig.h
     database/dbstorage.h
+    database/dbsweep.h
     database/dbtypes.h
     database/dbutils.h
     database/durablefile.h
-    database/parallelwalk.h
     database/renlib.h
     database/yxdbcompressor.h
     database/yxdbformat.h

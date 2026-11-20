@@ -151,7 +151,7 @@ void DBRecord::setBoardText(Pos canonicalPos, std::string boardText)
             if (boardTextPair.size() > 2
                 && (hexToCoord(boardTextPair[0]) != canonicalPos.x()
                     || hexToCoord(boardTextPair[1]) != canonicalPos.y())) {
-                // Remove extra '\0' due to bug in early implementation
+                // Stored board texts may carry a trailing '\0'; drop it
                 if (boardTextPair.back() == '\0')
                     boardTextPair.remove_suffix(1);
                 boardTextSegment.append(boardTextPair);
@@ -227,7 +227,7 @@ void DBRecord::copyBoardTextFrom(const DBRecord &rhs, bool overwrite)
             if (boardTextPair.size() > 2) {
                 Pos p {hexToCoord(boardTextPair[0]), hexToCoord(boardTextPair[1])};
 
-                // Remove extra '\0' due to bug in early implementation
+                // Stored board texts may carry a trailing '\0'; drop it
                 if (boardTextPair.back() == '\0')
                     boardTextPair.remove_suffix(1);
 
@@ -250,7 +250,7 @@ void DBRecord::copyBoardTextFrom(const DBRecord &rhs, bool overwrite)
 
             Pos p {hexToCoord(boardTextPair[0]), hexToCoord(boardTextPair[1])};
 
-            // Remove extra '\0' due to bug in early implementation
+            // Stored board texts may carry a trailing '\0'; drop it
             if (boardTextPair.back() == '\0')
                 boardTextPair.remove_suffix(1);
 

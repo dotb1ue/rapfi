@@ -23,16 +23,57 @@
 #include "../game/scopedmove.h"
 #include "dbclient.h"
 #include "dbconfig.h"
-#include "parallelwalk.h"
+#include "dbsweep.h"
 #include "renlib.h"
 
+#include <exception>
 #include <iomanip>
-#include <sstream>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 using namespace Database;
+
+void requireWritable(std::ostream &stream, const char *what)
+{
+    if (!stream)
+        throw std::runtime_error(std::string("failed to write ") + what + " output");
+}
+
+bool isValidUTF8(std::string_view text)
+{
+    for (size_t index = 0; index < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[index++]);
+        if (lead < 0x80)
+            continue;
+        if (lead < 0xC2 || lead > 0xF4)
+            return false;
+
+        const size_t continuationCount = lead < 0xE0 ? 1 : lead < 0xF0 ? 2 : 3;
+        if (text.size() - index < continuationCount)
+            return false;
+
+        const auto second = static_cast<unsigned char>(text[index]);
+        if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second >= 0xA0)
+            || (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second >= 0x90))
+            return false;
+
+        for (const size_t end = index + continuationCount; index < end; ++index) {
+            if ((static_cast<unsigned char>(text[index]) & 0xC0) != 0x80)
+                return false;
+        }
+    }
+    return true;
+}
+
+std::string decodeRenlibText(std::string_view text)
+{
+    if (isValidUTF8(text))
+        return std::string(text);
+    return LegacyFileCPToUTF8(std::string(text), DatabaseCfg.legacyFileCodePage);
+}
 
 void copyDatabasePathToRoot(DBStorage &dbSrc, DBStorage &dbDst, Board &board, Rule rule)
 {
@@ -60,38 +101,25 @@ void copyDatabasePathToRoot(DBStorage &dbSrc, DBStorage &dbDst, Board &board, Ru
     }
 }
 
-void copyDatabaseBranch(DBStorage &dbSrc,
-                        DBStorage &dbDst,
-                        Board     &board,
-                        Rule       rule,
-                        int        threadId,
-                        int        ply)
+bool mergeDatabaseRecord(const DBRecord &source,
+                         DBRecord       &target,
+                         OverwriteRule   owRule,
+                         int             exactBias)
 {
-    // Find all potential children of this board position, spread over subtrees
-    std::vector<Pos> toCopyPos;
-    toCopyPos.reserve(board.movesLeft());
-    FOR_EVERY_EMPTY_POS(&board, pos)
-    {
-        toCopyPos.push_back(pos);
+    const bool overwrite = checkOverwrite(target, source, owRule, exactBias, 0);
+    if (overwrite) {
+        DBRecord merged = source;
+        merged.copyBoardTextFrom(target, false);
+        if (!target.comment().empty() && merged.comment().empty())
+            merged.setComment(target.comment());
+        target = std::move(merged);
     }
-    permuteForThread(toCopyPos, threadId);
-
-    // Copy all children
-    DBKey    key;
-    DBRecord record, tempRecord;
-    for (auto pos : toCopyPos) {
-        board.move(rule, pos);
-
-        key = constructDBKey(board, rule);
-
-        if (dbSrc.get(key, record, RECORD_MASK_ALL)
-            && !dbDst.get(key, tempRecord, RECORD_MASK_NONE)) {
-            copyDatabaseBranch(dbSrc, dbDst, board, rule, threadId, ply + 1);
-            dbDst.set(key, record, RECORD_MASK_ALL);
-        }
-
-        board.undo(rule);
+    else {
+        target.copyBoardTextFrom(source, false);
+        if (target.comment().empty() && !source.comment().empty())
+            target.setComment(source.comment());
     }
+    return overwrite;
 }
 
 }  // namespace
@@ -113,7 +141,6 @@ void databaseToCSVFile(::Database::DBStorage                               &dbSt
               << Sep << "bound" << Sep << "text" << '\n';
 
     size_t            count = 0;
-    std::stringstream ss;
     do {
         dbKeyRecords.clear();
         cursor = dbStorage.scan(cursor, BatchSize, dbKeyRecords);
@@ -124,17 +151,19 @@ void databaseToCSVFile(::Database::DBStorage                               &dbSt
 
             csvStream << count << Sep << dbKey << Sep;
 
+            std::string label;
             if (dbRecord.isNull())
-                csvStream << "(null)";
+                label = "(null)";
             else if (dbRecord.label == LABEL_NONE)
-                csvStream << "(none)";
+                label = "(none)";
             else if (std::isprint((unsigned char)dbRecord.label)
                      && !std::isspace((unsigned char)dbRecord.label))
-                csvStream << (char)dbRecord.label;
+                label.assign(1, static_cast<char>(dbRecord.label));
             else
-                csvStream << '(' << (int)dbRecord.label << ')';
+                label = '(' + std::to_string(dbRecord.label) + ')';
 
-            csvStream << Sep << dbRecord.value << Sep << dbRecord.depth() << Sep;
+            csvStream << std::quoted(label, '"', '"') << Sep << dbRecord.value << Sep
+                      << dbRecord.depth() << Sep;
 
             switch (dbRecord.bound()) {
             case BOUND_EXACT: csvStream << "exact"; break;
@@ -143,27 +172,59 @@ void databaseToCSVFile(::Database::DBStorage                               &dbSt
             default: csvStream << "none"; break;
             }
 
-            std::stringstream ss;
-            ss << std::quoted(dbRecord.text);
-            std::string escapedText = ss.str();
-            // Esacpe all '\n' with "\\n" in text
+            std::string escapedText = dbRecord.text;
+            // Escape all '\n' with "\\n" in text
             // (\n is used to separate different board texts and may appear in comments)
             replaceAll(escapedText, "\n", "\\n");
-            // Esacpe all '\b' with "\\b" in text
+            // Escape all '\b' with "\\b" in text
             // (\b is used to separate sub-sections in the text)
             replaceAll(escapedText, "\b", "\\b");
-            // Remove all '\0' in text that may exist due to bug in early implementation
+            // Drop NUL bytes that stored texts may contain
             replaceAll(escapedText, std::string_view {"\0", 1}, "");
-            csvStream << Sep << escapedText << '\n';
+            csvStream << Sep << std::quoted(escapedText, '"', '"') << '\n';
             count++;
         }
-
+        requireWritable(csvStream, "csv");
     } while (cursor);
+
+    csvStream.flush();
+    requireWritable(csvStream, "csv");
 }
 
-size_t mergeDatabase(DBStorage &dbDst, DBStorage &dbSrc, OverwriteRule owRule)
+size_t mergeDatabase(DBStorage &dbDst,
+                     DBStorage &dbSrc,
+                     OverwriteRule owRule,
+                     DBStorage::SortedMergeSnapshot snapshot)
 {
     constexpr size_t BatchSize = 2000;
+    const int        exactBias = DatabaseCfg.search.overwriteExactBias;
+
+    DBStorage::SortedRecordProducer produce = [&](const DBStorage::SortedRecordSink &sink) {
+        DBKey              start {};
+        std::exception_ptr error;
+        dbSrc.scanRange(start, [&](const DBKeyView &key, const DBRecord &record) {
+            try {
+                return sink(key, record);
+            }
+            catch (...) {
+                error = std::current_exception();
+                return false;
+            }
+        });
+        if (error)
+            std::rethrow_exception(error);
+    };
+    DBStorage::SortedRecordConflictResolver resolve =
+        [=](const DBRecord &source, DBRecord &target) {
+            return mergeDatabaseRecord(source, target, owRule, exactBias);
+        };
+    if (auto populated = dbDst.tryPopulateEmptySorted(produce))
+        return *populated;
+    if (&dbDst == &dbSrc)
+        snapshot = DBStorage::SortedMergeSnapshot::CopiedReentrant;
+    const DBStorage::SortedMergeOptions mergeOptions {dbSrc.size(), snapshot};
+    if (auto merged = dbDst.tryMergeSorted(produce, resolve, mergeOptions))
+        return *merged;
 
     DBStorage::Cursor                       cursor;
     std::vector<std::pair<DBKey, DBRecord>> dbRecords;
@@ -173,35 +234,18 @@ size_t mergeDatabase(DBStorage &dbDst, DBStorage &dbSrc, OverwriteRule owRule)
         dbRecords.clear();
         cursor = dbSrc.scan(cursor, BatchSize, dbRecords);
 
-        for (auto &[dbKey, dbRecord] : dbRecords) {
+        for (const auto &[dbKey, dbRecord] : dbRecords) {
             // Scoped per key so a failed lookup merges against an empty record
             // instead of the previous key's contents.
             DBRecord oldRecord {};
-            if (!dbDst.get(dbKey, oldRecord, RECORD_MASK_ALL)
-                || checkOverwrite(oldRecord,
-                                  dbRecord,
-                                  owRule,
-                                  DatabaseCfg.search.overwriteExactBias,
-                                  0)) {
-                // Merge board texts.
-                dbRecord.copyBoardTextFrom(oldRecord, false);
-
-                // Merge comment if the newRecord does not have them.
-                if (!oldRecord.comment().empty() && dbRecord.comment().empty())
-                    dbRecord.setComment(oldRecord.comment());
-
+            if (!dbDst.get(dbKey, oldRecord, RECORD_MASK_ALL)) {
                 dbDst.set(dbKey, dbRecord, RECORD_MASK_ALL);
                 writeCount++;
             }
             else {
-                // Merge board texts.
-                oldRecord.copyBoardTextFrom(dbRecord, false);
-
-                // Merge comment if the oldRecord does not have them.
-                if (oldRecord.comment().empty() && !dbRecord.comment().empty())
-                    oldRecord.setComment(dbRecord.comment());
-
-                dbDst.set(dbKey, oldRecord, RECORD_MASK_TEXT);
+                const bool overwrite = resolve(dbRecord, oldRecord);
+                dbDst.set(dbKey, oldRecord, overwrite ? RECORD_MASK_ALL : RECORD_MASK_TEXT);
+                writeCount += overwrite;
             }
         }
 
@@ -210,13 +254,15 @@ size_t mergeDatabase(DBStorage &dbDst, DBStorage &dbSrc, OverwriteRule owRule)
     return writeCount;
 }
 
-size_t splitDatabase(DBStorage &dbSrc, DBStorage &dbDst, const Board &board, Rule rule)
+size_t splitDatabase(DBStorage &dbSrc,
+                     DBStorage &dbDst,
+                     const Board &board,
+                     Rule rule,
+                     BranchScope scope)
 {
     size_t sizeBeforeSplit = dbDst.size();
 
-    parallelWalkOnBoardClones(board, [&dbSrc, &dbDst, rule](Board &board, int id) {
-        copyDatabaseBranch(dbSrc, dbDst, board, rule, id, 0);
-    });
+    sweepCopyBranch(dbSrc, dbDst, constructDBKey(board, rule), scope);
 
     Board boardClone(board, nullptr);
     copyDatabasePathToRoot(dbSrc, dbDst, boardClone, rule);
@@ -236,6 +282,8 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
         DBKey    key = constructDBKey(board, rule);
         DBRecord oldRecord, newRecord = {LABEL_NONE};
         bool     hasOldRecord = dbDst.get(key, oldRecord);
+        const bool positionalOnly = board.ply() == 0 || board.getLastMove() == Pos::PASS;
+        std::string passTextComment;
 
         if (!text && !comment) {
             // Write empty record if no record exists
@@ -249,24 +297,22 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
 
         if (text && text->size() > 0) {
             const std::string &t = *text;
-            if (t[0] == 'W') {
-                newRecord.label = LABEL_WIN;
-                if (t.size() > 1) {
-                    int mateStepFromRoot = std::atoi(t.c_str() + 1);
-                    if (mateStepFromRoot > board.ply()) {
-                        newRecord.value = mated_in(mateStepFromRoot - board.ply());
-                        newRecord.setDepthBound(0, BOUND_EXACT);
-                    }
-                }
-            }
-            else if (t[0] == 'L') {
-                newRecord.label = LABEL_LOSE;
-                if (t.size() > 1) {
-                    int mateStepFromRoot = std::atoi(t.c_str() + 1);
-                    if (mateStepFromRoot > board.ply()) {
-                        newRecord.value = mate_in(mateStepFromRoot - board.ply());
-                        newRecord.setDepthBound(0, BOUND_EXACT);
-                    }
+            std::string        boardText;
+            if (t[0] == 'W' || t[0] == 'L') {
+                newRecord.label = t[0] == 'W' ? LABEL_WIN : LABEL_LOSE;
+                const size_t separator = t.find_first_not_of("0123456789", 1);
+                const bool combined = !positionalOnly && separator != std::string::npos
+                                      && separator > 1 && t[separator] == ' '
+                                      && separator + 1 < t.size();
+                const bool standalone = separator == std::string::npos && t.size() > 1;
+                if (combined && !DatabaseCfg.libfile.ignoreBoardText)
+                    boardText = decodeRenlibText(std::string_view(t).substr(separator + 1));
+
+                const int matePly = std::atoi(t.c_str() + 1);
+                if (matePly > board.ply() || ((combined || standalone) && matePly == board.ply())) {
+                    const int distance = matePly - board.ply();
+                    newRecord.value = t[0] == 'W' ? mated_in(distance) : mate_in(distance);
+                    newRecord.setDepthBound(0, BOUND_EXACT);
                 }
             }
             else if (t[0] == DatabaseCfg.libfile.blackWinMark && board.sideToMove() == BLACK) {
@@ -288,40 +334,64 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
                 newRecord.value = DBValue(t[0] == 'v' ? -value : value);
                 newRecord.setDepthBound(0, BOUND_EXACT);
             }
-            else if (board.ply() > 0 && !DatabaseCfg.libfile.ignoreBoardText) {
-                // Write parent record for board text, on the parent position.
-                ScopedRuleUndo rewind(board, rule);
-                DBClient       dbClient(dbDst, RECORD_MASK_TEXT);
-                dbClient.setBoardText(
-                    board,
-                    rule,
-                    rewind.lastMove(),
-                    LegacyFileCPToUTF8(t, DatabaseCfg.legacyFileCodePage));
+            else if (t == "D" || t == "d")
+                newRecord.label = LABEL_DRAW;
+            else if (t == "!")
+                newRecord.label = LABEL_FORCEMOVE;
+            else if (t == "X" || t == "x")
+                newRecord.label = LABEL_BLOCKMOVE;
+            else if (!DatabaseCfg.libfile.ignoreBoardText)
+                boardText = decodeRenlibText(t);
+
+            if (!boardText.empty()) {
+                if (positionalOnly) {
+                    // PASS and the synthetic root have no board-text coordinate.
+                    // Preserve unrecognized node text as a positional comment.
+                    passTextComment = std::move(boardText);
+                    replaceAll(passTextComment, "\r\n", "\n");
+                }
+                else {
+                    // Write parent record for board text, on the parent position.
+                    ScopedRuleUndo rewind(board, rule);
+                    DBClient       dbClient(dbDst, RECORD_MASK_TEXT);
+                    dbClient.setBoardText(board, rule, rewind.lastMove(), std::move(boardText));
+                }
             }
         }
 
-        if (comment && !DatabaseCfg.libfile.ignoreComment) {
-            std::string newCmt =
-                LegacyFileCPToUTF8(*comment, DatabaseCfg.legacyFileCodePage);
-            replaceAll(newCmt, "\r\n", "\n");
-
-            if (hasOldRecord) {
-                std::string cmt;
-                cmt = oldRecord.comment();
+        const bool importComment = comment && !DatabaseCfg.libfile.ignoreComment;
+        const bool convertedPassText = !passTextComment.empty();
+        if (importComment || convertedPassText) {
+            std::string cmt = hasOldRecord ? oldRecord.comment() : std::string {};
+            auto appendComment = [&](const std::string &part) {
                 if (!cmt.empty() && cmt.back() != '\b')
                     cmt.push_back('\b');
-                cmt.append(newCmt);
-                newRecord.setComment(cmt);
+                cmt.append(part);
+            };
+            if (convertedPassText)
+                appendComment(passTextComment);
+            if (importComment) {
+                std::string newCmt = decodeRenlibText(*comment);
+                replaceAll(newCmt, "\r\n", "\n");
+                appendComment(newCmt);
             }
-            else
-                newRecord.setComment(newCmt);
+            if (hasOldRecord)
+                newRecord.copyBoardTextFrom(oldRecord, false);
+            newRecord.setComment(cmt);
         }
 
         if (!hasOldRecord || checkOverwrite(oldRecord, newRecord, OverwriteRule::BetterValue)) {
             dbDst.set(key,
                       newRecord,
                       DBRecordMask((text ? RECORD_MASK_LVDB : RECORD_MASK_NONE)
-                                   | (comment ? RECORD_MASK_TEXT : RECORD_MASK_NONE)));
+                                   | ((importComment || convertedPassText) ? RECORD_MASK_TEXT
+                                                                         : RECORD_MASK_NONE)));
+            writeCount++;
+        }
+        else if (positionalOnly && (importComment || convertedPassText)) {
+            // Keep a stronger existing PASS/root label while importing annotations.
+            oldRecord.setComment(newRecord.comment());
+            dbDst.set(key, oldRecord, RECORD_MASK_TEXT);
             writeCount++;
         }
     };
@@ -334,7 +404,10 @@ size_t importLibToDatabase(DBStorage &dbDst, std::istream &libStream, Rule rule,
 size_t
 exportDatabaseToLib(DBClient &dbClient, std::ostream &libStream, const Board &board, Rule rule)
 {
-    return Renlib::exportDatabase(libStream, dbClient, board, rule);
+    size_t nodeCount = Renlib::exportDatabase(libStream, dbClient, board, rule);
+    libStream.flush();
+    requireWritable(libStream, "lib");
+    return nodeCount;
 }
 
 }  // namespace Database
