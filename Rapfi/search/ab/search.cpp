@@ -427,6 +427,7 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
         }
 
         if (bestMove) {
+            th.dbClient->sync();
             ctx.bestMove = bestMove;
             ctx.printer.printBestmoveWithoutSearch(th, bestMove, bestMoveValue, 0, nullptr);
             return nullptr;
