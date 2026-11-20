@@ -61,6 +61,142 @@ For more information on the Piskvork protocol, please see the [wiki](https://git
 
 
 
+### Database Storage Options
+
+The engine reads database settings from `config.toml`. Add these tables to an
+existing configuration to select YixinDB storage:
+
+```toml
+[database]
+type = "yixindb"
+url = "rapfi.db"
+enable_by_default = false
+
+[database.yixindb]
+compressed_save = true
+compression_level = 3
+save_on_close = true
+num_backups_on_save = 1
+ignore_corrupted = false
+
+[database.maintenance]
+default_threads = 0
+max_threads = 16
+```
+
+`compression_level` accepts integers from 0 to 12. Levels 0-2 use fast LZ4;
+levels 3-12 use LZ4HC, spending more CPU time to reduce file size. The default
+is 3, preserving the original Rapfi compression choice. Level 0 is still
+compressed; use `compressed_save = false` for uncompressed output. The level
+does not affect reading existing files or model weights. Each opened storage
+keeps its selected level until it is reopened.
+
+The standalone `database` command uses its own creation options:
+
+| TOML option under `database.yixindb` | Command-line option | Default |
+| --- | --- | --- |
+| `compressed_save` | `--yixindb-compressed-save` | `true` |
+| `compression_level` | `--yixindb-compression-level` | `3` |
+| `save_on_close` | `--yixindb-save-on-close` | `true` |
+| `num_backups_on_save` | `--yixindb-backup-on-save` (legacy boolean: zero or one backup) | `1` / `true` |
+| `ignore_corrupted` | `--yixindb-ignore-corrupted` | `false` |
+
+For example, `pbrain-rapfi database --url rapfi.db --yixindb-compression-level 0`
+selects fast compression. Use `--yixindb-compressed-save=false` for uncompressed
+output. The same creation options are accepted by `DBSPLIT` for its destination
+and by `DBMERGE` for its source; specify the level separately for each opened
+database.
+Run `pbrain-rapfi database --help` for the complete command-line help.
+
+Database key identity includes the black/white stone split as well as coordinates
+and side to move. Existing YXDB files remain readable; files in the older key
+order are sorted during loading when necessary. Distinct colored positions are
+preserved, while exact duplicates retain their first occurrence.
+
+New YixinDB files and every actual YixinDB save use YXDB version 2. The first
+metadata record declares `charset="UTF-8"` and `format_version=2`; data keys encode
+the color split and side to move directly, using compact keys for ordinary
+alternating positions. This preserves positions reached through multiple PASS
+moves without encoding PASS history. Raw and LZ4 files use the same versioned
+records, and compression remains at level 3 by default. Older binaries cannot
+safely edit V2 files: strict readers reject the first typed data key, while
+permissive readers may skip or misread records; an empty V2 file may still be
+accepted as empty.
+
+An existing legacy database upgrades to V2 when actual changes are saved by
+`DBFLUSH` or, with `save_on_close=true`, when the storage closes. Read-only
+sessions, no-op updates, and charset conversion during loading alone leave the
+existing file unchanged. `DBFLUSH` on a clean existing file also leaves its bytes
+unchanged, including an empty legacy file; it does not force a conversion.
+
+Keep a separate copy of the original legacy file if it must remain editable by
+older binaries. The configured `_bak<N>` rotation preserves only a bounded save
+history; later saves can replace the original legacy backup. With backups disabled,
+no rotated legacy copy is retained. To create a V2 copy while preserving the source,
+choose a distinct destination path that does not yet exist and start:
+
+```text
+pbrain-rapfi database --url migrated.db --yixindb-save-on-close=false
+```
+
+Then enter these database commands:
+
+```text
+DBMERGE --url legacy.db --yixindb-save-on-close=false
+DBFLUSH
+QUIT
+```
+
+Check that the merge and flush succeed before using the destination. The source
+remains unchanged; `--yixindb-save-on-close=false` applies to the source opened by
+`DBMERGE` as well as to the destination in this example. A new destination is saved
+in V2 even when the source is empty.
+
+An ordinary save fails if the captured snapshot cannot be written losslessly.
+This includes invalid key fields and text over 65,530 bytes. Validation or
+serialization failure preserves the existing primary file and leaves changes
+unsaved; correct or remove the offending record before retrying. A later publication
+or sync failure can report failure after a complete V2 file has replaced the primary;
+changes remain pending and a retry also writes V2. A successful save covers its
+captured snapshot; writes arriving afterward remain pending.
+
+`LABEL_NULL` is a structural scaffold with zero value, depth and bound and no text.
+`LABEL_NONE` is an ordinary undetermined record with optional evaluation or comment
+data. Writable `ALL`/`ALLT` queries register missing non-root positions as scaffolds;
+board-text annotations live on an ordinary parent record and register a missing
+child as a scaffold. Empty annotations do not create records. Completed searches
+and payload-bearing writes use an ordinary label while preserving their payload.
+
+Legacy null-label records with payload are normalized to `LABEL_NONE` in memory.
+An explicit save persists this repair; merely opening and closing an otherwise
+unchanged database preserves its original bytes. The next real edit follows the
+normal modified-save path. This changes raw labels and their overwrite/search
+treatment; it is not a behavior-neutral search refactor.
+
+Failed saves report the cause, a plain-language result, then
+`ERROR DATABASE SAVE FAILED result=... cause=... stage=...`.
+Results are `unchanged` (this attempt did not replace the database file),
+`restored` (a previous version was restored), `unconfirmed` (replacement occurred
+but confirmation failed), or `uncertain` (the file state is unresolved). An
+`unchanged` result does not imply that earlier attempts or other programs left
+the file untouched. Causes are `record`, `file`, `memory`, or `internal`; the
+stage remains a diagnostic detail. Recovery can report its own additional cause.
+Do not treat a failed save as complete or delete unresolved `.tmp` and
+`.replace.bak` files. Successful and no-op responses remain unchanged.
+
+Record errors use the copyable CLI key when it represents the exact stored key.
+Malformed or non-roundtrippable legacy keys retain their original numeric
+identity. Neither form logs comment contents. `YXEDITTEXTDATABASE` also rejects
+an oversized resulting UTF-8 record before mutation, including any retained board
+text in the 65,530-byte limit. Board-text edits enforce the same combined limit
+before changing the parent record or creating a child scaffold.
+
+Standalone `KEYSET` and `BOARDSET` reject out-of-range numeric fields, oversized
+text and null-label payloads before mutation. Use `label "(none)"` for an
+undetermined record with text or numeric data. Key dimensions and combined
+stone counts are checked before constructing the key; PASS color imbalances,
+rectangular keys and supported legacy coordinate representations remain valid.
+
 ## Build from source
 
 You can build Rapfi engine from source in an environment with [CMake](https://cmake.org/) installed. Rapfi can be compiled with common compilers with C++17 supports such as msvc, gcc and clang. With cmake and compiler installed and available from shell, Rapfi can be compiled with existing presets:

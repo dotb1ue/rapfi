@@ -24,9 +24,12 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <functional>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Database {
@@ -48,13 +51,15 @@ struct StonePos
     }
 };
 
-/// The three-way comparator of two database key.
+/// The three-way comparator of two database keys.
 /// DBKey is sorted using an "ascending" lexicographical order, in the following:
 ///     1. rule
 ///     2. board width
 ///     3. board height
-///     4. stone positions
-///     5. side to move (black=0, white=1)
+///     4. total stone count
+///     5. flat stone bytes (black block followed by white block)
+///     6. black stone count
+///     7. side to move (black=0, white=1)
 /// @return Negative if lhs < rhs; 0 if lhs == rhs; Positive if lhs > rhs.
 template <typename DBKey1, typename DBKey2>
 int databaseKeyCompare(const DBKey1 &lhs, const DBKey2 &rhs)
@@ -73,13 +78,15 @@ int databaseKeyCompare(const DBKey1 &lhs, const DBKey2 &rhs)
     if (int diff = std::memcmp(lhs.blackStonesBegin(), rhs.blackStonesBegin(), numBytesLhs);
         diff != 0)
         return diff;
+    if (int diff = (int)lhs.numBlackStones - (int)rhs.numBlackStones; diff != 0)
+        return diff;
 
     return (int)lhs.sideToMove - (int)rhs.sideToMove;
 }
 
 /// DBKey encodes the unique representation of one position, without redundancy of
-/// any symmetry and transposition. This is done by only storing the position of stones
-/// on board and the current side to move (which deals with possible pass moves).
+/// any symmetry and transposition. This is done by storing the positions and color
+/// split of stones on board and the current side to move (which deals with pass moves).
 struct DBKey
 {
     Rule     rule;
@@ -178,6 +185,47 @@ struct DBKey
     }
 };
 
+/// DBKeyView is a non-owning, trivially-copyable view of one database key.
+/// Scan visitors receive it instead of a DBKey so that iterating a storage does
+/// not materialize the large fixed-capacity DBKey stone array per entry.
+struct DBKeyView
+{
+    Rule            rule;
+    int8_t          boardWidth;
+    int8_t          boardHeight;
+    Color           sideToMove;
+    uint16_t        numBlackStones;
+    uint16_t        numWhiteStones;
+    const StonePos *stones;
+
+    int             numStones() const { return numBlackStones + numWhiteStones; }
+    const StonePos *blackStonesBegin() const { return stones; }
+    const StonePos *blackStonesEnd() const { return stones + numBlackStones; }
+    const StonePos *whiteStonesBegin() const { return blackStonesEnd(); }
+    const StonePos *whiteStonesEnd() const { return stones + numStones(); }
+
+    /// Materialize a full DBKey from this view.
+    explicit operator DBKey() const
+    {
+        DBKey key;
+        key.rule           = rule;
+        key.boardWidth     = boardWidth;
+        key.boardHeight    = boardHeight;
+        key.sideToMove     = sideToMove;
+        key.numBlackStones = numBlackStones;
+        key.numWhiteStones = numWhiteStones;
+        std::copy(stones, stones + numStones(), key.stones);
+        return key;
+    }
+};
+
+/// View a full DBKey; the key must outlive the returned view.
+inline DBKeyView keyView(const DBKey &key) noexcept
+{
+    return {key.rule,           key.boardWidth,     key.boardHeight, key.sideToMove,
+            key.numBlackStones, key.numWhiteStones, key.stones};
+}
+
 /// DBStorage class defines the common interface to all database storages.
 /// Subclass of DBStorage should implement storage functionaility (read/write/flush).
 /// All operations on the db storage instance should be atmoic and thread-safe, so
@@ -195,7 +243,8 @@ struct DBKey
 class DBStorage
 {
 public:
-    /// Close the db storage. The db storage should flush all its unsaved written records.
+    /// Close the db storage. Close-time persistence is backend-specific; call
+    /// flush() first when durability matters.
     virtual ~DBStorage() = default;
 
     /// @brief Read a database record with the given key.
@@ -205,6 +254,38 @@ public:
     /// @return True if read succeeded. False if read failed or there is no such key.
     virtual bool
     get(const DBKey &key, DBRecord &record, DBRecordMask mask = RECORD_MASK_ALL) noexcept = 0;
+
+    /// Presence probes available only during withReadAccess().
+    class ReadAccess
+    {
+    public:
+        virtual ~ReadAccess() = default;
+        virtual bool contains(const DBKey &key) const noexcept = 0;
+    };
+
+    /// Run presence probes while a backend may hold one reader lock. The access
+    /// object must not be retained or used after the callback. The callback must
+    /// not reenter this storage, nest read access, or mutate it. Exceptions from
+    /// the callback propagate after releasing any held lock. Backends without a
+    /// scoped reader use ordinary get() calls and provide no snapshot guarantee.
+    virtual void withReadAccess(const std::function<void(const ReadAccess &)> &read)
+    {
+        class Access final : public ReadAccess
+        {
+        public:
+            explicit Access(DBStorage &storage) : storage(storage) {}
+            bool contains(const DBKey &key) const noexcept override
+            {
+                DBRecord record {};
+                return storage.get(key, record, RECORD_MASK_NONE);
+            }
+
+        private:
+            DBStorage &storage;
+        };
+        Access access(*this);
+        read(access);
+    }
 
     /// Write a database record with the given key.
     /// @param key The key which uniquely identity one game position.
@@ -256,6 +337,194 @@ public:
     ///     converts to false once all entries have been iterated.
     virtual Cursor
     scan(Cursor cursor, size_t count, std::vector<std::pair<DBKey, DBRecord>> &out) noexcept = 0;
+
+    /// Visit every entry whose key is not less than startKey, in ascending
+    /// databaseKeyCompare order, until the visitor returns false or the end of
+    /// the storage is reached. The key view passed to the visitor is only valid
+    /// for the duration of that call. The visitor may access other storage
+    /// instances, but must not call back into this storage: the storage may
+    /// hold its reader lock across the whole iteration.
+    /// The default implementation replays the batched scan() interface;
+    /// concrete storages should override it with a direct seek.
+    virtual void
+    scanRange(const DBKey                                                   &startKey,
+              const std::function<bool(const DBKeyView &, const DBRecord &)> &visit) noexcept
+    {
+        Cursor                                  cursor;
+        std::vector<std::pair<DBKey, DBRecord>> batch;
+        constexpr size_t                        BatchSize = 1024;
+        do {
+            batch.clear();
+            cursor = scan(cursor, BatchSize, batch);
+            for (const auto &[key, record] : batch) {
+                if (databaseKeyCompare(key, startKey) < 0)
+                    continue;
+                if (!visit(keyView(key), record))
+                    return;
+            }
+        } while (cursor);
+    }
+
+    /// Result of selecting a key before reading its record during a range scan.
+    enum class ScanAction { Skip, Visit, Stop };
+
+    /// Scan a range with key selection and a record mask. Selection runs before
+    /// record materialization in backends that override this overload. A skipped
+    /// key is not visited. Stop or a false visitor result ends the scan.
+    /// Unselected record fields are zero or empty, and RECORD_MASK_NONE visits
+    /// keys without reading their contents.
+    /// Both callbacks have the same borrowed-view and no-reentry contract as the
+    /// full-record scanRange(). The default implementation provides equivalent
+    /// results through that interface, but cannot avoid its full-record reads.
+    virtual void
+    scanRange(const DBKey                                                   &startKey,
+              DBRecordMask                                                   mask,
+              const std::function<ScanAction(const DBKeyView &)>             &select,
+              const std::function<bool(const DBKeyView &, const DBRecord &)> &visit) noexcept
+    {
+        scanRange(startKey, [&](const DBKeyView &key, const DBRecord &record) {
+            ScanAction action = select(key);
+            if (action == ScanAction::Stop)
+                return false;
+            if (action == ScanAction::Visit) {
+                DBRecord selected {};
+                selected.copyFrom(record, mask);
+                return visit(key, selected);
+            }
+            return true;
+        });
+    }
+
+    /// Owning comparator range [lower, upper); a missing upper has no bound.
+    /// estimatedEntries estimates physical scan work, including shadowed entries,
+    /// rather than the number of visible entries or matches. It may overestimate.
+    struct ScanRange
+    {
+        DBKey                lower;
+        std::optional<DBKey> upper;
+        size_t               estimatedEntries = 0;
+    };
+
+    /// Plan disjoint ascending ranges without enumerating the whole storage.
+    /// Bounds are copied into the returned plan and do not borrow storage state.
+    /// Backends without efficient seekable partitions retain one serial range.
+    /// maxRanges == 0 requests one range. Invalid or empty bounds return none.
+    /// Plans do not freeze a snapshot: callers must exclude mutations when a
+    /// consistent scan across all ranges is required.
+    virtual std::vector<ScanRange>
+    partitionScanRange(const DBKey &startKey, const DBKey *endKey, size_t /*maxRanges*/) noexcept
+    {
+        if (endKey && databaseKeyCompare(startKey, *endKey) >= 0)
+            return {};
+        return {{startKey, endKey ? std::optional<DBKey>(*endKey) : std::nullopt, size()}};
+    }
+
+    /// Bounded masked scan with the same borrowed-view/no-reentry contract.
+    /// Stop at the exclusive upper bound before invoking either callback.
+    virtual void
+    scanRange(const ScanRange                                               &range,
+              DBRecordMask                                                   mask,
+              const std::function<ScanAction(const DBKeyView &)>             &select,
+              const std::function<bool(const DBKeyView &, const DBRecord &)> &visit) noexcept
+    {
+        if (range.upper && databaseKeyCompare(range.lower, *range.upper) >= 0)
+            return;
+        scanRange(range.lower, mask, [&](const DBKeyView &key) {
+            return range.upper && databaseKeyCompare(key, *range.upper) >= 0
+                       ? ScanAction::Stop
+                       : select(key);
+        }, visit);
+    }
+
+    using SortedRecordSink = std::function<bool(const DBKeyView &, const DBRecord &)>;
+    using SortedRecordProducer = std::function<void(const SortedRecordSink &)>;
+    /// Resolve a source conflict into a requested destination write. True
+    /// accepts the full payload; false applies only text. Accepted overwrites
+    /// count even when the resulting payload bytes match.
+    /// The resolver must be replayable and must not reenter either storage.
+    using SortedRecordConflictResolver = std::function<bool(const DBRecord &, DBRecord &)>;
+
+    enum class SortedMergeSnapshot { CopiedReentrant, BorrowedReadOnly };
+
+    struct SortedMergeOptions
+    {
+        std::optional<size_t> exactSourceCount;
+        SortedMergeSnapshot snapshot = SortedMergeSnapshot::CopiedReentrant;
+    };
+
+    /// Optionally populate a logically empty destination from strictly ascending
+    /// keys. The producer calls the sink with borrowed keys/records and stops
+    /// when it returns false. It may reenter the destination; no destination lock
+    /// is held while it runs. The producer and sink must not be retained.
+    /// Returns the published count, or nullopt when unsupported, nonempty, invalid
+    /// or no longer empty at publication. A decline publishes nothing; callers may
+    /// replay the producer through ordinary writes. Exceptions propagate without
+    /// partial publication. This tooling operation is deliberately not noexcept.
+    virtual std::optional<size_t> tryPopulateEmptySorted(const SortedRecordProducer & /*produce*/)
+    {
+        return std::nullopt;
+    }
+
+    /// Optionally merge strictly ascending keys into the destination, preserving
+    /// every existing destination key representation and full record on conflicts.
+    /// The producer has the same borrowed-view, stop and reentry contract as
+    /// tryPopulateEmptySorted(). It may be invoked for bounded admission and
+    /// again for construction, so each invocation must replay the same stream.
+    /// Returns newly inserted source keys, or nullopt
+    /// when unsupported, ineligible, invalid or changed before publication.
+    /// A decline publishes nothing, so callers may replay through ordinary writes.
+    /// Exceptions propagate without partial publication. A zero-insertion success
+    /// does not publish a new base or mark the destination dirty.
+    virtual std::optional<size_t> tryMergeSorted(const SortedRecordProducer & /*produce*/)
+    {
+        return std::nullopt;
+    }
+
+    /// Conflict-aware form of tryMergeSorted(). The resolver may change the
+    /// destination payload; its exact key representation is always preserved,
+    /// and an empty resolver keeps target records. Returns inserted keys plus
+    /// accepted overwrites. Publication and dirty state depend on actual payload
+    /// changes, independently of that count. Admission, replay, decline and
+    /// exception guarantees are unchanged.
+    /// The options may carry an exact count of the replayable source stream.
+    /// An observed count mismatch declines before publication. Unknown counts
+    /// retain bounded admission probing.
+    /// CopiedReentrant keeps the existing producer reentry contract.
+    /// BorrowedReadOnly may hold a destination read lock while producing:
+    /// the producer must not access the destination, including through aliases,
+    /// or wait for work that needs destination access. The caller must exclude
+    /// reciprocal operations and reverse source/destination lock dependencies.
+    /// Source and destination must be distinct instances. All other producer,
+    /// decline and exception guarantees still apply.
+    virtual std::optional<size_t>
+    tryMergeSorted(const SortedRecordProducer & /*produce*/,
+                   const SortedRecordConflictResolver & /*resolve*/,
+                   const SortedMergeOptions & /*options*/)
+    {
+        return std::nullopt;
+    }
+
+    /// Remove a batch of records under a single lock acquisition. Keys absent
+    /// from the storage are ignored.
+    /// @return The number of records actually removed.
+    virtual size_t delBatch(const DBKey *keys, size_t count) noexcept
+    {
+        // Base storages get the semantics without the batching win
+        size_t sizeBefore = size();
+        for (size_t i = 0; i < count; i++)
+            del(keys[i]);
+        return sizeBefore - size();
+    }
+
+    /// Write a batch of records under a single lock acquisition, with the same
+    /// per-record semantics as set(). Batches sorted in ascending key order
+    /// allow storages to insert with amortized-constant cost.
+    virtual void
+    setBatch(const std::pair<DBKey, DBRecord> *entries, size_t count, DBRecordMask mask) noexcept
+    {
+        for (size_t i = 0; i < count; i++)
+            set(entries[i].first, entries[i].second, mask);
+    }
 };
 
 /// The base exception class for a db storage error.

@@ -590,19 +590,11 @@ std::vector<std::pair<Pos, std::string>> DBClient::queryBoardTexts(const Board &
 
 void DBClient::setBoardText(const Board &board, Rule rule, Pos pos, std::string text)
 {
-    if (!board.isLegal(pos))
+    if (pos == Pos::PASS || !board.isLegal(pos))
         return;
 
-    DBRecord record, childRecord;
-    if (!query(board, rule, record))
-        record = DBRecord {LABEL_NONE};
-
-    {
-        ScopedRuleMove probe(board, rule, pos);
-        // Add new child record for board text
-        if (!text.empty() && !query(board, rule, childRecord))
-            save(board, rule, DBRecord {LABEL_NONE}, OverwriteRule::Always);
-    }
+    DBRecord record {};
+    bool     exists = query(board, rule, record);
 
     // Find the smallest canonical pos considering symmetries to set board text
     TransformType parentTrans;
@@ -610,6 +602,24 @@ void DBClient::setBoardText(const Board &board, Rule rule, Pos pos, std::string 
     Pos           canonicalPos = CanonicalPosMapper(parentKey, board.size(), parentTrans)(pos);
 
     record.setBoardText(canonicalPos, text);
+    if (record.text.size() > MaxRecordTextLength)
+        throw std::length_error("Board annotation not saved: the resulting record is "
+                                + std::to_string(record.text.size())
+                                + " bytes, over the 65,530-byte limit.");
+    bool hasText = !record.boardText(canonicalPos).empty();
+    if (!exists && !hasText)
+        return;
+
+    if (hasText) {
+        ScopedRuleMove probe(board, rule, pos);
+        DBRecord       childRecord;
+        // The annotation belongs to the parent; its missing child is a scaffold.
+        if (!query(board, rule, childRecord))
+            save(board, rule, DBRecord {}, OverwriteRule::Always);
+    }
+
+    if (record.isNull() && !record.text.empty())
+        record.label = LABEL_NONE;
     save(board, rule, record, OverwriteRule::Always);
 }
 

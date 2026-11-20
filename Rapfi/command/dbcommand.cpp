@@ -81,9 +81,10 @@ void saveDatabase(DBCommandContext &ctx)
 {
     if (ctx.storage) {
         auto startTime = now();
-        ctx.storage->flush();
-        auto endTime = now();
-        MESSAGEL("Saved database file using " << (endTime - startTime) << " ms.");
+        bool saved     = ctx.storage->flush();
+        auto endTime   = now();
+        if (saved)
+            MESSAGEL("Saved database file using " << (endTime - startTime) << " ms.");
     }
 }
 
@@ -246,11 +247,11 @@ void queryDatabaseAll(DBCommandContext &ctx, bool getPosition)
 
         MESSAGEL("DATABASE DONE");
 
-        // Insert a new none record if no record is found at this position
+        // Register the position with a structural placeholder if it is missing.
         if (!Database::DatabaseCfg.search.readonlyMode) {
             DBRecord record;
             if (ctx.board->ply() > 0 && !dbClient.query(*ctx.board, ctx.options.rule, record))
-                dbClient.save(*ctx.board, ctx.options.rule, DBRecord {LABEL_NONE}, OverwriteRule::Disabled);
+                dbClient.save(*ctx.board, ctx.options.rule, DBRecord {}, OverwriteRule::Disabled);
         }
     }
 }
@@ -306,8 +307,15 @@ void editDatabaseTVD(DBCommandContext &ctx)
         }
 
         DBClient dbClient(*ctx.storage, (DBRecordMask)updateMask);
-        DBRecord record {DBLabel(newLabel), DBValue(newValue)};
-        record.setDepthBound(newDepth, BOUND_EXACT);
+        DBRecord record {};
+        if (updateMask & RECORD_MASK_LABEL)
+            record.label = DBLabel(newLabel);
+        if (updateMask & RECORD_MASK_VALUE)
+            record.value = DBValue(newValue);
+        if (updateMask & RECORD_MASK_DEPTHBOUND)
+            record.setDepthBound(newDepth, BOUND_EXACT);
+        if (record.isNull() && (record.value || record.depthbound))
+            record.label = LABEL_NONE;
         dbClient.save(*ctx.board, ctx.options.rule, record, OverwriteRule::Always);
         dbClient.sync();
         queryDatabaseOne(ctx, false);
@@ -323,11 +331,19 @@ void editDatabaseText(DBCommandContext &ctx)
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
         DBClient dbClient(*ctx.storage, RECORD_MASK_TEXT);
-        DBRecord record;
-        if (!dbClient.query(*ctx.board, ctx.options.rule, record))
-            record = DBRecord {LABEL_NONE};
+        DBRecord record {};
+        bool     exists = dbClient.query(*ctx.board, ctx.options.rule, record);
 
         record.setComment(ConsoleCPToUTF8(newText));
+        if (!exists && record.text.empty())
+            return;
+        if (record.isNull() && !record.text.empty())
+            record.label = LABEL_NONE;
+        if (record.text.size() > MaxRecordTextLength) {
+            ERRORL("Comment not saved: it is " << record.text.size()
+                   << " bytes, over the 65,530-byte limit.");
+            return;
+        }
         dbClient.save(*ctx.board, ctx.options.rule, record, OverwriteRule::Always);
     }
 }
@@ -346,10 +362,19 @@ void editDatabaseBoardLabel(DBCommandContext &ctx)
     auto pos = parseLegalCoord(ss, *ctx.board);
     if (!pos.has_value())
         return;
+    if (*pos == Pos::PASS) {
+        ERRORL("PASS has no board-text coordinate.");
+        return;
+    }
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
         DBClient dbClient(*ctx.storage, RECORD_MASK_TEXT);
-        dbClient.setBoardText(*ctx.board, ctx.options.rule, *pos, ConsoleCPToUTF8(newText));
+        try {
+            dbClient.setBoardText(*ctx.board, ctx.options.rule, *pos, ConsoleCPToUTF8(newText));
+        }
+        catch (const std::length_error &e) {
+            ERRORL(e.what());
+        }
     }
 }
 

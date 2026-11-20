@@ -923,11 +923,12 @@ void writeDatabaseRecord(Board              &board,
             Database::DBRecord newRecord;
 
             // Assign determined label if we have a sure win/loss
-            // Do not inherit determined label from queried record,
-            // only write determined label when we have searched it.
+            // Only inherit ordinary non-determined labels; completed results
+            // must not retain a structural null label.
             newRecord.label = isWin    ? Database::LABEL_LOSE  // Loss for opponent
                               : isLoss ? Database::LABEL_WIN   // Win for opponent
-                              : db.hit && !Database::isDeterminedLabel(db.record.label)
+                              : db.hit && !db.record.isNull()
+                                        && !Database::isDeterminedLabel(db.record.label)
                                   ? db.record.label
                                   : Database::LABEL_NONE;
             newRecord.value = searchValueToStoredValue(bestValue, ss->ply);

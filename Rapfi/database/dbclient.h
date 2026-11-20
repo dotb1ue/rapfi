@@ -91,6 +91,8 @@ public:
     std::vector<std::pair<Pos, std::string>> queryBoardTexts(const Board &board, Rule rule);
 
     /// Update the utf-8 board text of an empty pos on board.
+    /// PASS and illegal positions are ignored because they have no board-text coordinate.
+    /// Throws std::length_error before changing either record if the combined text is too long.
     void setBoardText(const Board &board, Rule rule, Pos pos, std::string text);
 
     /// Save a new DBRecord of current position into the database.
