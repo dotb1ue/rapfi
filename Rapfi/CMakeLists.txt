@@ -175,10 +175,14 @@ set(CORE_SOURCES
     database/dbarena.cpp
     database/dbclient.cpp
     database/dbconfig.cpp
+    database/dbkeycodec.cpp
     database/dbsweep.cpp
     database/dbutils.cpp
     database/dbtypes.cpp
     database/durablefile.cpp
+    database/nativeformat.cpp
+    database/nativerun.cpp
+    database/randomaccessfile.cpp
     database/renlib.cpp
     database/yxdbcompressor.cpp
     database/yxdbformat.cpp
@@ -262,11 +266,15 @@ set(HEADERS
     database/dbarena.h
     database/dbclient.h
     database/dbconfig.h
+    database/dbkeycodec.h
     database/dbstorage.h
     database/dbsweep.h
     database/dbtypes.h
     database/dbutils.h
     database/durablefile.h
+    database/nativeformat.h
+    database/nativerun.h
+    database/randomaccessfile.h
     database/renlib.h
     database/yxdbcompressor.h
     database/yxdbformat.h
