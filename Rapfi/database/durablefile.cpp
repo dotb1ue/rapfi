@@ -20,7 +20,30 @@
 
 #if defined(__EMSCRIPTEN__)
 
+    #include <cerrno>
+    #include <emscripten/em_asm.h>
+
 namespace Database::DurableFile {
+
+bool moveFreshFile(const std::filesystem::path &source,
+                   const std::filesystem::path &destination,
+                   std::error_code &error) noexcept
+{
+    int result = MAIN_THREAD_EM_ASM_INT({
+        var target = UTF8ToString($1);
+        var status = FS.analyzePath(target, true);
+        if (status.exists) return $2;
+        if (status.error !== $3) return status.error || $4;
+        try {
+            FS.rename(UTF8ToString($0), target);
+            return 0;
+        } catch (failure) {
+            return failure.errno || $4;
+        }
+    }, source.c_str(), destination.c_str(), EEXIST, ENOENT, EIO);
+    error.assign(result, std::generic_category());
+    return !error;
+}
 
 bool syncFile(const std::filesystem::path &, std::error_code &error) noexcept
 {
@@ -194,13 +217,11 @@ ReplaceOutcome recoverableReplace(const std::filesystem::path &source,
         return ReplaceOutcome::RecoveryRequired;
     }
 
-    if (!MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        DWORD moveError = GetLastError();
+    if (!moveFreshFile(source, destination, error)) {
         // A destination that appeared after the absence check must be validated
         // by the caller. Replacing it here would have no established old payload
         // to place in the recovery backup.
         destinationAttributes = GetFileAttributesW(destination.c_str());
-        setWindowsError(error, moveError);
         if (destinationAttributes != INVALID_FILE_ATTRIBUTES)
             return ReplaceOutcome::RecoveryRequired;
         DWORD secondAttributeError = GetLastError();
@@ -208,8 +229,19 @@ ReplaceOutcome recoverableReplace(const std::filesystem::path &source,
                                                         : ReplaceOutcome::RecoveryRequired;
     }
 
-    error.clear();
     return ReplaceOutcome::Published;
+}
+
+bool moveFreshFile(const std::filesystem::path &source,
+                   const std::filesystem::path &destination,
+                   std::error_code &error) noexcept
+{
+    if (!MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        setWindowsError(error);
+        return false;
+    }
+    error.clear();
+    return true;
 }
 
 bool restoreBackup(const std::filesystem::path &recoveryBackup,
@@ -237,13 +269,7 @@ bool restoreBackup(const std::filesystem::path &recoveryBackup,
         }
     }
 
-    if (!MoveFileExW(recoveryBackup.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        setWindowsError(error);
-        return false;
-    }
-
-    error.clear();
-    return true;
+    return moveFreshFile(recoveryBackup, destination, error);
 }
 
 bool syncParentDirectory(const std::filesystem::path &, std::error_code &error) noexcept
@@ -275,6 +301,10 @@ void failNextReplaceForTesting(ReplaceFailureForTesting failure) noexcept
     #include <cstdio>
     #include <fcntl.h>
     #include <unistd.h>
+    #if defined(__linux__)
+        #include <linux/fs.h>
+        #include <sys/syscall.h>
+    #endif
 
 namespace {
 
@@ -303,6 +333,32 @@ bool syncDescriptor(int descriptor, std::error_code &error) noexcept
 }  // namespace
 
 namespace Database::DurableFile {
+
+bool moveFreshFile(const std::filesystem::path &source,
+                   const std::filesystem::path &destination,
+                   std::error_code &error) noexcept
+{
+    error.clear();
+#if defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    if (::syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(),
+                  RENAME_NOREPLACE) == 0)
+        return true;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+        error.assign(errno, std::generic_category());
+        return false;
+    }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (::renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) == 0)
+        return true;
+    if (errno != ENOTSUP) {
+        error.assign(errno, std::generic_category());
+        return false;
+    }
+#endif
+    if (::link(source.c_str(), destination.c_str()) || ::unlink(source.c_str()))
+        error.assign(errno, std::generic_category());
+    return !error;
+}
 
 bool syncFile(const std::filesystem::path &path, std::error_code &error) noexcept
 {
