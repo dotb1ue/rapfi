@@ -128,7 +128,7 @@ static_assert(offsetof(ValueSumType, group) % 64 == 0);
 static_assert(offsetof(ValueSumType, small_value_feature) % 64 == 0);
 static_assert(offsetof(ValueSumType, large_value_feature) % 64 == 0);
 
-class Accumulator : private MixAccumulatorState<ValueSumType, FeatureDim, FeatDWConvDim>
+class Accumulator : private MixAccumulatorState<Accumulator, ValueSumType, FeatureDim, FeatDWConvDim>
 {
 public:
     explicit Accumulator(int boardSize) : MixAccumulatorState(boardSize) {}
@@ -136,7 +136,9 @@ public:
     /// Init accumulator state to empty board.
     void clear(const Weight &w);
     /// Incrementally update the network state for a stone of pieceColor placed at (x, y).
-    void move(const Weight &w, Color pieceColor, int x, int y);
+    void move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode);
+    using MixAccumulatorState::finishDeferred;
+    using MixAccumulatorState::reuseForSibling;
     using MixAccumulatorState::undo;
 
     void updateSharedSmallHead(const Weight &w);
@@ -152,6 +154,15 @@ public:
     void evaluatePolicyLarge(const Weight &w, PolicyBuffer &policyBuffer);
 
 private:
+    friend MixAccumulatorState;
+
+    template <bool FinishConv, bool Exclude = false>
+    void poolBox(OutputBox   box,
+                 int         firstRow,
+                 int         fromVersion,
+                 GroupDelta &delta,
+                 OutputBox   exclude = {});
+
     int getBucketIndex() { return 0; }
 };
 
@@ -259,135 +270,67 @@ namespace Evaluation::mix10 {
 void Accumulator::clear(const Weight &w)
 {
     if (currentVersion == -1) {
-        // Init mapConv to bias
-        for (int i = 0; i < outerBoardSize * outerBoardSize; i++)
-            simd::copy<FeatDWConvDim>(mapConv[i].data(), w.feature_dwconv_bias);
-        // Init valueSum to zeros
-        auto &valueSum = valueSumTable[0];
-        simd::zero<FeatureDim>(valueSum.global.data());
-        for (int i = 0; i < ValueSumType::NGroup; i++)
-            for (int j = 0; j < ValueSumType::NGroup; j++)
-                simd::zero<FeatureDim>(valueSum.group[i][j].data());
-
-        typedef Batch<FeatureDim, int16_t>    FeatB;
-        typedef Batch<FeatDWConvDim, int16_t> ConvB;
-        typedef Batch<FeatureDim, int32_t>    VSumB;
-
-        auto addToAccumulator = [](std::array<int32_t, FeatureDim> &vSum, auto v0, auto v1, int b) {
-            auto vSumPtr = vSum.data() + b * 2 * VSumB::RegWidth;
-            auto vSum0   = I32LS::load(vSumPtr);
-            auto vSum1   = I32LS::load(vSumPtr + VSumB::RegWidth);
-            vSum0        = I32Op::add(vSum0, v0);
-            vSum1        = I32Op::add(vSum1, v1);
-            I32LS::store(vSumPtr, vSum0);
-            I32LS::store(vSumPtr + VSumB::RegWidth, vSum1);
-        };
-
-        for (int y = 0, innerIdx = 0; y < boardSize; y++) {
-            for (int x = 0; x < boardSize; x++, innerIdx++) {
-                // Init mapSum from four directions
-                simd::zero<FeatureDim>(mapSum[innerIdx].data());
-                for (int dir = 0; dir < 4; dir++)
-                    simd::add<FeatureDim>(mapSum[innerIdx].data(),
-                                          mapSum[innerIdx].data(),
-                                          w.mapping[dir / 2][indexTable[innerIdx][dir]]);
-
-                // Init mapConv from mapSum
-                for (int b = 0; b < ConvB::NumBatch; b++) {
-                    auto feature = I16LS::load(mapSum[innerIdx].data() + b * FeatB::RegWidth);
-                    feature      = I16Op::max(feature, I16Op::setzero());
-                    feature      = I16Op::slli<2>(feature);  // mul 4
-                    // Apply feature depthwise conv
-                    for (int dy = 0; dy <= 2; dy++) {
-                        int yi = y + dy;
-                        for (int dx = 0; dx <= 2; dx++) {
-                            int xi       = x + dx;
-                            int outerIdx = xi + yi * outerBoardSize;
-
-                            auto *convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
-                            auto  convW     = I16LS::load(convWeightBase + b * ConvB::RegWidth);
-                            auto  deltaFeat = I16Op::mulhi(convW, feature);
-                            auto  convPtr   = mapConv[outerIdx].data() + b * FeatB::RegWidth;
-                            auto  convFeat  = I16LS::load(convPtr);
-                            convFeat        = I16Op::add(convFeat, deltaFeat);
-                            I16LS::store(convPtr, convFeat);
-                        }
-                    }
-                }
-
-                // Add map feature to map value sum
-                for (int b = ConvB::NumBatch; b < FeatB::NumBatch; b++) {
-                    auto feature  = I16LS::load(mapSum[innerIdx].data() + b * FeatB::RegWidth);
-                    feature       = I16Op::max(feature, I16Op::setzero());
-                    auto [v0, v1] = Convert<int16_t, int32_t>::convert(feature);
-
-                    addToAccumulator(valueSum.global, v0, v1, b);
-                    addToAccumulator(valueSum.group[groupIndex[y]][groupIndex[x]], v0, v1, b);
-                }
-            }
-        }
-
-        // Init valueSum by adding all dwconv value features
-        for (int y = 0, outerIdx = outerBoardSize + 1; y < boardSize; y++, outerIdx += 2) {
-            for (int x = 0; x < boardSize; x++, outerIdx++) {
-                for (int b = 0; b < ConvB::NumBatch; b++) {
-                    auto feature  = I16LS::load(mapConv[outerIdx].data() + b * ConvB::RegWidth);
-                    feature       = I16Op::max(feature, I16Op::setzero());  // relu
-                    auto [v0, v1] = Convert<int16_t, int32_t>::convert(feature);
-
-                    addToAccumulator(valueSum.global, v0, v1, b);
-                    addToAccumulator(valueSum.group[groupIndex[y]][groupIndex[x]], v0, v1, b);
-                }
-            }
-        }
-
-        valueSum.small_value_feature_valid = false;
-        valueSum.large_value_feature_valid = false;
+        initializeEmptyMaps(w, [&](int mapping, uint32_t shape) {
+            return w.mapping[mapping][shape];
+        });
+        valueSumTable[0].small_value_feature_valid = false;
+        valueSumTable[0].large_value_feature_valid = false;
     }
-
-    // Reset version and init version table to be zeros
     currentVersion = 0;
 }
 
-void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
+// New rows form a dense rectangle. Only the ancestor row needs an index lookup.
+template <bool FinishConv, bool Exclude>
+void Accumulator::poolBox(OutputBox   box,
+                          int         firstRow,
+                          int         fromVersion,
+                          GroupDelta &delta,
+                          OutputBox   exclude)
+{
+    using ConvB            = Batch<FeatDWConvDim, int16_t>;
+    const auto *oldIndices = versionOuterIndexTable + fromVersion * outerBoardSize * outerBoardSize;
+    for (int y = box.y0; y < box.y1; ++y, firstRow += box.x1 - box.x0) {
+        const auto *indices  = oldIndices + y * outerBoardSize;
+        const int   gy       = groupIndex[y - 1];
+        auto        poolSpan = [&](int begin, int end) {
+            for (int x = begin; x < end; ++x) {
+                const auto &oldRow = mapConv[indices[x]];
+                auto       &newRow = mapConv[firstRow + x - box.x0];
+                auto       &group  = delta[gy][groupIndex[x - 1]];
+                for (int b = 0; b < ConvB::NumBatch; ++b) {
+                    const int offset = b * ConvB::RegWidth;
+                    auto      oldF   = I16LS::load(oldRow.data() + offset);
+                    auto      newF   = I16LS::load(newRow.data() + offset);
+                    if constexpr (FinishConv) {
+                        newF = I16Op::add(oldF, newF);
+                        I16LS::store(newRow.data() + offset, newF);
+                    }
+                    auto diff        = I16Op::sub(I16Op::max(newF, I16Op::setzero()),
+                                           I16Op::max(oldF, I16Op::setzero()));
+                    auto [lo, hi]    = Convert<int16_t, int32_t>::convert(diff);
+                    group[2 * b]     = I32Op::add(group[2 * b], lo);
+                    group[2 * b + 1] = I32Op::add(group[2 * b + 1], hi);
+                }
+            }
+        };
+        if constexpr (Exclude) {
+            if (y >= exclude.y0 && y < exclude.y1) {
+                poolSpan(box.x0, std::min(box.x1, exclude.x0));
+                poolSpan(std::max(box.x0, exclude.x1), box.x1);
+                continue;
+            }
+        }
+        poolSpan(box.x0, box.x1);
+    }
+}
+
+void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode)
 {
     assert(pieceColor == BLACK || pieceColor == WHITE);
 
-    // Copy version info to the next ply
-    const int       innerBoardSizeSqr       = boardSize * boardSize;
-    const int       outerBoardSizeSqr       = outerBoardSize * outerBoardSize;
-    const int       innerVersionIdxBasePrev = currentVersion * innerBoardSizeSqr;
-    const int       outerVersionIdxBasePrev = currentVersion * outerBoardSizeSqr;
-    const int       innerVersionIdxBase     = innerVersionIdxBasePrev + innerBoardSizeSqr;
-    const int       outerVersionIdxBase     = outerVersionIdxBasePrev + outerBoardSizeSqr;
-    const ChangeNum changeNum               = versionChangeNumTable[currentVersion];
-    std::copy_n(versionInnerIndexTable + innerVersionIdxBasePrev,
-                innerBoardSizeSqr,
-                versionInnerIndexTable + innerVersionIdxBase);
-    std::copy_n(versionOuterIndexTable + outerVersionIdxBasePrev,
-                outerBoardSizeSqr,
-                versionOuterIndexTable + outerVersionIdxBase);
-
-    typedef Batch<FeatureDim, int16_t>    FeatB;
-    typedef Batch<FeatDWConvDim, int16_t> ConvB;
-    typedef Batch<FeatureDim, int32_t>    VSumB;
-
-    // Subtract value feature sum
-    int x0            = std::max(x - 6 + 1, 1);
-    int y0            = std::max(y - 6 + 1, 1);
-    int x1            = std::min(x + 6 + 1, boardSize);
-    int y1            = std::min(y + 6 + 1, boardSize);
-    int newMapConvIdx = changeNum.outer;
-    for (int yi = y0, outerIdxBase = y0 * outerBoardSize; yi <= y1;
-         yi++, outerIdxBase += outerBoardSize) {
-        for (int xi = x0; xi <= x1; xi++) {
-            int outerIdx                                           = xi + outerIdxBase;
-            versionOuterIndexTable[outerVersionIdxBase + outerIdx] = newMapConvIdx;
-            for (int b = 0; b < ConvB::NumBatch; b++)
-                I16LS::store(mapConv[newMapConvIdx].data() + b * ConvB::RegWidth, I16Op::setzero());
-            newMapConvIdx++;
-        }
-    }
+    using FeatB = Batch<FeatureDim, int16_t>;
+    using ConvB = Batch<FeatDWConvDim, int16_t>;
+    const auto maps = prepareMoveMaps(x, y, mode);
 
     struct OnePointChange
     {
@@ -404,7 +347,7 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
 
     // Update shape table and record changes
     const int boardSizeSub1 = boardSize - 1;
-    int       newMapIdx     = changeNum.inner;
+    int       newMapIdx     = maps.start.inner;
     for (int dir = 0; dir < 4; dir++) {
         for (int dist = -5; dist <= 5; dist++) {
             int xi = x + dist * DX[dir];
@@ -419,7 +362,7 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
             c.x                        = xi;
             c.y                        = yi;
             c.mappingIdx               = dir / 2;  // 0,1 -> 0; 2,3 -> 1
-            c.oldMapIdx                = versionInnerIndexTable[innerVersionIdxBase + innerIdx];
+            c.oldMapIdx                = maps.inner[innerIdx];
             c.newMapIdx                = newMapIdx;
             c.oldShape                 = indexTable[c.oldMapIdx][dir];
             c.newShape                 = c.oldShape + dPower3 * Power3[dist + 5];
@@ -427,19 +370,11 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
             indexTable[newMapIdx][dir] = c.newShape;
             assert(c.newShape < ShapeNum);
 
-            versionInnerIndexTable[innerVersionIdxBase + innerIdx] = newMapIdx++;
+            maps.inner[innerIdx] = newMapIdx++;
         }
     }
 
-    // Init value sum accumulator
-    I32Op::R vSumGlobal[VSumB::NumBatch];
-    I32Op::R vSumGroup[ValueSumType::NGroup][ValueSumType::NGroup][VSumB::NumBatch];
-    for (int b = 0; b < VSumB::NumBatch; b++)
-        vSumGlobal[b] = I32Op::setzero();
-    for (int i = 0; i < ValueSumType::NGroup; i++)
-        for (int j = 0; j < ValueSumType::NGroup; j++)
-            for (int b = 0; b < VSumB::NumBatch; b++)
-                vSumGroup[i][j][b] = I32Op::setzero();
+    GroupDelta vSumGroup {};
 
     // Incremental update feature sum
     for (int i = 0; i < changeCount; i++) {
@@ -490,13 +425,13 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
         };
         if (c.x > 0 && c.x < boardSizeSub1 && c.y > 0 && c.y < boardSizeSub1) {
             // All nine outputs are in this move's dense rectangle.
-            const int width = x1 - x0 + 1;
-            const int first = changeNum.outer + (c.y - y0) * width + (c.x - x0);
+            const int width = maps.box.x1 - maps.box.x0;
+            const int first = maps.start.outer + (c.y - maps.box.y0) * width + (c.x - maps.box.x0);
             scatter([&](int dy, int dx) { return first + dy * width + dx; });
         }
         else {
             const auto *indices =
-                versionOuterIndexTable + outerVersionIdxBase + c.y * outerBoardSize + c.x;
+                maps.outer + c.y * outerBoardSize + c.x;
             scatter([&](int dy, int dx) { return indices[dy * outerBoardSize + dx]; });
         }
 
@@ -505,65 +440,19 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
             auto deltaF             = I16Op::sub(newFeats[b], oldFeats[b]);
             auto [deltaF0, deltaF1] = Convert<int16_t, int32_t>::convert(deltaF);
 
-            const int offset       = 2 * b;
-            vSumGlobal[offset + 0] = I32Op::add(vSumGlobal[offset + 0], deltaF0);
-            vSumGlobal[offset + 1] = I32Op::add(vSumGlobal[offset + 1], deltaF1);
-            auto &vGroup           = vSumGroup[groupIndex[c.y]][groupIndex[c.x]];
+            const int offset = 2 * b;
+            auto &vGroup = vSumGroup[groupIndex[c.y]][groupIndex[c.x]];
             vGroup[offset + 0]     = I32Op::add(vGroup[offset + 0], deltaF0);
             vGroup[offset + 1]     = I32Op::add(vGroup[offset + 1], deltaF1);
         }
     }
 
-    // Add value feature sum
-    newMapConvIdx = changeNum.outer;
-    for (int yi = y0, outerIdxBase = y0 * outerBoardSize; yi <= y1;
-         yi++, outerIdxBase += outerBoardSize) {
-        int i = groupIndex[yi - 1];
-        for (int xi = x0; xi <= x1; xi++) {
-            int j             = groupIndex[xi - 1];
-            int outerIdx      = xi + outerIdxBase;
-            int oldMapConvIdx = versionOuterIndexTable[outerVersionIdxBasePrev + outerIdx];
-            for (int b = 0; b < ConvB::NumBatch; b++) {
-                auto oldConvF   = I16LS::load(mapConv[oldMapConvIdx].data() + b * ConvB::RegWidth);
-                auto deltaConvF = I16LS::load(mapConv[newMapConvIdx].data() + b * ConvB::RegWidth);
-                auto newConvF   = I16Op::add(oldConvF, deltaConvF);
-                I16LS::store(mapConv[newMapConvIdx].data() + b * ConvB::RegWidth, newConvF);
-                oldConvF      = I16Op::max(oldConvF, I16Op::setzero());  // relu
-                newConvF      = I16Op::max(newConvF, I16Op::setzero());  // relu
-                auto deltaF   = I16Op::sub(newConvF, oldConvF);
-                auto [v0, v1] = Convert<int16_t, int32_t>::convert(deltaF);
-
-                const int offset            = 2 * b;
-                vSumGlobal[offset + 0]      = I32Op::add(vSumGlobal[offset + 0], v0);
-                vSumGlobal[offset + 1]      = I32Op::add(vSumGlobal[offset + 1], v1);
-                vSumGroup[i][j][offset + 0] = I32Op::add(vSumGroup[i][j][offset + 0], v0);
-                vSumGroup[i][j][offset + 1] = I32Op::add(vSumGroup[i][j][offset + 1], v1);
-            }
-            newMapConvIdx++;
-        }
-    }
-
-    // Move to next version
-    currentVersion++;
-    versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(newMapConvIdx)};
-
-    // Store value sum
-    auto &valueSumOld = valueSumTable[currentVersion - 1];
-    auto &valueSumNew = valueSumTable[currentVersion];
-    for (int b = 0; b < VSumB::NumBatch; b++) {
-        auto vOld = I32LS::load(valueSumOld.global.data() + b * VSumB::RegWidth);
-        auto vNew = I32Op::add(vOld, vSumGlobal[b]);
-        I32LS::store(valueSumNew.global.data() + b * VSumB::RegWidth, vNew);
-    }
-    for (int i = 0; i < ValueSumType::NGroup; i++)
-        for (int j = 0; j < ValueSumType::NGroup; j++)
-            for (int b = 0; b < VSumB::NumBatch; b++) {
-                auto vOld = I32LS::load(valueSumOld.group[i][j].data() + b * VSumB::RegWidth);
-                auto vNew = I32Op::add(vOld, vSumGroup[i][j][b]);
-                I32LS::store(valueSumNew.group[i][j].data() + b * VSumB::RegWidth, vNew);
-            }
-    valueSumNew.small_value_feature_valid = false;
-    valueSumNew.large_value_feature_valid = false;
+    ++currentVersion;
+    versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), maps.outerEnd};
+    // A sibling reuses this version slot with new features.
+    valueSumTable[currentVersion].small_value_feature_valid = false;
+    valueSumTable[currentVersion].large_value_feature_valid = false;
+    poolMove(mode, maps.box, vSumGroup);
 }
 
 void Accumulator::updateSharedSmallHead(const Weight &w)
@@ -956,7 +845,7 @@ void Evaluator::evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, A
 
 void Evaluator::flushMoveCache(Color side)
 {
-    applyMoveCache(side, moveCache[side], *accumulator[side], *weight[side]);
+    applyPairedMoveCache(side, moveCache[side], *accumulator[side], *weight[side]);
 }
 
 void Evaluator::addCache(Color side, int x, int y, bool isUndo)
