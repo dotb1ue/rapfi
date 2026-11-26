@@ -134,7 +134,6 @@ bool Node::createEdges(MovePicker &movePicker, std::atomic<size_t> *allocCounter
     uint32_t numEdges = 0;
     // Moves from the move picker should be sorted
     while (Pos move = movePicker()) {
-        assert(movePicker.hasPolicyScore());
         assert(movePicker.hasNormalizedPolicy());
         moveList[numEdges]   = move;
         policyList[numEdges] = movePicker.curMoveNormalizePolicy();
