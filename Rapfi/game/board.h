@@ -137,6 +137,9 @@ public:
     explicit Board(const Board &other, Search::SearchThread *thread);
     Board(const Board &) = delete;
 
+    /// Replace the position from a same-size board, retaining the destination thread binding.
+    void copyPositionFrom(const Board &other);
+
     // ------------------------------------------------------------------------
     // board modifier (and dynamic dispatch version)
 

@@ -128,17 +128,30 @@ Board::Board(int boardSize, CandidateRange candRange)
 Board::Board(const Board &other, Search::SearchThread *thread)
     : boardSize(other.boardSize)
     , boardCellCount(other.boardCellCount)
-    , moveCount(other.moveCount)
-    , passCount {other.passCount[0], other.passCount[1]}
-    , currentSide(other.currentSide)
-    , currentZobristKey(other.currentZobristKey)
-    , candidateRange(other.candidateRange)
-    , candidateRangeSize(other.candidateRangeSize)
-    , candAreaExpandDist(other.candAreaExpandDist)
+    , stateInfos(std::make_unique<StateInfo[]>(1 + boardCellCount * 2))
+    , moveRestores(std::make_unique<MoveRestore[]>(1 + boardCellCount * 2))
+    , candJournal(std::make_unique<CandJournalEntry[]>(CAND_JOURNAL_CAPACITY))
     , evaluator_(thread ? thread->evaluator.get() : nullptr)
     , thisThread_(thread)
 {
-    candStencil.build(candidateRange, candidateRangeSize);
+    copyPositionFrom(other);
+}
+
+void Board::copyPositionFrom(const Board &other)
+{
+    assert(boardSize == other.boardSize);
+    if (this == &other)
+        return;
+
+    moveCount          = other.moveCount;
+    passCount[BLACK]   = other.passCount[BLACK];
+    passCount[WHITE]   = other.passCount[WHITE];
+    currentSide        = other.currentSide;
+    currentZobristKey  = other.currentZobristKey;
+    candidateRange     = other.candidateRange;
+    candidateRangeSize = other.candidateRangeSize;
+    candAreaExpandDist = other.candAreaExpandDist;
+    candStencil        = other.candStencil;
     std::copy_n(&other.pattern2xs[0][0], FULL_BOARD_CELL_COUNT * 4, &pattern2xs[0][0]);
     std::copy_n(other.pattern4x2, FULL_BOARD_CELL_COUNT, pattern4x2);
     std::copy_n(other.bitKey0, arraySize(bitKey0), bitKey0);
@@ -148,13 +161,10 @@ Board::Board(const Board &other, Search::SearchThread *thread)
     onBoardBB = other.onBoardBB;
     emptyBB   = other.emptyBB;
 
-    stateInfos   = std::make_unique<StateInfo[]>(1 + boardCellCount * 2);
-    moveRestores = std::make_unique<MoveRestore[]>(1 + boardCellCount * 2);
     // Only copy stateinfo in [0, moveCount]
     std::copy_n(other.stateInfos.get(), 1 + moveCount, stateInfos.get());
     std::copy_n(other.moveRestores.get(), 1 + moveCount, moveRestores.get());
 
-    candJournal  = std::make_unique<CandJournalEntry[]>(CAND_JOURNAL_CAPACITY);
     candidatesBB = other.candidatesBB;
     journalTop   = other.journalTop;
     std::copy_n(other.candJournal.get(), other.journalTop, candJournal.get());

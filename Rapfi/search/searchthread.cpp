@@ -151,7 +151,13 @@ void SearchThread::clear()
 
 void SearchThread::setBoardAndEvaluator(const Board &board)
 {
-    // Reset board instance in this thread to be null
+    // A classical worker can overwrite its live position in the existing same-size storage.
+    if (!engine.evaluatorMaker && this->board && !this->board->evaluator()
+        && this->board->size() == board.size()) {
+        evaluator.reset();
+        this->board->copyPositionFrom(board);
+        return;
+    }
     this->board.reset();
 
     // Setup evaluator in this thread
