@@ -101,6 +101,7 @@ private:
     Rule               rule;
     Pos                ttMove;
     bool               allowPlainB4InVCF;
+    bool               useSmallPolicy = false;
     bool               hasPolicy;
     bool               useNormalizedPolicy;
     // BUG: stored but not yet applied - scoreAllMoves() calls applySoftmax() at the
@@ -130,6 +131,7 @@ struct MovePicker::ExtraArgs<MovePicker::MAIN>
 {
     Pos                ttMove;
     MoveHistoryScoring historyScoring;
+    bool               useSmallPolicy       = false;
     bool               useNormalizedPolicy  = false;
     float              normalizedPolicyTemp = 1.0f;
 };

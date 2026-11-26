@@ -50,6 +50,11 @@ public:
     void beforeMove(const Board &board, Pos pos);
     void afterUndo(const Board &board, Pos pos);
 
+    int getNumPolicyAccLevel() const override
+    {
+        return rule == FREESTYLE && (boardSize == 15 || boardSize == 20) ? 2 : 1;
+    }
+
     ValueType evaluateValue(const Board &board, AccLevel level);
     void      evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level);
 

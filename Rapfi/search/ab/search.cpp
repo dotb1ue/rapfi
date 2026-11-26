@@ -1415,6 +1415,7 @@ moves_loop:
                                              board.sideToMove(),
                                              searchData->mainHistory,
                                              searchData->counterMoveHistory),
+                      !PvNode && depth <= 4,
                   });
 
     // Step 11. Loop through all legal moves until no moves remain

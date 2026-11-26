@@ -178,6 +178,7 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::MAIN
     , historyScoring(args.historyScoring)
     , rule(rule)
     , allowPlainB4InVCF(false)
+    , useSmallPolicy(args.useSmallPolicy)
     , hasPolicy(false)
     , useNormalizedPolicy(args.useNormalizedPolicy)
     , normalizedPolicyTemp(args.normalizedPolicyTemp)
@@ -344,7 +345,10 @@ void MovePicker::scoreAllMoves()
         for (auto &m : *this)
             policyBuf->setComputeFlag(m.pos);
 
-        evaluator->evaluatePolicy(board, *policyBuf);
+        evaluator->evaluatePolicy(board,
+                                  *policyBuf,
+                                  useSmallPolicy ? Evaluation::ACC_LEVEL_HIGH
+                                                 : Evaluation::ACC_LEVEL_BEST);
         hasPolicy      = true;
         maxPolicyScore = std::numeric_limits<Score>::lowest() / 2;
     }

@@ -429,6 +429,7 @@ bool expandNode(Node &node, const SearchOptions &options, const Board &board, in
                       MovePicker::ExtraArgs<MovePicker::MAIN> {
                           Pos::NONE,
                           {},
+                          false,
                           true,
                           PolicyTemperature,
                       });

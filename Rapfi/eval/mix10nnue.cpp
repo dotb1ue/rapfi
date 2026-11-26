@@ -948,7 +948,10 @@ void Evaluator::evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, A
 
     // Apply all incremental update and calculate policy
     flushMoveCache(self);
-    accumulator[self]->evaluatePolicyLarge(*weight[self], policyBuffer);
+    if (level == ACC_LEVEL_BEST || getNumPolicyAccLevel() == 1)
+        accumulator[self]->evaluatePolicyLarge(*weight[self], policyBuffer);
+    else
+        accumulator[self]->evaluatePolicySmall(*weight[self], policyBuffer);
 }
 
 void Evaluator::flushMoveCache(Color side)
