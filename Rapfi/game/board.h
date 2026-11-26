@@ -400,17 +400,17 @@ private:
     /// State needed to restore one changed cell without table lookups.
     struct CellRestore
     {
+        uint16_t  target;        ///< Padded Pos in the upper bits, direction in the low two bits.
         Pattern2x pattern2x;     ///< Pre-update line pattern of the changed direction.
         uint8_t   pattern4Pair;  ///< Pre-update packed pattern4 nibbles (both sides).
     };
     /// A move walks at most 2*5 cells in each of four directions.
     static constexpr int MAX_CELL_RESTORES = 40;
 
-    /// Compact restore record for one move. `touchedMask` maps each saved cell back to its
-    /// (step*4 + direction) walk slot; cells whose Pattern2x byte did not change are omitted.
+    /// Only cells whose directional pattern changed enter the restore list.
     struct MoveRestore
     {
-        uint64_t    touchedMask;
+        uint8_t     count;
         CellRestore cells[MAX_CELL_RESTORES];
     };
 

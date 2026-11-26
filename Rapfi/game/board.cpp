@@ -251,8 +251,6 @@ void Board::move(Pos pos)
     Value    deltaValueBlack            = VALUE_ZERO;
     int      f4CountBeforeMove[SIDE_NB] = {p4Count(BLACK, B_FLEX4), p4Count(WHITE, B_FLEX4)};
     int      restoreIdx                 = 0;
-    uint64_t touchedMask                = 0;
-    int      stepIdx                    = 0;
 
     // Placing a stone only changes the line patterns of the cells within L steps of `pos` along
     // each of the 4 directions. We walk those cells from i=-L to i=+L (skipping i=0, the stone
@@ -269,7 +267,7 @@ void Board::move(Pos pos)
         rotr(bitKey3[FULL_BOARD_SIZE - 1 - x + y], 2 * (x - 2 * L)),
     };
 
-    for (int i = -L; i <= L; i += 1 + (i == -1), stepIdx++) {
+    for (int i = -L; i <= L; i += 1 + (i == -1)) {
         for (int dir = 0; dir < 4; dir++) {
             Pos posi = pos + DIRECTION[dir] * i;
             // Current cell's 2-bit occupancy code sits at bit offset 2L of the pre-rotated
@@ -295,12 +293,9 @@ void Board::move(Pos pos)
                 continue;
             }
 
-            // Save the cell's pre-update line pattern and pattern4 pair so undo() can
-            // restore them verbatim, and mark this walk slot in the touched mask.
-            restore.cells[restoreIdx].pattern2x    = oldP2x;
-            restore.cells[restoreIdx].pattern4Pair = p4Pair;
-            restoreIdx++;
-            touchedMask |= uint64_t(1) << (stepIdx * 4 + dir);
+            // Save the destination with both old pattern bytes for a linear replay in undo.
+            static_assert(FULL_BOARD_CELL_COUNT * 4 <= 1u << 16);
+            restore.cells[restoreIdx++] = {uint16_t(int(posi) * 4 + dir), oldP2x, p4Pair};
 
             p2x[dir] = newP2x;
 
@@ -347,7 +342,7 @@ void Board::move(Pos pos)
         bitKey[2] >>= shamt;
         bitKey[3] >>= shamt;
     }
-    restore.touchedMask = touchedMask;
+    restore.count = uint8_t(restoreIdx);
 
     // The placed cell is no longer empty: drop its own (now stale) value and p4 contributions
     // that were folded in above. Its pattern2x entries are frozen at their valid empty-cell
@@ -364,7 +359,6 @@ void Board::move(Pos pos)
 
     assert(checkP4(this));
     assert(restoreIdx <= int(arraySize(restore.cells)));
-    assert(restoreIdx == popcount(touchedMask));
 
     // Mark the new stone's candidate neighborhood in the board-level candidate bitboard,
     // journaling the 0->1 transitions so undo() can rewind them.
@@ -433,29 +427,17 @@ void Board::undo()
     emptyBB.set(lastPos);
 
     moveCount--;
-    const MoveRestore &restore    = moveRestores[moveCount];
-    int                restoreIdx = 0;
-
-    // Restore exactly the cells move() recorded: each set bit of touchedMask encodes a walk
-    // slot (step*4 + dir), mapped back to its Pos via the walk's step offsets. Entries are
-    // stored compactly in walk order, so entry k pairs with the mask's k-th set bit — no
-    // bitkey window, table lookup, or emptyBB scan needed.
-    constexpr int L = PatternConfig::HalfLineLen<R>;
-    // Walk steps cover i = -L..-1 then +1..+L, so step k maps to offset k-L (k < L) or k-L+1.
-    for (uint64_t mask = restore.touchedMask; mask;) {
-        const int slot = pop_lsb(mask);
-        const int step = slot >> 2, dir = slot & 3;
-        const int i    = step < L ? step - L : step - L + 1;
-        Pos       posi = lastPos + DIRECTION[dir] * i;
+    const MoveRestore &restore = moveRestores[moveCount];
+    assert(restore.count <= arraySize(restore.cells));
+    for (int i = 0; i < restore.count; ++i) {
+        const CellRestore &cell = restore.cells[i];
+        const Pos          posi {int16_t(cell.target >> 2)};
         assert(emptyBB.test(posi));
-
-        pattern2xs[posi][dir] = restore.cells[restoreIdx].pattern2x;
-        pattern4x2[posi]      = restore.cells[restoreIdx].pattern4Pair;
-        restoreIdx++;
+        pattern2xs[posi][cell.target & 3] = cell.pattern2x;
+        pattern4x2[posi]                  = cell.pattern4Pair;
     }
 
     assert(checkP4(this));
-    assert(restoreIdx <= int(arraySize(restore.cells)));
     // Journal round-trip invariant: the rewind above restored the dying ply's anchor.
     assert(journalTop == stateInfos[moveCount + 1].journalStart);
 
