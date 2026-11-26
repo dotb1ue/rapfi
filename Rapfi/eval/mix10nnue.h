@@ -50,6 +50,8 @@ public:
     void beforeMove(const Board &board, Pos pos);
     void afterUndo(const Board &board, Pos pos);
 
+    int getNumPolicyAccLevel() const override { return 2; }
+
     ValueType evaluateValue(const Board &board, AccLevel level);
     void      evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level);
 
