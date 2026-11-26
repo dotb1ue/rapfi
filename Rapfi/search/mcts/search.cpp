@@ -308,10 +308,9 @@ std::pair<Node *, bool> allocateOrFindNode(MCTSSearcher &searcher, HashKey hash)
 ///   The child node pointer is nullptr if the edge is unexplored (has zero visit).
 ///   At root, the edge pointer is nullptr if no edge is in the root move list.
 template <bool Root>
-std::pair<Edge *, Node *> selectChild(Node &node, const Board &board)
+std::pair<Edge *, Node *> selectChild(Node &node, const SearchThread &thread)
 {
     assert(!node.isLeaf());
-    SearchThread *thisThread = board.thisThread();
 
     uint32_t parentVisits     = node.getVisits();
     float    parentDraw       = node.getD();
@@ -340,8 +339,8 @@ std::pair<Edge *, Node *> selectChild(Node &node, const Board &board)
 
         // Skip the edge if this move is not in the root move list
         if constexpr (Root) {
-            auto rm = std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
-            if (rm == thisThread->rootMoves.end())
+            auto rm = std::find(thread.rootMoves.begin(), thread.rootMoves.end(), move);
+            if (rm == thread.rootMoves.end())
                 continue;
         }
 
@@ -501,18 +500,40 @@ void evaluateNode(Node &node, const SearchOptions &options, Board &board, int pl
         expandNode<Root>(node, options, board, ply);
 }
 
+// The graph can reach one node through different move orders. Reuse only the
+// ordered prefix of the selected history that is already on the worker board.
+struct BoardPath
+{
+    Board &board;
+    Rule   rule;
+    int    rootPly;
+    Pos    moves[MAX_MOVES];
+
+    Board &materialize(int ply)
+    {
+        int current = board.ply() - rootPly;
+        int common  = 0;
+        while (common < std::min(current, ply)
+               && board.getHistoryMove(rootPly + common) == moves[common])
+            ++common;
+        for (int i = current; i > common; --i)
+            board.undo(rule);
+        for (int i = common; i < ply; ++i)
+            board.move(rule, moves[i]);
+        return board;
+    }
+};
+
 /// select and backpropagate: select the best child node and backpropagate the statistics
 /// @param node The node to search, must been already allocated.
-/// @param board The board state of this node. The board's hash must be equal to the node's.
+/// @param path The selected moves and the board at the last position consumed.
 /// @param ply The current search ply. Root node is zero.
 /// @param visits The number of new visits for this playout.
 /// @return The number of actual new visits added to this node.
 template <bool Root = false>
-uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
+uint32_t searchNode(Node &node, BoardPath &path, int ply, uint32_t newVisits)
 {
-    assert(node.getHash() == board.zobristKey());
-
-    SearchThread  *thisThread = board.thisThread();
+    SearchThread  *thisThread = path.board.thisThread();
     SearchOptions &options    = thisThread->options();
     MCTSSearcher  &searcher   = static_cast<MCTSSearcher &>(*thisThread->engine.searcher());
 
@@ -535,6 +556,8 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
 
     // Make sure the parent node is expanded before we select a child
     if (node.isLeaf()) {
+        Board &board = path.materialize(ply);
+        assert(node.getHash() == board.zobristKey());
         bool noValidMove = expandNode<Root>(node, options, board, ply);
 
         // If we found that there is no valid move, we mark this node as terminal
@@ -549,26 +572,27 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
     uint32_t actualNewVisits = 0;
     while (!stopThisPlayout && newVisits > 0) {
         // Select the best edge to explore
-        auto [childEdge, childNode] = selectChild<Root>(node, board);
+        auto [childEdge, childNode] = selectChild<Root>(node, *thisThread);
 
         // When no root edge is in the root move list, no playout can make
         // any progress, so stop the search gracefully and let the bestmove
         // selection fall back to the root move list.
         if constexpr (Root) {
             if (!childEdge) {
+                path.materialize(0);
                 thisThread->engine.stopThinking();
                 break;
             }
         }
 
-        // Make the move to reach the child node
         Pos move = childEdge->getMove();
-        board.move(options.rule, move);
+        assert(ply < MAX_MOVES);
+        path.moves[ply] = move;
 
         // Reaching a leaf node, expand it
         bool allocatedNode = false;
         if (!childNode) {
-            HashKey hash = board.zobristKey();
+            HashKey hash = path.materialize(ply + 1).zobristKey();
             std::tie(childNode, allocatedNode) = allocateOrFindNode(searcher, hash);
 
             // Remember this child node in the edge
@@ -579,7 +603,7 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
         if (allocatedNode) {
             // Mark that we are now starting to visit this node
             node.beginVisit(1);
-            evaluateNode(*childNode, options, board, ply + 1);
+            evaluateNode(*childNode, options, path.board, ply + 1);
 
             // Increment child edge visit count
             childEdge->addVisits(1);
@@ -598,7 +622,7 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
             if (childEdgeVisits >= childNodeVisits
                 || childNodeVisits < MinTranspositionSkipVisits) {
                 node.beginVisit(newVisits);
-                uint32_t actualChildNewVisits = searchNode(*childNode, board, ply + 1, newVisits);
+                uint32_t actualChildNewVisits = searchNode(*childNode, path, ply + 1, newVisits);
                 assert(actualChildNewVisits <= newVisits);
 
                 if (actualChildNewVisits > 0) {
@@ -623,9 +647,6 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
                 newVisits--;
             }
         }
-
-        // Undo the move
-        board.undo(options.rule);
 
         // Record root move's seldepth
         if constexpr (Root) {
@@ -1077,7 +1098,7 @@ void MCTSSearcher::search(SearchThread &th)
     assert(!graph.root->isLeaf());
 
     // Main search loop
-    std::vector<Node *> selectedPath;
+    BoardPath path {board, options.rule, board.ply(), {}};
     while (!th.engine.isTerminating()) {
         // Stop when the graph memory budget is exhausted
         if (memoryLimitKB
@@ -1097,7 +1118,7 @@ void MCTSSearcher::search(SearchThread &th)
                 newNumPlayouts = maxNodesToVisit;
         }
 
-        uint32_t newNumNodes = searchNode<true>(*graph.root, board, 0, newNumPlayouts);
+        uint32_t newNumNodes = searchNode<true>(*graph.root, path, 0, newNumPlayouts);
         th.numNodes.fetch_add(newNumNodes, std::memory_order_relaxed);
 
         if (th.isMainThread()) {
@@ -1123,6 +1144,7 @@ void MCTSSearcher::search(SearchThread &th)
             }
 
             if (printRootMoves) {
+                path.materialize(0);
                 updateRootMovesData(th);
                 th.engine.ctx.printer.printRootMoves(th,
                                                       th.engine.ctx.timectl,
@@ -1134,6 +1156,8 @@ void MCTSSearcher::search(SearchThread &th)
                 th.engine.stopThinking();
         }
     }
+    // Final reporting and the next search both observe the worker at its root.
+    path.materialize(0);
 }
 
 bool MCTSSearcher::checkTimeupCondition(const TimeControl &timectl)
