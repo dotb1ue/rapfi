@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <simde/x86/sse2.h>
 
 namespace {
 
@@ -110,6 +111,81 @@ constexpr bool preCheckFilter(const Board &board, Color side)
     }
 
     return true;
+}
+
+// -------------------------------------------------
+// Fixed QVCF neighborhood
+
+constexpr int  QvcfRadius   = 4;
+constexpr auto QvcfRowMasks = [] {
+    std::array<unsigned, 2 * QvcfRadius + 1> rows {};
+    for (Direction offset : RANGE_SQUARE2_LINE4) {
+        Pos p = Pos(QvcfRadius, QvcfRadius) + offset;
+        rows[p.y()] |= 1U << p.x();
+    }
+    return rows;
+}();
+
+ScoredMove *generateQvcfRows(const Board &board, ScoredMove *moveList, Pos center, Pattern4 minimum)
+{
+    // Even the bottom stencil row has a full padding row after it for the 16-byte load.
+    static_assert(BOARD_BOUNDARY > QvcfRadius && FULL_BOARD_SIZE >= 16);
+    const int  shift     = 4 * board.sideToMove();
+    const auto nibble    = simde_mm_set1_epi8(int8_t(0xf << shift));
+    const auto minimumP4 = simde_mm_set1_epi8(int8_t(minimum << shift));
+    Pos        row       = center + QvcfRadius * UP_LEFT;
+    for (unsigned columns : QvcfRowMasks) {
+        const auto pairs = board.pattern4Pairs<16>(row);
+        const auto p4    = simde_mm_and_si128(simde_mm_loadu_si128(pairs.data()), nibble);
+        const auto hits  = simde_mm_cmpeq_epi8(simde_mm_max_epu8(p4, minimumP4), p4);
+        uint64_t   bits  = simde_mm_movemask_epi8(hits) & columns;
+        while (bits) {
+            Pos pos = row + pop_lsb(bits) * RIGHT;
+            // Occupied cells retain their placement-time pattern. Use the raw candidate set here.
+            if (board.isEmptyCandidate(pos))
+                *moveList++ = pos;
+        }
+        row += DOWN;
+    }
+    return moveList;
+}
+
+// Scan packed pattern pairs in row order. The candidate snapshot supplies both the current
+// bounding-box clip and the empty-cell mask, since occupied cells retain their old patterns.
+template <GenType Type>
+ScoredMove *generateVcfRows(const Board &board, ScoredMove *moveList)
+{
+    const Color self       = board.sideToMove();
+    const int   shift      = 4 * self;
+    const auto  nibble     = simde_mm_set1_epi8(int8_t(0xf << shift));
+    const auto  minimum    = simde_mm_set1_epi8(int8_t(E_BLOCK4 << shift));
+    const auto  candidates = board.candidateIterSet();
+    const auto &area       = board.stateInfo().candArea;
+    for (int y = area.y0; y <= area.y1; y++) {
+        Pos      first = Pos(-BOARD_BOUNDARY, y);
+        uint32_t row   = uint32_t(candidates.words[first >> 6] >> (first & 63));
+        for (; row; row >>= 16, first += 16 * RIGHT) {
+            uint64_t bits = uint16_t(row);
+            if (!bits)
+                continue;
+            const auto pairs = board.pattern4Pairs<16>(first);
+            const auto p4    = simde_mm_and_si128(simde_mm_loadu_si128(pairs.data()), nibble);
+            auto       hits  = simde_mm_cmpeq_epi8(simde_mm_max_epu8(p4, minimum), p4);
+            if constexpr (Type == (VCF | RULE_RENJU)) {
+                const auto forbid = simde_mm_set1_epi8(int8_t(FORBID << shift));
+                hits              = simde_mm_or_si128(hits, simde_mm_cmpeq_epi8(p4, forbid));
+            }
+            bits &= simde_mm_movemask_epi8(hits);
+            while (bits) {
+                Pos pos = first + pop_lsb(bits) * RIGHT;
+                if constexpr (Type == (VCF | RULE_RENJU))
+                    if (!basicPatternFilter<Type>(board, pos, self))
+                        continue;
+                *moveList++ = pos;
+            }
+        }
+    }
+    return moveList;
 }
 
 // -------------------------------------------------
@@ -653,6 +729,9 @@ ScoredMove *generateB4F3Defence(const Board &board, ScoredMove *moveList)
 template <GenType Type>
 ScoredMove *generate(const Board &board, ScoredMove *moveList)
 {
+    if constexpr (Type == VCF || Type == (VCF | RULE_RENJU))
+        return generateVcfRows<Type>(board, moveList);
+
     [[maybe_unused]] Color self = board.sideToMove();
 
     FOR_EVERY_CAND_POS(&board, pos)
@@ -683,6 +762,15 @@ ScoredMove *generateNeighbors(const Board     &board,
 
     if (!preCheckFilter<Type>(board, self))
         return moveList;
+
+    if constexpr (Type == VCF || Type == (VCF | COMB)) {
+        if (neighbors == RANGE_SQUARE2_LINE4.data() && numNeighbors == RANGE_SQUARE2_LINE4.size()
+            && board.isInBoard(center))
+            return generateQvcfRows(board,
+                                    moveList,
+                                    center,
+                                    Type == VCF ? E_BLOCK4 : D_BLOCK4_PLUS);
+    }
 
     for (size_t i = 0; i < numNeighbors; i++) {
         Pos pos = center + neighbors[i];
