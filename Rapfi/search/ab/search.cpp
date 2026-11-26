@@ -991,6 +991,14 @@ std::pair<Value, int> computeStaticEval(Board       &board,
     return {eval, ss->staticEval - (ss - 2)->staticEval};
 }
 
+// Each empty cell contributes at most one pattern count per color.
+const auto ComplexityLog = [] {
+    std::array<float, 2 * MAX_BOARD_SIZE * MAX_BOARD_SIZE + 2> table {};
+    for (size_t count = 1; count < table.size(); ++count)
+        table[count] = ::logf(static_cast<float>(count));
+    return table;
+}();
+
 /// Compute a complexity metric of the position from both sides' pattern4 counts.
 inline float positionComplexity(const Board &board, Color self, Color oppo)
 {
@@ -999,7 +1007,7 @@ inline float positionComplexity(const Board &board, Color self, Color oppo)
         complexCount += board.p4Count(self, (Pattern4)pat4);
         complexCount += board.p4Count(oppo, (Pattern4)pat4);
     }
-    return ::logf(complexCount);
+    return ComplexityLog[complexCount];
 }
 
 /// Heuristic classification of the move about to be searched, consumed by the
@@ -1393,8 +1401,7 @@ moves_loop:
     uint64_t       curNumNodes = 0;
     ss->dbChildWritten         = false;
 
-    // Calculate a complexity metric for current position
-    float complexity = positionComplexity(board, self, oppo);
+    float complexity = -1.0f;
 
     // Fail-High reduction (~50 elo)
     // Indicate cutNode that will probably fail high if current eval is far above beta
@@ -1689,6 +1696,11 @@ moves_loop:
         currentPolicyTrace.plannedReduction = 0;
 #endif
 
+        const bool applyLmr = depth >= 2 && moveCount > 1 + RootNode;
+        // Read the parent counts before the first reduced move changes the board.
+        if (applyLmr && complexity < 0.0f)
+            complexity = positionComplexity(board, self, oppo);
+
         // Step 14. Make the move
         // Prefetch the child's TT line before the board update, so the memory access
         // overlaps the whole pattern walk instead of starting after it.
@@ -1699,7 +1711,7 @@ moves_loop:
 
         // Step 15. Late move reduction (LMR). Moves are searched with a reduced
         // depth and will be re-searched at full depth if fail high.
-        if (depth >= 2 && moveCount > 1 + RootNode) {
+        if (applyLmr) {
             Depth r = computeLmrReduction<Rule, NT>(board,
                                                     ss,
                                                     mp,
