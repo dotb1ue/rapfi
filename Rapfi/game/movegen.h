@@ -66,7 +66,11 @@ struct ScoredMove
 
          operator Pos() const { return pos; }
          operator float() const = delete;  // Inhibit unwanted implicit conversions
-    void operator=(Pos p) { pos = p; }
+    void operator=(Pos p)
+    {
+        pos   = p;
+        score = 0;
+    }
 
     // Both comparators break ties by `pos` so the ordering is a strict total order. Without it,
     // equal scores are ordered arbitrarily by the unstable std::sort/std::partial_sort, and that
@@ -89,7 +93,7 @@ struct ScoredMove
     };
 };
 
-/// Generate every candidate move satisfying the given GenType. Move scores are left uninitialized.
+/// Generate every candidate move satisfying the given GenType. Generated positions carry a neutral ordering score until scored.
 /// @param board The current board state to generate moves from.
 /// @param moveList The begin cursor of an empty move list.
 /// @tparam Type The set of move categories to emit.
