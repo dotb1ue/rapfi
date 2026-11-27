@@ -473,25 +473,31 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
             newFeats[b] = I16Op::slli<2>(newFeats[b]);  // mul 4
         }
-        for (int dy = 0, outerIdxBase = c.y * outerBoardSize + c.x; dy <= 2;
-             dy++, outerIdxBase += outerBoardSize) {
-            for (int dx = 0; dx <= 2; dx++) {
-                int   outerIdx       = dx + outerIdxBase;
-                int   mapConvIdx     = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
-                auto *convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
-                auto *convBase       = mapConv[mapConvIdx].data();
-
-                for (int b = 0; b < ConvB::NumBatch; b++) {
-                    auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
-                    auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
-                                                 I16Op::mulhi(convW, oldFeats[b]));
-
-                    auto convPtr  = convBase + b * ConvB::RegWidth;
-                    auto oldConvF = I16LS::load(convPtr);
-                    auto newConvF = I16Op::add(oldConvF, deltaConvF);
-                    I16LS::store(convPtr, newConvF);
+        auto scatter = [&](auto index) {
+            for (int dy = 0; dy <= 2; dy++) {
+                for (int dx = 0; dx <= 2; dx++) {
+                    auto *convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
+                    auto *convBase       = mapConv[index(dy, dx)].data();
+                    for (int b = 0; b < ConvB::NumBatch; b++) {
+                        auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
+                        auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
+                                                     I16Op::mulhi(convW, oldFeats[b]));
+                        auto convPtr    = convBase + b * ConvB::RegWidth;
+                        I16LS::store(convPtr, I16Op::add(I16LS::load(convPtr), deltaConvF));
+                    }
                 }
             }
+        };
+        if (c.x > 0 && c.x < boardSizeSub1 && c.y > 0 && c.y < boardSizeSub1) {
+            // All nine outputs are in this move's dense rectangle.
+            const int width = x1 - x0 + 1;
+            const int first = changeNum.outer + (c.y - y0) * width + (c.x - x0);
+            scatter([&](int dy, int dx) { return first + dy * width + dx; });
+        }
+        else {
+            const auto *indices =
+                versionOuterIndexTable + outerVersionIdxBase + c.y * outerBoardSize + c.x;
+            scatter([&](int dy, int dx) { return indices[dy * outerBoardSize + dx]; });
         }
 
         // Update valueSum

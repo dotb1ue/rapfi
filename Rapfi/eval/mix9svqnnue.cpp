@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 
 namespace Evaluation::mix9svq {
@@ -552,34 +553,41 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
     // Update shape table and record changes
     const int boardSizeSub1 = boardSize - 1;
     int       newMapIdx     = changeNum.inner;
-    for (int dir = 0; dir < 4; dir++) {
-        for (int dist = -5; dist <= 5; dist++) {
-            int xi = x + dist * DX[dir];
-            int yi = y + dist * DY[dir];
+    auto updateLines = [&](auto interior) {
+        for (int dir = 0; dir < 4; dir++) {
+            for (int dist = -5; dist <= 5; dist++) {
+                int xi = x + dist * DX[dir];
+                int yi = y + dist * DY[dir];
 
-            // branchless test: xi < 0 || xi >= boardSize || yi < 0 || yi >= boardSize
-            if ((xi | (boardSizeSub1 - xi) | yi | (boardSizeSub1 - yi)) < 0)
-                continue;
+                if constexpr (!decltype(interior)::value) {
+                    if ((xi | (boardSizeSub1 - xi) | yi | (boardSizeSub1 - yi)) < 0)
+                        continue;
+                }
 
-            int             innerIdx = boardSize * yi + xi;
-            OnePointChange &c        = changeTable[changeCount++];
-            c.x                      = xi;
-            c.y                      = yi;
-            c.mappingIdx             = dir / 2;  // 0,1 -> 0; 2,3 -> 1
-            c.oldMapIdx              = versionInnerIndexTable[innerVersionIdxBase + innerIdx];
-            c.newMapIdx              = newMapIdx;
+                int             innerIdx = boardSize * yi + xi;
+                OnePointChange &c        = changeTable[changeCount++];
+                c.x                      = xi;
+                c.y                      = yi;
+                c.mappingIdx             = dir / 2;  // 0,1 -> 0; 2,3 -> 1
+                c.oldMapIdx              = versionInnerIndexTable[innerVersionIdxBase + innerIdx];
+                c.newMapIdx              = newMapIdx;
 
-            uint32_t oldShape     = indexTable[c.oldMapIdx][dir];
-            indexTable[newMapIdx] = indexTable[c.oldMapIdx];
-            uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
-            assert(newShape < ShapeNum);
+                uint32_t oldShape     = indexTable[c.oldMapIdx][dir];
+                indexTable[newMapIdx] = indexTable[c.oldMapIdx];
+                uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
+                assert(newShape < ShapeNum);
 
-            c.oldCodebookIdx = w.mapping_index[c.mappingIdx][oldShape];
-            c.newCodebookIdx = w.mapping_index[c.mappingIdx][newShape];
+                c.oldCodebookIdx = w.mapping_index[c.mappingIdx][oldShape];
+                c.newCodebookIdx = w.mapping_index[c.mappingIdx][newShape];
 
-            versionInnerIndexTable[innerVersionIdxBase + innerIdx] = newMapIdx++;
+                versionInnerIndexTable[innerVersionIdxBase + innerIdx] = newMapIdx++;
+            }
         }
-    }
+    };
+    if (x >= 5 && y >= 5 && x + 5 < boardSize && y + 5 < boardSize)
+        updateLines(std::true_type {});
+    else
+        updateLines(std::false_type {});
 
     // Init value sum accumulator. Only per-group sums are accumulated here; the global sum is the
     // invariant total of the 9 groups and is computed from them once at the end of the move.
@@ -621,25 +629,31 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y)
             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
             newFeats[b] = I16Op::slli<2>(newFeats[b]);  // mul 4
         }
-        for (int dy = 0, outerIdxBase = c.y * outerBoardSize + c.x; dy <= 2;
-             dy++, outerIdxBase += outerBoardSize) {
-            for (int dx = 0; dx <= 2; dx++) {
-                int   outerIdx       = dx + outerIdxBase;
-                int   mapConvIdx     = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
-                auto *convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
-                auto *convBase       = mapConv[mapConvIdx].data();
-
-                for (int b = 0; b < ConvB::NumBatch; b++) {
-                    auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
-                    auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
-                                                 I16Op::mulhi(convW, oldFeats[b]));
-
-                    auto convPtr  = convBase + b * ConvB::RegWidth;
-                    auto oldConvF = I16LS::load(convPtr);
-                    auto newConvF = I16Op::add(oldConvF, deltaConvF);
-                    I16LS::store(convPtr, newConvF);
+        auto scatter = [&](auto index) {
+            for (int dy = 0; dy <= 2; dy++) {
+                for (int dx = 0; dx <= 2; dx++) {
+                    auto *convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
+                    auto *convBase       = mapConv[index(dy, dx)].data();
+                    for (int b = 0; b < ConvB::NumBatch; b++) {
+                        auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
+                        auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
+                                                     I16Op::mulhi(convW, oldFeats[b]));
+                        auto convPtr    = convBase + b * ConvB::RegWidth;
+                        I16LS::store(convPtr, I16Op::add(I16LS::load(convPtr), deltaConvF));
+                    }
                 }
             }
+        };
+        if (c.x > 0 && c.x < boardSizeSub1 && c.y > 0 && c.y < boardSizeSub1) {
+            // All nine outputs are in this move's dense rectangle.
+            const int width = x1 - x0 + 1;
+            const int first = changeNum.outer + (c.y - y0) * width + (c.x - x0);
+            scatter([&](int dy, int dx) { return first + dy * width + dx; });
+        }
+        else {
+            const auto *indices =
+                versionOuterIndexTable + outerVersionIdxBase + c.y * outerBoardSize + c.x;
+            scatter([&](int dy, int dx) { return indices[dy * outerBoardSize + dx]; });
         }
 
         // Update valueSum
