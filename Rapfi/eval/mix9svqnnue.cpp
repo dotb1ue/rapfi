@@ -49,6 +49,9 @@ constexpr int      NumHeadBucket   = 1;
 template <int OutSize, int InSize>
 struct StarBlockWeight
 {
+    // Each tile owns all its input packets so the inner loop streams consecutive weights.
+    static constexpr int UpTile = 32;
+
     FCWeight<OutSize * 2, InSize> value_corner_up1;
     FCWeight<OutSize * 2, InSize> value_corner_up2;
     FCWeight<OutSize, OutSize>    value_corner_down;
@@ -194,8 +197,31 @@ struct Mix9svqWeightLoader : WeightLoader<mix9svq::Weight>
     template <int OutSize, int InSize>
     void preprocess(StarBlockWeight<OutSize, InSize> &b)
     {
-        simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up1.weight);
-        simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up2.weight);
+        if constexpr (IT == simd::AVX2) {
+            constexpr int Tile = StarBlockWeight<OutSize, InSize>::UpTile;
+            static_assert(OutSize * 2 % Tile == 0);
+            auto prepare = [&](FCWeight<OutSize * 2, InSize> &up) {
+                for (int row = 0; row < OutSize * 2; row += Tile) {
+                    FCWeight<Tile, InSize> block;
+                    for (int r = 0; r < Tile; ++r) {
+                        // AVX2 signed packs operate within each 128-bit lane. Place the four
+                        // low dwords of each accumulator first in the final packed byte vector.
+                        const int source = row + (r % 8 / 4) * 16 + (r / 8) * 4 + r % 4;
+                        std::memcpy(block.weight + r * InSize, up.weight + source * InSize, InSize);
+                        block.bias[r] = up.bias[source];
+                    }
+                    simd::preprocessLinear<Tile, InSize>(block.weight);
+                    std::memcpy(up.weight + row * InSize, block.weight, sizeof(block.weight));
+                    std::memcpy(up.bias + row, block.bias, sizeof(block.bias));
+                }
+            };
+            prepare(b.value_corner_up1);
+            prepare(b.value_corner_up2);
+        }
+        else {
+            simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up1.weight);
+            simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up2.weight);
+        }
         simd::preprocessLinear<OutSize, OutSize>(b.value_corner_down.weight);
     }
 };
@@ -210,28 +236,150 @@ template <int OutSize, int InSize>
 inline void
 starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<OutSize, InSize> &w)
 {
-    alignas(Alignment) int32_t upi32[OutSize * 2];
-    alignas(Alignment) int8_t  up1[OutSize * 2], up2[OutSize * 2];
-    simd::linear<OutSize * 2, InSize>(upi32,
-                                      input,
-                                      w.value_corner_up1.weight,
-                                      w.value_corner_up1.bias);
-    simd::crelu<OutSize * 2, 128>(up1, upi32);
-
-    simd::linear<OutSize * 2, InSize>(upi32,
-                                      input,
-                                      w.value_corner_up2.weight,
-                                      w.value_corner_up2.bias);
-    simd::crelu<OutSize * 2, 128, true>(up2, upi32);
-
     alignas(Alignment) int8_t dotsum[OutSize];
-    simd::dot2<OutSize, 128>(dotsum, up1, up2);
+    if constexpr (IT == simd::AVX2) {
+        constexpr int Tile = StarBlockWeight<OutSize, InSize>::UpTile;
+        using B            = Batch<Tile, int32_t>;
+        using Pack32       = simd::detail::VecPack<int32_t, int16_t, IT>;
+        using Pack16       = simd::detail::VecPack<int16_t, int8_t, IT>;
+        auto dotTile       = [&](int row, auto grouped) {
+            typename I32Op::R a[B::NumBatch], b[B::NumBatch];
+            for (int j = 0; j < B::NumBatch; ++j) {
+                a[j] = I32LS::load(w.value_corner_up1.bias + row + j * B::RegWidth);
+                b[j] = I32LS::load(w.value_corner_up2.bias + row + j * B::RegWidth);
+            }
+            if constexpr (decltype(grouped)::value) {
+                // In each int16 lane the eight unsigned inputs sum to at most 256.
+                // Even eight weights of -128 therefore fit without saturation.
+                for (int i = 0; i < 16; i += 4) {
+                    typename I32Op::R packets[4];
+                    for (int k = 0; k < 4; ++k) {
+                        int32_t word;
+                        std::memcpy(&word, input + i + k * 16, sizeof(word));
+                        packets[k] = I32Op::set1(word);
+                    }
+                    auto accumulate = [&](typename I32Op::R &acc, const int8_t *weights) {
+                        auto pair = [&](int k) {
+                            return I8Op::dot2_u7i8(packets[k], I8LS::load(weights + k * 16 * Tile));
+                        };
+                        auto words =
+                            I16Op::add(I16Op::add(pair(0), pair(1)), I16Op::add(pair(2), pair(3)));
+                        acc = I32Op::add(acc, I16Op::dot2(words, I16Op::set1(1)));
+                    };
+                    for (int j = 0; j < B::NumBatch; ++j) {
+                        const int offset = row * InSize + i * Tile + j * B::RegWidth * 4;
+                        accumulate(a[j], w.value_corner_up1.weight + offset);
+                        accumulate(b[j], w.value_corner_up2.weight + offset);
+                    }
+                }
+            }
+            else {
+                for (int i = 0; i < InSize; i += 4) {
+                    int32_t word;
+                    std::memcpy(&word, input + i, sizeof(word));
+                    auto in = I32Op::set1(word);
+                    for (int j = 0; j < B::NumBatch; ++j) {
+                        const int offset = row * InSize + i * Tile + j * B::RegWidth * 4;
+                        I8Op::dot4_u7i8_accum(a[j],
+                                              in,
+                                              I8LS::load(w.value_corner_up1.weight + offset));
+                        I8Op::dot4_u7i8_accum(b[j],
+                                              in,
+                                              I8LS::load(w.value_corner_up2.weight + offset));
+                    }
+                }
+            }
+            auto quantize = [](const typename I32Op::R(&acc)[B::NumBatch]) {
+                auto lo = I16Op::template srai<7>(Pack32::packs(acc[0], acc[1]));
+                auto hi = I16Op::template srai<7>(Pack32::packs(acc[2], acc[3]));
+                return Pack16::packs(lo, hi);
+            };
+            auto unsignedUp = I8Op::max(quantize(a), I8Op::setzero());
+            return I16Op::template srai<7>(I8Op::dot2_u7i8(unsignedUp, quantize(b)));
+        };
+        auto project = [&](auto grouped) {
+            for (int row = 0; row < OutSize * 2; row += 2 * Tile) {
+                auto lo = dotTile(row, grouped);
+                auto hi = dotTile(row + Tile, grouped);
+                I8LS::store(dotsum + row / 2, Pack16::packs_permuted(lo, hi));
+            }
+        };
+#if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+        static_assert(InSize == 64);
+        auto pairSum = [&](int offset) {
+            return I8Op::dot2_u7i8(I8LS::load(input + offset), I8Op::set1(1));
+        };
+        auto partial = I16Op::add(pairSum(0), pairSum(32));
+        auto total   = simde_mm_add_epi16(simde_mm256_castsi256_si128(partial),
+                                        simde_mm256_extracti128_si256(partial, 1));
+        auto exceeds = simde_mm_cmpgt_epi16(total, simde_mm_set1_epi16(256));
+        if (simde_mm_movemask_epi8(exceeds) == 0)
+            project(std::true_type {});
+        else
+#endif
+            project(std::false_type {});
+    }
+    else {
+        alignas(Alignment) int32_t upi32[OutSize * 2];
+        alignas(Alignment) int8_t  up1[OutSize * 2], up2[OutSize * 2];
+        simd::linear<OutSize * 2, InSize>(upi32,
+                                          input,
+                                          w.value_corner_up1.weight,
+                                          w.value_corner_up1.bias);
+        simd::crelu<OutSize * 2, 128>(up1, upi32);
+
+        simd::linear<OutSize * 2, InSize>(upi32,
+                                          input,
+                                          w.value_corner_up2.weight,
+                                          w.value_corner_up2.bias);
+        simd::crelu<OutSize * 2, 128, true>(up2, upi32);
+
+        simd::dot2<OutSize, 128>(dotsum, up1, up2);
+    }
 
     alignas(Alignment) int32_t outputi32[OutSize];
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+    static_assert(OutSize == 64);
+    const auto zero              = I8Op::setzero();
+    auto       negativeMagnitude = [&](const int8_t *x) {
+        auto negatives = I8Op::min(I8LS::load(x), zero);
+        return simde_mm256_sad_epu8(I8Op::sub(zero, negatives), zero);
+    };
+    auto sums   = simde_mm256_add_epi64(negativeMagnitude(dotsum), negativeMagnitude(dotsum + 32));
+    auto halves = simde_mm_add_epi64(simde_mm256_castsi256_si128(sums),
+                                     simde_mm256_extracti128_si256(sums, 1));
+    int  correction =
+        simde_mm_cvtsi128_si32(simde_mm_add_epi64(halves, simde_mm_srli_si128(halves, 8)));
+
+    // For x < 0, |x| * ~w + |x| equals x * w, including w == -128.
+    // The correction is common to every output. Pair products fit in signed int16
+    // even when the unsigned magnitude of an input is 128.
+    using B = Batch<OutSize, int32_t>;
+    typename I32Op::R acc[B::NumBatch];
+    for (int j = 0; j < B::NumBatch; ++j)
+        acc[j] = I32Op::add(I32LS::load(w.value_corner_down.bias + j * B::RegWidth),
+                            I32Op::set1(correction));
+    for (int i = 0; i < OutSize; i += 4) {
+        int32_t word;
+        std::memcpy(&word, dotsum + i, sizeof(word));
+        auto in        = I32Op::set1(word);
+        auto magnitude = simde_mm256_abs_epi8(in);
+        auto sign      = simde_mm256_cmpgt_epi8(zero, in);
+        for (int j = 0; j < B::NumBatch; ++j) {
+            auto weights =
+                I8LS::load(w.value_corner_down.weight + i * OutSize + j * B::RegWidth * 4);
+            auto pairs = simde_mm256_maddubs_epi16(magnitude, simde_mm256_xor_si256(weights, sign));
+            acc[j]     = I32Op::add(acc[j], I16Op::dot2(pairs, I16Op::set1(1)));
+        }
+    }
+    for (int j = 0; j < B::NumBatch; ++j)
+        I32LS::store(outputi32 + j * B::RegWidth, acc[j]);
+#else
     simd::linear<OutSize, OutSize, true>(outputi32,
                                          dotsum,
                                          w.value_corner_down.weight,
                                          w.value_corner_down.bias);
+#endif
     simd::crelu<OutSize, 128>(output, outputi32);
 }
 
