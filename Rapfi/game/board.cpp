@@ -30,9 +30,43 @@
 #include <algorithm>
 #include <cstring>  // for std::memset
 #include <iomanip>
+#include <simde/x86/avx2.h>
 #include <sstream>
 
 namespace {
+
+// Compare the packed pair against all bins at once. The low half classifies black's low
+// nibble, and the high half classifies white's high nibble. A match contributes -1.
+simde__m256i patternMatches(uint8_t pair)
+{
+    const auto masks = simde_mm256_set_m128i(simde_mm_set1_epi8(-16), simde_mm_set1_epi8(15));
+    alignas(32) static constexpr uint8_t bins[32] = {
+        0, 1,  2,  3,  4,  5,  6,  7,   8,   9,   10,  11,  12,  13,  14,  15,
+        0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240,
+    };
+    return simde_mm256_cmpeq_epi8(
+        simde_mm256_and_si256(simde_mm256_set1_epi8(int8_t(pair)), masks),
+        simde_mm256_load_si256(reinterpret_cast<const simde__m256i *>(bins)));
+}
+
+void publishPatternCounts(uint16_t (&counts)[PATTERN4_NB],
+                          const uint16_t (&parent)[PATTERN4_NB],
+                          simde__m128i delta)
+{
+    // Widen the two ends of the array separately.
+    // The overlapping lanes read the immutable parent and therefore produce identical totals.
+    static_assert(8 <= PATTERN4_NB && PATTERN4_NB <= 16);
+    constexpr int tail  = PATTERN4_NB - 8;
+    const auto    first = simde_mm_cvtepi8_epi16(delta);
+    const auto    last  = simde_mm_cvtepi8_epi16(simde_mm_srli_si128(delta, tail));
+    const auto    add   = [](uint16_t *out, const uint16_t *in, simde__m128i d) {
+        const auto previous = simde_mm_loadu_si128(reinterpret_cast<const simde__m128i *>(in));
+        simde_mm_storeu_si128(reinterpret_cast<simde__m128i *>(out),
+                              simde_mm_add_epi16(previous, d));
+    };
+    add(counts, parent, first);
+    add(counts + tail, parent + tail, last);
+}
 
 /// Recompute the Pattern4 histogram by scanning every empty cell and check it against the
 /// incrementally-maintained p4Count in the current StateInfo. Also cross-checks the empty-cell
@@ -248,6 +282,8 @@ void Board::move(Pos pos)
     flipBitKey(pos, currentSide);
     emptyBB.clear(pos);
 
+    static_assert(8 * PatternConfig::HalfLineLen<R> + 1 <= INT8_MAX);
+    auto     histogram                  = simde_mm256_setzero_si256();
     Value    deltaValueBlack            = VALUE_ZERO;
     int      f4CountBeforeMove[SIDE_NB] = {p4Count(BLACK, B_FLEX4), p4Count(WHITE, B_FLEX4)};
     int      restoreIdx                 = 0;
@@ -326,11 +362,11 @@ void Board::move(Pos pos)
 
             Pattern4 p4Black = cpBlack.pattern4();
             Pattern4 p4White = cpWhite.pattern4();
-            st.p4Count[BLACK][p4Pair & 0xF]--;
-            st.p4Count[WHITE][p4Pair >> 4]--;
-            st.p4Count[BLACK][p4Black]++;
-            st.p4Count[WHITE][p4White]++;
-            pattern4x2[posi] = packP4Pair(p4Black, p4White);
+            const uint8_t newPair = packP4Pair(p4Black, p4White);
+            histogram             = simde_mm256_add_epi8(
+                histogram,
+                simde_mm256_sub_epi8(patternMatches(p4Pair), patternMatches(newPair)));
+            pattern4x2[posi] = newPair;
 
             st.setLastPattern4(BLACK, p4Black, posi);
             st.setLastPattern4(WHITE, p4White, posi);
@@ -351,8 +387,14 @@ void Board::move(Pos pos)
         const auto [pcodeBlack, pcodeWhite] = pcodePair(pos);
         st.valueBlack += deltaValueBlack - Evaluation::getValueBlack(R, pcodeBlack, pcodeWhite);
     }
-    st.p4Count[BLACK][pattern4x2[pos] & 0xF]--;
-    st.p4Count[WHITE][pattern4x2[pos] >> 4]--;
+    const StateInfo &parent = stateInfos[moveCount - 1];
+    histogram               = simde_mm256_add_epi8(histogram, patternMatches(pattern4x2[pos]));
+    publishPatternCounts(st.p4Count[BLACK],
+                         parent.p4Count[BLACK],
+                         simde_mm256_castsi256_si128(histogram));
+    publishPatternCounts(st.p4Count[WHITE],
+                         parent.p4Count[WHITE],
+                         simde_mm256_extracti128_si256(histogram, 1));
 
     if (MT != MoveType::NO_EVAL_MULTI)
         currentSide = ~currentSide;
