@@ -161,14 +161,8 @@ struct Mix9svqWeightLoader : WeightLoader<mix9svq::Weight>
     void read_compressed_mapping(std::istream &in, Weight &w)
     {
         // Read the feature codebook (each codebook is its own 10-bit packed stream)
-        for (int mappingIdx = 0; mappingIdx < arraySize(w.codebook); mappingIdx++) {
-            auto &codebook = w.codebook[mappingIdx];
-
-            PackedSignedIntStream<10> stream;
-            for (int i = 0; i < arraySize(codebook); i++)
-                for (int j = 0; j < FeatureDim; j++)
-                    codebook[i][j] = stream.next(in);
-        }
+        for (auto &codebook : w.codebook)
+            readPackedMapping(in, codebook);
 
         // Read the codebook index
         in.read(reinterpret_cast<char *>(&w.mapping_index[0][0]), sizeof(w.mapping_index));

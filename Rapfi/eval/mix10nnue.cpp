@@ -185,15 +185,9 @@ struct Mix10WeightLoader : WeightLoader<mix10::Weight>
 
     void read_compressed_mapping(std::istream &in, Weight &w)
     {
-        // Both mapping tables are encoded as one continuous 10-bit packed stream
-        PackedSignedIntStream<10> stream;
-        for (int mappingIdx = 0; mappingIdx < arraySize(w.mapping); mappingIdx++) {
-            auto &mapping = w.mapping[mappingIdx];
-
-            for (int i = 0; i < ShapeNum; i++)
-                for (int j = 0; j < FeatureDim; j++)
-                    mapping[i][j] = stream.next(in);
-        }
+        // Rows end on a packing-word boundary within the continuous mapping stream.
+        for (auto &mapping : w.mapping)
+            readPackedMapping(in, mapping);
     }
 
     void preprocess(Weight &w)
