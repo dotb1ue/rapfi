@@ -270,6 +270,7 @@ set(HEADERS
     eval/mix9svqnnue.h
     eval/mix10nnue.h
     eval/mixcommon.h
+    eval/mixevaluator.h
     eval/scoretables.h
     eval/simd/activation.h
     eval/simd/isa.h

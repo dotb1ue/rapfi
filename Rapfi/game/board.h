@@ -134,7 +134,9 @@ public:
     /// Clone a board from another and bind a search thread to the clone.
     /// @param other Board object to clone from.
     /// @param thread Search thread to bind (nullptr for no binding).
-    explicit Board(const Board &other, Search::SearchThread *thread);
+    explicit Board(const Board          &other,
+                   Search::SearchThread *thread,
+                   const Board          *previous = nullptr);
     Board(const Board &) = delete;
 
     /// Replace the position from a same-size board, retaining the destination thread binding.
@@ -411,6 +413,7 @@ public:
     std::string trace(Rule rule) const;
 
 private:
+    void copyPositionData(const Board &other);
     /// State needed to restore one changed cell without table lookups.
     struct CellRestore
     {

@@ -24,7 +24,8 @@
 #include "../core/platform.h"
 #include "../core/types.h"
 #include "../core/utils.h"
-#include "evaluator.h"
+#include "../game/board.h"
+#include "mixevaluator.h"
 #include "simdops.h"
 #include "weightloader.h"
 
@@ -121,22 +122,6 @@ using I8Op    = simd::detail::VecOp<int8_t, IT>;
 using I16Op   = simd::detail::VecOp<int16_t, IT>;
 using I32Op   = simd::detail::VecOp<int32_t, IT>;
 using F32Op   = simd::detail::VecOp<float, IT>;
-
-/// A board change queued for lazy application to an accumulator. Changes are recorded
-/// per evaluation side and only applied when an evaluation is actually requested, so
-/// that a move immediately followed by its undo never touches the accumulator.
-struct MoveCache
-{
-    Color  oldColor, newColor;
-    int8_t x, y;
-
-    friend bool isContraryMove(MoveCache a, MoveCache b)
-    {
-        bool isSameCoord = a.x == b.x && a.y == b.y;
-        bool isContrary  = a.oldColor == b.newColor && a.newColor == b.oldColor;
-        return isSameCoord && isContrary;
-    }
-};
 
 // Half-open bounds in the padded convolution map. A valid box starts at x >= 1.
 struct OutputBox
@@ -249,6 +234,43 @@ struct MixAccumulatorState
     MixAccumulatorState(const MixAccumulatorState &)            = delete;
     MixAccumulatorState &operator=(const MixAccumulatorState &) = delete;
 
+    /// Only the played cell changes its horizontal line by a center-trit increment.
+    /// Reading consecutive versions here leaves move() and undo() untouched.
+    bool matchesStone(int ply, Pos pos, Color color) const
+    {
+        const int cells = boardSize * boardSize;
+        const int index = ply * cells + pos.y() * boardSize + pos.x();
+        const auto before = indexTable[versionInnerIndexTable[index]][0];
+        const auto after  = indexTable[versionInnerIndexTable[index + cells]][0];
+        return after == before + (color + 1) * Power3[5];
+    }
+
+    /// The last evaluated leaf can differ from the worker board. Walk the queued undos
+    /// against the materialized path, then check the retained prefix and pending forwards.
+    bool
+    matchesRoot(Color side, const std::vector<MoveCache> &queue, const std::vector<Pos> &root) const
+    {
+        int  depth = currentVersion;
+        auto it    = queue.begin();
+        for (; it != queue.end() && it->oldColor != EMPTY; ++it) {
+            if (depth <= 0)
+                return false;
+            if (!matchesStone(--depth, Pos(it->x, it->y), Color(it->oldColor ^ side)))
+                return false;
+        }
+        if (depth < 0 || depth + (queue.end() - it) != int(root.size()))
+            return false;
+        for (int ply = 0; ply < depth; ++ply)
+            if (!matchesStone(ply, root[ply], Color((ply & 1) ^ side)))
+                return false;
+        for (; it != queue.end(); ++it, ++depth)
+            if (it->oldColor != EMPTY || it->newColor != (depth & 1)
+                || Pos(it->x, it->y) != root[depth])
+                return false;
+        return true;
+    }
+
+    /// Reverts the accumulator to the state before the last move().
     void undo() { currentVersion--; }
 
     struct MoveMaps
@@ -527,6 +549,20 @@ struct MixAccumulatorState
     }
 };
 
+/// Seed both empty queues with the same black-first history as a fresh board replay.
+/// A pass advances the ply without placing a stone, even when the root side was overridden.
+inline void seedMoveCaches(std::vector<MoveCache> (&moveCache)[2], const Board &board)
+{
+    auto &moves = moveCache[BLACK];
+    moves.reserve(board.nonPassMoveCount());
+    for (int ply = 0; ply < board.ply(); ++ply) {
+        Pos pos = board.getHistoryMove(ply);
+        if (pos != Pos::PASS)
+            moves.push_back({EMPTY, ply % 2 ? WHITE : BLACK, int8_t(pos.x()), int8_t(pos.y())});
+    }
+    moveCache[WHITE] = moves;
+}
+
 /// Queue a new board change into both sides' move caches, cancelling out the last
 /// pending change if the new one exactly reverts it.
 inline void queueMoveCache(std::vector<MoveCache> (&moveCache)[2],
@@ -552,6 +588,43 @@ inline void queueMoveCache(std::vector<MoveCache> (&moveCache)[2],
         // A cache can span undoing a full board and replaying a different continuation.
         assert(moveCache[c].size() <= 2 * (size_t)numCells);
     }
+}
+
+/// Only ordinary black-first stone histories are eligible for cross-search reuse.
+inline bool isCanonicalRoot(const Board &board)
+{
+    if (board.passMoveCount() || board.sideToMove() != (board.ply() & 1))
+        return false;
+    for (int i = 0; i < board.ply(); ++i)
+        if (board.get(board.getHistoryMove(i)) != (i & 1))
+            return false;
+    return true;
+}
+
+template <class AccumulatorT>
+bool continueMoveCaches(std::vector<Pos> &root,
+                        std::unique_ptr<AccumulatorT> (&acc)[2],
+                        std::vector<MoveCache> (&cache)[2],
+                        const Board &previous,
+                        const Board &next)
+{
+    const int ply = previous.ply();
+    if (root.empty() || ply != int(root.size()) || next.ply() < ply || next.ply() - ply > 2
+        || !isCanonicalRoot(previous) || !isCanonicalRoot(next))
+        return false;
+    for (int i = 0; i < ply; ++i)
+        if (root[i] != previous.getHistoryMove(i) || root[i] != next.getHistoryMove(i))
+            return false;
+    for (Color side : {BLACK, WHITE})
+        if (!acc[side]->matchesRoot(side, cache[side], root))
+            return false;
+
+    for (int i = ply; i < next.ply(); ++i) {
+        Pos pos = next.getHistoryMove(i);
+        queueMoveCache(cache, Color(i & 1), pos.x(), pos.y(), false, next.cellCount());
+        root.push_back(pos);
+    }
+    return true;
 }
 
 /// Flush one perspective, pairing nearby stones from the end of the pending run.
@@ -682,6 +755,64 @@ void loadWeightPair(Registry &registry,
 
     if (printLoadInfo)
         MESSAGEL(archName << ": weight loaded in " << timeText(now() - startTime));
+}
+
+template <class Concrete, class Weight, class Accumulator>
+void GroupedEvaluator<Concrete, Weight, Accumulator>::initializeAccumulators()
+{
+    for (Color side : {BLACK, WHITE}) {
+        accumulator[side] = std::make_unique<Accumulator>(boardSize);
+        moveCache[side].reserve(boardSize * boardSize);
+    }
+}
+
+template <class Concrete, class Weight, class Accumulator>
+void GroupedEvaluator<Concrete, Weight, Accumulator>::initEmptyBoard()
+{
+    rootHistory.clear();
+    moveCache[BLACK].clear();
+    moveCache[WHITE].clear();
+    accumulator[BLACK]->clear(*weight[BLACK]);
+    accumulator[WHITE]->clear(*weight[WHITE]);
+}
+
+template <class Concrete, class Weight, class Accumulator>
+void GroupedEvaluator<Concrete, Weight, Accumulator>::syncWithBoard(const Board &board)
+{
+    // A derived evaluator may require the intermediate boards in its move hooks.
+    if (typeid(*this) != typeid(Concrete))
+        return Evaluation::Evaluator::syncWithBoard(board);
+
+    initEmptyBoard();
+    seedMoveCaches(moveCache, board);
+    if (isCanonicalRoot(board))
+        for (int i = 0; i < board.ply(); ++i)
+            rootHistory.push_back(board.getHistoryMove(i));
+}
+
+template <class Concrete, class Weight, class Accumulator>
+bool GroupedEvaluator<Concrete, Weight, Accumulator>::tryContinueRoot(const Board &previous, const Board &next)
+{
+    return typeid(*this) == typeid(Concrete)
+           && continueMoveCaches(rootHistory, accumulator, moveCache, previous, next);
+}
+
+template <class Concrete, class Weight, class Accumulator>
+void GroupedEvaluator<Concrete, Weight, Accumulator>::beforeMove(const Board &board, Pos pos)
+{
+    queueMoveCache(moveCache, board.sideToMove(), pos.x(), pos.y(), false, boardSize * boardSize);
+}
+
+template <class Concrete, class Weight, class Accumulator>
+void GroupedEvaluator<Concrete, Weight, Accumulator>::afterUndo(const Board &board, Pos pos)
+{
+    queueMoveCache(moveCache, board.sideToMove(), pos.x(), pos.y(), true, boardSize * boardSize);
+}
+
+template <class Concrete, class Weight, class Accumulator>
+void GroupedEvaluator<Concrete, Weight, Accumulator>::flushMoveCache(Color side)
+{
+    applyPairedMoveCache(side, moveCache[side], *accumulator[side], *weight[side]);
 }
 
 }  // namespace Evaluation::mixnet

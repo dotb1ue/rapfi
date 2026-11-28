@@ -149,34 +149,35 @@ void SearchThread::clear()
     }
 }
 
-void SearchThread::setBoardAndEvaluator(const Board &board)
+void SearchThread::setBoardAndEvaluator(const Board &board, bool allowContinuation)
 {
+    const int boardSize = board.size();
+
     // A classical worker can overwrite its live position in the existing same-size storage.
     if (!engine.evaluatorMaker && this->board && !this->board->evaluator()
-        && this->board->size() == board.size()) {
+        && this->board->size() == boardSize) {
         evaluator.reset();
         this->board->copyPositionFrom(board);
         return;
     }
-    this->board.reset();
 
-    // Setup evaluator in this thread
-    if (!engine.evaluatorMaker)
+    const Rule rule       = engine.ctx.options.rule;
+    const bool compatible = engine.evaluatorMaker && evaluator && evaluator->boardSize == boardSize
+                            && evaluator->rule == rule;
+
+    // Only the same live evaluator can continue from its worker's previous board.
+    auto previous = std::move(this->board);
+    if (!allowContinuation || !compatible)
+        previous.reset();
+
+    if (!compatible) {
         evaluator.reset();
-    else {
-        const int  boardSize = board.size();
-        const Rule rule      = engine.ctx.options.rule;
-
-        // Clear loaded evaluator that does not match
-        if (evaluator && (evaluator->boardSize != boardSize || evaluator->rule != rule))
-            evaluator.reset();
-
-        if (!evaluator)
+        if (engine.evaluatorMaker)
             evaluator = engine.evaluatorMaker(boardSize, rule, numaId);
     }
 
     // Clone the board (this will also sync the evaluator to the board state)
-    this->board = std::make_unique<Board>(board, this);
+    this->board = std::make_unique<Board>(board, this, previous.get());
 }
 
 }  // namespace Search

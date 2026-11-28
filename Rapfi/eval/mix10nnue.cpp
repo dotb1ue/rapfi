@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <typeinfo>
 
 
 namespace Evaluation::mix10 {
@@ -139,6 +140,7 @@ public:
     void move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode);
     using MixAccumulatorState::finishDeferred;
     using MixAccumulatorState::reuseForSibling;
+    using MixAccumulatorState::matchesRoot;
     using MixAccumulatorState::undo;
 
     void updateSharedSmallHead(const Weight &w);
@@ -790,8 +792,7 @@ Evaluator::Evaluator(int                   boardSize,
                      Numa::NumaNodeId      numaNodeId,
                      std::filesystem::path blackWeightPath,
                      std::filesystem::path whiteWeightPath)
-    : Evaluation::Evaluator(boardSize, rule)
-    , weight {nullptr, nullptr}
+    : GroupedEvaluator(boardSize, rule)
 {
     constexpr uint32_t ArchHash =
         ArchHashBase ^ (((ValueDim / 8) << 16) | ((FeatDWConvDim / 8) << 8) | (FeatureDim / 8));
@@ -805,12 +806,7 @@ Evaluator::Evaluator(int                   boardSize,
                                                                                blackWeightPath,
                                                                                whiteWeightPath);
 
-    accumulator[BLACK] = std::make_unique<Accumulator>(boardSize);
-    accumulator[WHITE] = std::make_unique<Accumulator>(boardSize);
-
-    int numCells = boardSize * boardSize;
-    moveCache[BLACK].reserve(numCells);
-    moveCache[WHITE].reserve(numCells);
+    initializeAccumulators();
 }
 
 Evaluator::~Evaluator()
@@ -821,29 +817,11 @@ Evaluator::~Evaluator()
         WeightReg.unloadWeight(weight[WHITE]);
 }
 
-void Evaluator::initEmptyBoard()
-{
-    moveCache[BLACK].clear();
-    moveCache[WHITE].clear();
-    accumulator[BLACK]->clear(*weight[BLACK]);
-    accumulator[WHITE]->clear(*weight[WHITE]);
-}
-
-void Evaluator::beforeMove(const Board &board, Pos pos)
-{
-    addCache(board.sideToMove(), pos.x(), pos.y(), false);
-}
-
-void Evaluator::afterUndo(const Board &board, Pos pos)
-{
-    addCache(board.sideToMove(), pos.x(), pos.y(), true);
-}
-
 ValueType Evaluator::evaluateValue(const Board &board, AccLevel level)
 {
     Color self = board.sideToMove();
 
-    // Apply all incremental update for both sides and calculate value
+    // Flush the side-to-move perspective before reading its value head.
     flushMoveCache(self);
     auto [win, loss, draw, _] = accumulator[self]->evaluateValueLarge(*weight[self]);
 
@@ -854,22 +832,11 @@ void Evaluator::evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, A
 {
     Color self = board.sideToMove();
 
-    // Apply all incremental update and calculate policy
     flushMoveCache(self);
     if (level == ACC_LEVEL_BEST || getNumPolicyAccLevel() == 1)
         accumulator[self]->evaluatePolicyLarge(*weight[self], policyBuffer);
     else
         accumulator[self]->evaluatePolicySmall(*weight[self], policyBuffer);
-}
-
-void Evaluator::flushMoveCache(Color side)
-{
-    applyPairedMoveCache(side, moveCache[side], *accumulator[side], *weight[side]);
-}
-
-void Evaluator::addCache(Color side, int x, int y, bool isUndo)
-{
-    queueMoveCache(moveCache, side, x, y, isUndo, boardSize * boardSize);
 }
 
 }  // namespace Evaluation::mix10

@@ -157,6 +157,8 @@ public:
     /// This is implemented as initEmptyBoard() as well as a sequence of beforeMove()
     /// and afterMove() by default.
     virtual void syncWithBoard(const Board &board);
+    /// Optionally synchronize from a worker's previous root. On failure the caller fully syncs.
+    virtual bool tryContinueRoot(const Board &previous, const Board &next) { return false; }
 
     /// Evaluates value for current side to move with the specified level of accuracy.
     virtual ValueType evaluateValue(const Board &board, AccLevel level = ACC_LEVEL_BEST) = 0;

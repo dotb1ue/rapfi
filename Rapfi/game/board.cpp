@@ -125,7 +125,7 @@ Board::Board(int boardSize, CandidateRange candRange)
     candStencil.build(candidateRange, candidateRangeSize);
 }
 
-Board::Board(const Board &other, Search::SearchThread *thread)
+Board::Board(const Board &other, Search::SearchThread *thread, const Board *previous)
     : boardSize(other.boardSize)
     , boardCellCount(other.boardCellCount)
     , stateInfos(std::make_unique<StateInfo[]>(1 + boardCellCount * 2))
@@ -134,14 +134,25 @@ Board::Board(const Board &other, Search::SearchThread *thread)
     , evaluator_(thread ? thread->evaluator.get() : nullptr)
     , thisThread_(thread)
 {
-    copyPositionFrom(other);
+    copyPositionData(other);
+    if (evaluator_
+        && !(previous && previous->evaluator() == evaluator_
+             && evaluator_->tryContinueRoot(*previous, *this)))
+        evaluator_->syncWithBoard(*this);
 }
 
 void Board::copyPositionFrom(const Board &other)
 {
-    assert(boardSize == other.boardSize);
     if (this == &other)
         return;
+    copyPositionData(other);
+    if (evaluator_)
+        evaluator_->syncWithBoard(*this);
+}
+
+void Board::copyPositionData(const Board &other)
+{
+    assert(boardSize == other.boardSize);
 
     moveCount          = other.moveCount;
     passCount[BLACK]   = other.passCount[BLACK];
@@ -168,10 +179,6 @@ void Board::copyPositionFrom(const Board &other)
     candidatesBB = other.candidatesBB;
     journalTop   = other.journalTop;
     std::copy_n(other.candJournal.get(), other.journalTop, candJournal.get());
-
-    // Sync evaluator state with board state
-    if (evaluator_)
-        evaluator_->syncWithBoard(*this);
 }
 
 template <Rule R>

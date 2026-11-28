@@ -309,6 +309,15 @@ void SearchEngine::setupEvaluator(EvaluatorMaker maker)
     evaluatorMaker = maker;
 }
 
+Board &SearchEngine::prepareTraceBoard(const Board &position, const SearchOptions &options)
+{
+    waitForIdle();
+    completedRootSearch = false;
+    ctx.options         = options;
+    main()->setBoardAndEvaluator(position, false);
+    return *main()->board;
+}
+
 void SearchEngine::startThinking(const Board          &board,
                                  const SearchOptions  &options,
                                  bool                  inPonder,
@@ -319,14 +328,16 @@ void SearchEngine::startThinking(const Board          &board,
 
     // If we are already thinking, wait for it first
     waitForIdle();
-    terminate = false;
+    stopReason.store(StopReason::Running, std::memory_order_relaxed);
 
     // Reset the search context and clean up main thread state
     ctx.reset(options, inPonder);
     main()->clear();
 
     // Clone the input board to main thread and update evaluator
-    main()->setBoardAndEvaluator(board);
+    const bool allowContinuation = completedRootSearch;
+    completedRootSearch          = false;  // A failed setup or search cannot arm the next root.
+    main()->setBoardAndEvaluator(board, allowContinuation);
 
     // Expand board candidate if needed
     Opening::expandCandidate(*main()->board);
@@ -336,9 +347,9 @@ void SearchEngine::startThinking(const Board          &board,
 
     // Launch a small task to clear threads state and copy state from main thread
     runOnAllThreads(
-        [mainTh = main()](SearchThread &th) {
+        [mainTh = main(), allowContinuation](SearchThread &th) {
             th.clear();
-            th.setBoardAndEvaluator(*mainTh->board);
+            th.setBoardAndEvaluator(*mainTh->board, allowContinuation);
             th.rootMoves     = mainTh->rootMoves;
             th.balance2Moves = mainTh->balance2Moves;
         },
@@ -355,7 +366,7 @@ void SearchEngine::startThinking(const Board          &board,
             }
             catch (...) {
                 policyTraceSessionPtr->captureFailure(std::current_exception());
-                terminate.store(true, std::memory_order_relaxed);
+                stopThinking();
             }
         }
 #else
@@ -439,8 +450,10 @@ void SearchEngine::finalizeResult(SearchThread &main, const RootMove &finalMove)
 void SearchEngine::runSearch(SearchThread &main)
 {
     // Handle trivial cases that need no real search
-    if (tryTrivialBestmove(main))
+    if (tryTrivialBestmove(main)) {
+        completedRootSearch = !isTerminating();
         return;
+    }
 
     // Init time management of this search
     ctx.timectl.init(ctx.options.turnTime,
@@ -451,6 +464,20 @@ void SearchEngine::runSearch(SearchThread &main)
     // Run the algorithm's main search routine and finalize its result
     if (const RootMove *finalMove = searcher()->searchMain(main))
         finalizeResult(main, *finalMove);
+
+    completedRootSearch = stopReason.load(std::memory_order_relaxed) != StopReason::Interrupted;
+}
+
+void SearchEngine::stopAfterIteration()
+{
+    if (size() != 1) {
+        stopThinking();
+        return;
+    }
+
+    // A hard or external stop takes precedence, including during final reporting.
+    auto running = StopReason::Running;
+    stopReason.compare_exchange_strong(running, StopReason::SoftLimit, std::memory_order_relaxed);
 }
 
 void SearchEngine::clear(bool clearAllMemory)
