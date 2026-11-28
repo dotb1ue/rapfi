@@ -78,7 +78,7 @@ public:
     /// Clear the thread state between two search.
     void clear();
     /// Setup the board instance in this thread, and update the evaluator.
-    void setBoardAndEvaluator(const Board &board);
+    void setBoardAndEvaluator(const Board &board, bool allowContinuation = false);
     /// Return if this thread is the main thread.
     bool isMainThread() const { return id == 0; }
     /// Launch a custom task in this thread.

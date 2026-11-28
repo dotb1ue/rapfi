@@ -151,8 +151,11 @@ private:
     /// action (skipped entirely while pondering).
     void finalizeResult(SearchThread &main, const RootMove &finalMove);
 
+    enum class StopReason : uint8_t { Running, SoftLimit, Interrupted };
+
     std::vector<std::unique_ptr<SearchThread>> threads_;
-    std::atomic_bool                           terminate;
+    std::atomic<StopReason>                    stopReason {StopReason::Running};
+    bool                                       completedRootSearch = false;
     EvaluatorMaker                             evaluatorMaker;
     std::unique_ptr<Searcher>                  searcherPtr;
     std::unique_ptr<Database::DBStorage>       dbStoragePtr;
@@ -201,8 +204,12 @@ public:
                        const SearchOptions  &options,
                        bool                  inPonder = false,
                        std::function<void()> onStop   = nullptr);
+    /// Replace the main worker board for an idle diagnostic, discarding the search checkpoint.
+    Board &prepareTraceBoard(const Board &position, const SearchOptions &options);
     /// Notify all threads to stop thinking immediately.
-    void stopThinking() { terminate.store(true, std::memory_order_relaxed); }
+    void stopThinking() { stopReason.store(StopReason::Interrupted, std::memory_order_relaxed); }
+    /// End a completed alpha-beta iteration at its soft time limit (main worker only).
+    void stopAfterIteration();
     /// Clear all threads state, searcher state and engine state for a new game.
     void clear(bool clearAllMemory);
 
@@ -219,7 +226,10 @@ public:
     SearchThread        *main() const { return threads_.front().get(); }
     Searcher            *searcher() const { return searcherPtr.get(); }
     Database::DBStorage *dbStorage() const { return dbStoragePtr.get(); }
-    bool                 isTerminating() const { return terminate.load(std::memory_order_relaxed); }
+    bool isTerminating() const
+    {
+        return stopReason.load(std::memory_order_relaxed) != StopReason::Running;
+    }
 #ifdef POLICY_TRAINING
     void setPolicyTraceSession(Tuning::PolicyTraceSession *session)
     {

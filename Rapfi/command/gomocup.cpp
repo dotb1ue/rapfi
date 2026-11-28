@@ -727,11 +727,8 @@ void swap2board()
 
 void traceBoard()
 {
-    Search::Engine.waitForIdle();
-    Search::Engine.ctx.options = options;
-    Search::Engine.main()->setBoardAndEvaluator(*board);
-
-    std::string traceInfo  = Search::Engine.main()->board->trace(options.rule);
+    Board      &position   = Search::Engine.prepareTraceBoard(*board, options);
+    std::string traceInfo  = position.trace(options.rule);
     auto        traceLines = split(traceInfo, "\n");
     for (const auto &line : traceLines) {
         MESSAGEL(line);
@@ -740,10 +737,7 @@ void traceBoard()
 
 void traceSearch()
 {
-    Search::Engine.waitForIdle();
-    Search::Engine.ctx.options = options;
-    Search::Engine.main()->setBoardAndEvaluator(*board);
-    Board &board = *Search::Engine.main()->board;
+    Board &board = Search::Engine.prepareTraceBoard(*GomocupProtocol::board, options);
 
     // Legal moves
     Search::MovePicker movePicker(options.rule,

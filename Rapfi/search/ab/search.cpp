@@ -483,7 +483,7 @@ void ABSearcher::search(SearchThread &th)
                 && !ctx.inPonder) {
                 // Start pondering after foreground searching naturally ended
                 ctx.markPonderingAvailable();
-                th.engine.stopThinking();
+                th.engine.stopAfterIteration();
             }
         }
     }
