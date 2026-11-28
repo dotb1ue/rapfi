@@ -77,42 +77,32 @@ struct FCWeight
     int32_t bias[OutSize];
 };
 
-/// Reads sign-extended Bits-wide integers from a stream of packed little-endian
-/// uint64 words, as produced by the mix weight-file mapping compressor.
-template <int Bits>
-struct PackedSignedIntStream
+/// Each mapping row contains whole 64-bit packing words. Small batches keep reads
+/// within this table, including its final partial batch.
+template <size_t Rows, size_t Columns>
+void readPackedMapping(std::istream &in, int16_t (&table)[Rows][Columns])
 {
-    static_assert(0 < Bits && Bits <= 16);
+    static_assert(Columns % 32 == 0);
+    constexpr size_t BatchRows = 64;
+    uint8_t          packed[BatchRows][Columns * 10 / 8];
+    auto signExtend10 = [](int value) { return static_cast<int16_t>((value ^ 512) - 512); };
 
-    uint64_t buffer   = 0;
-    int      bitsLeft = 0;
-
-    int16_t next(std::istream &in)
-    {
-        constexpr uint64_t Mask    = (1 << Bits) - 1;
-        constexpr uint16_t SignBit = 1 << (Bits - 1);
-        constexpr uint16_t SignExt = static_cast<uint16_t>(~Mask);
-
-        if (bitsLeft < Bits) {
-            uint64_t next64;
-            in.read(reinterpret_cast<char *>(&next64), sizeof(next64));
-
-            buffer |= next64 << bitsLeft;
-            uint16_t masked = static_cast<uint16_t>(buffer & Mask);
-
-            buffer   = next64 >> (Bits - bitsLeft);
-            bitsLeft = 64 - (Bits - bitsLeft);
-            return static_cast<int16_t>(((masked & SignBit) ? SignExt : 0) | masked);
-        }
-        else {
-            uint16_t masked = static_cast<uint16_t>(buffer & Mask);
-
-            buffer >>= Bits;
-            bitsLeft -= Bits;
-            return static_cast<int16_t>(((masked & SignBit) ? SignExt : 0) | masked);
+    for (size_t first = 0; first < Rows; first += BatchRows) {
+        const size_t count = std::min(BatchRows, Rows - first);
+        if (!in.read(reinterpret_cast<char *>(&packed), count * sizeof(packed[0])))
+            return;
+        for (size_t row = 0; row < count; ++row) {
+            for (size_t col = 0; col < Columns; col += 4) {
+                const uint8_t *p = packed[row] + col / 4 * 5;
+                int16_t       *v = table[first + row] + col;
+                v[0] = signExtend10(p[0] | ((p[1] & 3) << 8));
+                v[1] = signExtend10((p[1] >> 2) | ((p[2] & 15) << 6));
+                v[2] = signExtend10((p[2] >> 4) | ((p[3] & 63) << 4));
+                v[3] = signExtend10((p[3] >> 6) | (p[4] << 2));
+            }
         }
     }
-};
+}
 
 // SIMD shorthands shared by the mix implementations, fixed to the native instruction
 // set and alignment this binary is compiled for.
