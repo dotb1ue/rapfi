@@ -302,13 +302,28 @@ std::pair<Node *, bool> allocateOrFindNode(MCTSSearcher &searcher, HashKey hash)
     return {node, didInsertion};
 }
 
+/// Admitted edges in the policy order of the root's published array.
+struct AdmittedRootEdges
+{
+    Edge    *edges[MAX_MOVES];
+    uint32_t count = 0;
+
+    AdmittedRootEdges(EdgeArray &published, const RootMoves &moves)
+    {
+        assert(published.numEdges <= MAX_MOVES);
+        for (uint32_t i = 0; i < published.numEdges; ++i)
+            if (std::find(moves.begin(), moves.end(), published[i].getMove()) != moves.end())
+                edges[count++] = &published[i];
+    }
+};
+
 /// select: select the best child node according to the selection value
 /// @param node The node to select child from, must be already expanded
 /// @return A pair of (the best child edge pointer, the child node pointer)
 ///   The child node pointer is nullptr if the edge is unexplored (has zero visit).
 ///   At root, the edge pointer is nullptr if no edge is in the root move list.
-template <bool Root>
-std::pair<Edge *, Node *> selectChild(Node &node, const SearchThread &thread)
+template <bool Root, bool Restricted>
+std::pair<Edge *, Node *> selectChild(Node &node, const AdmittedRootEdges *rootEdges)
 {
     assert(!node.isLeaf());
 
@@ -331,18 +346,17 @@ std::pair<Edge *, Node *> selectChild(Node &node, const SearchThread &thread)
     float exploredPolicySum  = 0.0f;
 
     // Iterate through all expanded children to find the best selection value
-    EdgeArray &edges = *node.getEdges();
-    uint32_t   edgeIndex;
-    for (edgeIndex = 0; edgeIndex < edges.numEdges; edgeIndex++) {
-        Edge &childEdge = edges[edgeIndex];
-        Pos   move      = childEdge.getMove();
-
-        // Skip the edge if this move is not in the root move list
-        if constexpr (Root) {
-            auto rm = std::find(thread.rootMoves.begin(), thread.rootMoves.end(), move);
-            if (rm == thread.rootMoves.end())
-                continue;
-        }
+    EdgeArray     &edges    = *node.getEdges();
+    const uint32_t numEdges = Restricted ? rootEdges->count : edges.numEdges;
+    auto           edgeAt   = [&](uint32_t i) -> Edge             &{
+        if constexpr (Restricted)
+            return *rootEdges->edges[i];
+        else
+            return edges[i];
+    };
+    uint32_t edgeIndex;
+    for (edgeIndex = 0; edgeIndex < numEdges; edgeIndex++) {
+        Edge &childEdge = edgeAt(edgeIndex);
 
         // Get the child node of this edge
         Node *childNode = childEdge.getChild();
@@ -375,10 +389,10 @@ std::pair<Edge *, Node *> selectChild(Node &node, const SearchThread &thread)
 
     // Compute selection value of the first unexplored child (which will have the highest
     // policy among the rest unexplored children)
-    if (edgeIndex < edges.numEdges) {
+    if (edgeIndex < numEdges) {
         float fpuUtility = fpuValue<Root>(node.getQ(), node.getEvalUtility(), exploredPolicySum);
 
-        Edge    &childEdge          = edges[edgeIndex];
+        Edge    &childEdge          = edgeAt(edgeIndex);
         float    childPolicy        = childEdge.getP();
         uint32_t childVisits        = 0;  // Unexplored edge must has zero edge visit
         uint32_t childVirtualVisits = 0;  // Unexplored edge must has zero virtual visit
@@ -530,8 +544,12 @@ struct BoardPath
 /// @param ply The current search ply. Root node is zero.
 /// @param visits The number of new visits for this playout.
 /// @return The number of actual new visits added to this node.
-template <bool Root = false>
-uint32_t searchNode(Node &node, BoardPath &path, int ply, uint32_t newVisits)
+template <bool Root = false, bool Restricted = false>
+uint32_t searchNode(Node                    &node,
+                    BoardPath               &path,
+                    int                      ply,
+                    uint32_t                 newVisits,
+                    const AdmittedRootEdges *rootEdges = nullptr)
 {
     SearchThread  *thisThread = path.board.thisThread();
     SearchOptions &options    = thisThread->options();
@@ -572,7 +590,7 @@ uint32_t searchNode(Node &node, BoardPath &path, int ply, uint32_t newVisits)
     uint32_t actualNewVisits = 0;
     while (!stopThisPlayout && newVisits > 0) {
         // Select the best edge to explore
-        auto [childEdge, childNode] = selectChild<Root>(node, *thisThread);
+        auto [childEdge, childNode] = selectChild<Root, Restricted>(node, rootEdges);
 
         // When no root edge is in the root move list, no playout can make
         // any progress, so stop the search gracefully and let the bestmove
@@ -1097,6 +1115,12 @@ void MCTSSearcher::search(SearchThread &th)
     Board         &board   = *th.board;
     assert(!graph.root->isLeaf());
 
+    // Root setup has published every edge. Reporting can reorder rootMoves but
+    // preserves each first PV move, so the worker can reuse these indices until exit.
+    EdgeArray        &edges = *graph.root->getEdges();
+    AdmittedRootEdges admitted(edges, th.rootMoves);
+    const bool        restricted = admitted.count < edges.numEdges;
+
     // Main search loop
     BoardPath path {board, options.rule, board.ply(), {}};
     while (!th.engine.isTerminating()) {
@@ -1118,7 +1142,9 @@ void MCTSSearcher::search(SearchThread &th)
                 newNumPlayouts = maxNodesToVisit;
         }
 
-        uint32_t newNumNodes = searchNode<true>(*graph.root, path, 0, newNumPlayouts);
+        uint32_t newNumNodes =
+            restricted ? searchNode<true, true>(*graph.root, path, 0, newNumPlayouts, &admitted)
+                       : searchNode<true>(*graph.root, path, 0, newNumPlayouts);
         th.numNodes.fetch_add(newNumNodes, std::memory_order_relaxed);
 
         if (th.isMainThread()) {
