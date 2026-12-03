@@ -289,39 +289,58 @@ void Accumulator::poolBox(OutputBox   box,
 {
     using ConvB            = Batch<FeatDWConvDim, int16_t>;
     const auto *oldIndices = versionOuterIndexTable + fromVersion * outerBoardSize * outerBoardSize;
-    for (int y = box.y0; y < box.y1; ++y, firstRow += box.x1 - box.x0) {
-        const auto *indices  = oldIndices + y * outerBoardSize;
-        const int   gy       = groupIndex[y - 1];
-        auto        poolSpan = [&](int begin, int end) {
-            for (int x = begin; x < end; ++x) {
-                const auto &oldRow = mapConv[indices[x]];
-                auto       &newRow = mapConv[firstRow + x - box.x0];
-                auto       &group  = delta[gy][groupIndex[x - 1]];
-                for (int b = 0; b < ConvB::NumBatch; ++b) {
-                    const int offset = b * ConvB::RegWidth;
-                    auto      oldF   = I16LS::load(oldRow.data() + offset);
-                    auto      newF   = I16LS::load(newRow.data() + offset);
-                    if constexpr (FinishConv) {
-                        newF = I16Op::add(oldF, newF);
-                        I16LS::store(newRow.data() + offset, newF);
+    auto        poolRect   = [&](int x0, int x1, int y0, int y1) {
+        if (x0 >= x1)
+            return;
+        for (int y = y0; y < y1;) {
+            const int gy   = groupIndex[y - 1];
+            const int yEnd = std::min<int>(y1, groupEnd[gy]);
+            for (int xStart = x0; xStart < x1;) {
+                const int gx    = groupIndex[xStart - 1];
+                const int xEnd  = std::min<int>(x1, groupEnd[gx]);
+                auto     &group = delta[gy][gx];
+                I32Op::R  sum[ConvSumBatches];
+                std::copy_n(group, ConvSumBatches, sum);
+                for (int yy = y; yy < yEnd; ++yy) {
+                    const auto *indices = oldIndices + yy * outerBoardSize;
+                    const int   row     = firstRow + (yy - box.y0) * (box.x1 - box.x0);
+                    for (int x = xStart; x < xEnd; ++x) {
+                        const auto &oldRow = mapConv[indices[x]];
+                        auto       &newRow = mapConv[row + x - box.x0];
+                        for (int b = 0; b < ConvB::NumBatch; ++b) {
+                            const int offset = b * ConvB::RegWidth;
+                            auto      oldF   = I16LS::load(oldRow.data() + offset);
+                            auto      newF   = I16LS::load(newRow.data() + offset);
+                            if constexpr (FinishConv) {
+                                newF = I16Op::add(oldF, newF);
+                                I16LS::store(newRow.data() + offset, newF);
+                            }
+                            auto diff      = I16Op::sub(I16Op::max(newF, I16Op::setzero()),
+                                                   I16Op::max(oldF, I16Op::setzero()));
+                            auto [lo, hi]  = Convert<int16_t, int32_t>::convert(diff);
+                            sum[2 * b]     = I32Op::add(sum[2 * b], lo);
+                            sum[2 * b + 1] = I32Op::add(sum[2 * b + 1], hi);
+                        }
                     }
-                    auto diff        = I16Op::sub(I16Op::max(newF, I16Op::setzero()),
-                                           I16Op::max(oldF, I16Op::setzero()));
-                    auto [lo, hi]    = Convert<int16_t, int32_t>::convert(diff);
-                    group[2 * b]     = I32Op::add(group[2 * b], lo);
-                    group[2 * b + 1] = I32Op::add(group[2 * b + 1], hi);
                 }
+                std::copy_n(sum, ConvSumBatches, group);
+                xStart = xEnd;
             }
-        };
-        if constexpr (Exclude) {
-            if (y >= exclude.y0 && y < exclude.y1) {
-                poolSpan(box.x0, std::min(box.x1, exclude.x0));
-                poolSpan(std::max(box.x0, exclude.x1), box.x1);
-                continue;
-            }
+            y = yEnd;
         }
-        poolSpan(box.x0, box.x1);
+    };
+    if constexpr (Exclude) {
+        const int y0 = std::max(box.y0, exclude.y0);
+        const int y1 = std::min(box.y1, exclude.y1);
+        if (y0 < y1 && box.x0 < exclude.x1 && exclude.x0 < box.x1) {
+            poolRect(box.x0, box.x1, box.y0, y0);
+            poolRect(box.x0, exclude.x0, y0, y1);
+            poolRect(exclude.x1, box.x1, y0, y1);
+            poolRect(box.x0, box.x1, y1, box.y1);
+            return;
+        }
     }
+    poolRect(box.x0, box.x1, box.y0, box.y1);
 }
 
 void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode)

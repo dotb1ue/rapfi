@@ -181,6 +181,7 @@ struct MixAccumulatorState
     int    outerBoardSize;  // (boardSize + 2)
     int    currentVersion;
     int8_t groupIndex[32];  // row/column -> 3x3 value group index
+    int8_t groupEnd[3];     // exclusive padded coordinate at the end of each group
 
     using ValueBatch = Batch<FeatureDim, int32_t>;
     using GroupDelta = I32Op::R[ValueSumT::NGroup][ValueSumT::NGroup][ValueBatch::NumBatch];
@@ -215,6 +216,9 @@ struct MixAccumulatorState
         std::fill_n(groupIndex, arraySize(groupIndex), 0);
         int size1 = (boardSize / 3) + (boardSize % 3 == 2);
         int size2 = (boardSize / 3) * 2 + (boardSize % 3 > 0);
+        groupEnd[0] = size1 + 1;
+        groupEnd[1] = size2 + 1;
+        groupEnd[2] = boardSize + 1;
         for (int i = 0; i < boardSize; i++)
             groupIndex[i] += (i >= size1) + (i >= size2);
         // Setup version change num of the first layer (version 0)
