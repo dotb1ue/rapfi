@@ -536,41 +536,24 @@ bool Board::checkForbiddenPoint(Pos pos) const
         if (p != F3 && p != F3S)  // p must be one of F3, F3S
             continue;
 
-        Pos posi = pos;
-        for (int i = 0; i < MaxFindDist; i++) {
-            posi -= DIRECTION[dir];
+        auto completesThree = [&](Direction step) {
+            Pos posi = pos;
+            for (int i = 0; i < MaxFindDist; i++) {
+                posi += step;
 
-            if (Color piece = get(posi); piece == EMPTY) {
-                if (pattern4(posi, BLACK) == B_FLEX4 || pattern(posi, BLACK, dir) == F5
-                    || pattern4(posi, BLACK) == FORBID && pattern(posi, BLACK, dir) == F4
-                           && !checkForbiddenPoint(posi)) {
-                    winByThree++;
-                    goto next_direction;
-                }
-                break;
+                Color piece = get(posi);
+                if (piece == EMPTY)
+                    return pattern4(posi, BLACK) == B_FLEX4 || pattern(posi, BLACK, dir) == F5
+                           || (pattern4(posi, BLACK) == FORBID && pattern(posi, BLACK, dir) == F4
+                               && !checkForbiddenPoint(posi));
+                if (piece != BLACK)
+                    break;
             }
-            else if (piece != BLACK)
-                break;
-        }
-        posi = pos;
-        for (int i = 0; i < MaxFindDist; i++) {
-            posi += DIRECTION[dir];
+            return false;
+        };
 
-            if (Color piece = get(posi); piece == EMPTY) {
-                if (pattern4(posi, BLACK) == B_FLEX4 || pattern(posi, BLACK, dir) == F5
-                    || pattern4(posi, BLACK) == FORBID && pattern(posi, BLACK, dir) == F4
-                           && !checkForbiddenPoint(posi)) {
-                    winByThree++;
-                    goto next_direction;
-                }
-                break;
-            }
-            else if (piece != BLACK)
-                break;
-        }
-
-    next_direction:
-        if (winByThree >= 2)
+        if ((completesThree(-1 * DIRECTION[dir]) || completesThree(DIRECTION[dir]))
+            && ++winByThree >= 2)
             break;
     }
 
