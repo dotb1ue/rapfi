@@ -272,40 +272,19 @@ cpptoml::option<T> getOptionalPhaseValue(const cpptoml::table &table, const std:
 
 struct CurriculumPhaseInput
 {
-    std::string                        name;
-    size_t                             epochs;
-    std::vector<std::filesystem::path> trainingPaths;
-    std::vector<std::filesystem::path> validationPaths;
-    Command::DatasetType               trainingType;
-    Command::DatasetType               validationType;
-    std::filesystem::path              preparedCachePath;
-    bool                               rebuildPreparedCache;
-    uint8_t                            boardSizeMin;
-    uint8_t                            boardSizeMax;
-    size_t                             batchSize;
-    uint64_t                           seed;
-    double                             multiPVPolicyTemperature;
-    double                             multiPVPolicyEvalScale;
-    std::optional<TrainingSemantics>   trainingSemantics;
-    bool                               tuneEval;
-    bool                               tuneMoveScore;
-    bool                               trainCompactPolicy;
-    double                             learningRate;
-    double                             finalLearningRate;
-    double                             weightDecay;
-    LearningRateSchedule               learningRateSchedule;
-    size_t                             recomputeInterval;
-    bool                               projectMoveScoreAtEnd;
-    bool                               coalesceMoveScoreAtEnd;
-    BoardSizeWeighting                 boardSizeWeighting;
-    std::unique_ptr<Dataset>           trainingDataset;
-    std::unique_ptr<Dataset>           validationDataset;
+    TuningPhase          phase;
+    Command::DatasetType trainingType;
+    Command::DatasetType validationType;
+
+    // Tuner borrows these datasets, including when it prepares a later phase lazily.
+    std::unique_ptr<Dataset> trainingDataset;
+    std::unique_ptr<Dataset> validationDataset;
 };
 
 std::vector<CurriculumPhaseInput> parseCurriculum(const std::filesystem::path &manifestPath,
-                                                  Command::DatasetType         defaultTrainingType,
-                                                  Command::DatasetType defaultValidationType,
-                                                  const TuningConfig  &defaults)
+                                                 Command::DatasetType         defaultTrainingType,
+                                                 Command::DatasetType         defaultValidationType,
+                                                 const TuningConfig         &defaults)
 {
     std::ifstream manifest(manifestPath);
     if (!manifest)
@@ -358,8 +337,9 @@ std::vector<CurriculumPhaseInput> parseCurriculum(const std::filesystem::path &m
         for (const auto &[key, value] : *table)
             if (std::find(PhaseKeys.begin(), PhaseKeys.end(), key) == PhaseKeys.end())
                 throw std::invalid_argument("unknown tuning curriculum phase key " + key);
-        CurriculumPhaseInput phase;
-        phase.name      = table->get_as<std::string>("name").value_or("");
+        auto        &input = phases.emplace_back();
+        TuningPhase &phase = input.phase;
+        phase.name         = table->get_as<std::string>("name").value_or("");
         auto epochValue = table->get_as<int64_t>("epochs");
         auto training   = table->get_array_of<std::string>("training_dataset");
         auto validation = table->get_array_of<std::string>("validation_dataset");
@@ -373,13 +353,13 @@ std::vector<CurriculumPhaseInput> parseCurriculum(const std::filesystem::path &m
             throw std::invalid_argument("curriculum phase epochs do not fit size_t");
         phase.epochs = static_cast<size_t>(*epochValue);
         for (const std::string &path : *training)
-            phase.trainingPaths.push_back(resolvePath(path));
+            phase.trainDatasetPaths.push_back(resolvePath(path));
         for (const std::string &path : *validation)
-            phase.validationPaths.push_back(resolvePath(path));
-        phase.trainingType = Command::parseDatasetType(
+            phase.validationDatasetPaths.push_back(resolvePath(path));
+        input.trainingType = Command::parseDatasetType(
             getOptionalPhaseValue<std::string>(*table, "training_dataset_type")
                 .value_or(datasetFormatName(defaultTrainingType)));
-        phase.validationType = Command::parseDatasetType(
+        input.validationType = Command::parseDatasetType(
             getOptionalPhaseValue<std::string>(*table, "validation_dataset_type")
                 .value_or(datasetFormatName(defaultValidationType)));
         phase.preparedCachePath = resolvePath(*cache);
@@ -468,7 +448,6 @@ std::vector<CurriculumPhaseInput> parseCurriculum(const std::filesystem::path &m
         phase.boardSizeWeighting = parseBoardSizeWeighting(
             getOptionalPhaseValue<std::string>(*table, "board_size_weighting")
                 .value_or(formatBoardSizeWeighting(defaults.boardSizeWeighting)));
-        phases.push_back(std::move(phase));
     }
     return phases;
 }
@@ -769,7 +748,8 @@ int Command::tuning(int argc, char *argv[])
             bool   anyTuneEval      = false;
             bool   anyTuneMoveScore = false;
             size_t compactEpochs    = 0;
-            for (const CurriculumPhaseInput &phase : curriculumInputs) {
+            for (const CurriculumPhaseInput &input : curriculumInputs) {
+                const TuningPhase &phase = input.phase;
                 if (phase.epochs > std::numeric_limits<size_t>::max() - epochs)
                     throw std::overflow_error("tuning curriculum epoch sum overflows size_t");
                 epochs += phase.epochs;
@@ -828,43 +808,17 @@ int Command::tuning(int argc, char *argv[])
         else {
             curriculumPhases.reserve(curriculumInputs.size());
             for (CurriculumPhaseInput &input : curriculumInputs) {
-                input.trainingPaths   = expandDatasetPaths(input.trainingPaths, extensions);
-                input.validationPaths = expandDatasetPaths(input.validationPaths, extensions);
-                input.trainingDataset = createDataset(input.trainingType, input.trainingPaths);
+                TuningPhase &phase = input.phase;
+                phase.trainDatasetPaths = expandDatasetPaths(phase.trainDatasetPaths, extensions);
+                phase.validationDatasetPaths =
+                    expandDatasetPaths(phase.validationDatasetPaths, extensions);
+                input.trainingDataset = createDataset(input.trainingType, phase.trainDatasetPaths);
                 input.validationDataset =
-                    createDataset(input.validationType, input.validationPaths);
-
-                TuningPhase phase;
-                phase.name                      = input.name;
-                phase.trainingDataset           = input.trainingDataset.get();
-                phase.validationDataset         = input.validationDataset.get();
-                phase.epochs                    = input.epochs;
-                phase.preparedCachePath         = input.preparedCachePath;
-                phase.trainDatasetFormat        = datasetFormatName(input.trainingType);
-                phase.validationDatasetFormat   = datasetFormatName(input.validationType);
-                phase.rebuildPreparedCache      = input.rebuildPreparedCache;
-                phase.boardSizeMin              = input.boardSizeMin;
-                phase.boardSizeMax              = input.boardSizeMax;
-                phase.batchSize                 = input.batchSize;
-                phase.seed                      = input.seed;
-                phase.multiPVPolicyTemperature  = input.multiPVPolicyTemperature;
-                phase.multiPVPolicyEvalScale    = input.multiPVPolicyEvalScale;
-                phase.trainingSemantics         = input.trainingSemantics;
-                phase.tuneEval                  = input.tuneEval;
-                phase.tuneMoveScore             = input.tuneMoveScore;
-                phase.trainCompactPolicy        = input.trainCompactPolicy;
-                phase.learningRate              = input.learningRate;
-                phase.finalLearningRate         = input.finalLearningRate;
-                phase.weightDecay               = input.weightDecay;
-                phase.learningRateSchedule      = input.learningRateSchedule;
-                phase.recomputeInterval         = input.recomputeInterval;
-                phase.projectMoveScoreAtEnd     = input.projectMoveScoreAtEnd;
-                phase.coalesceMoveScoreAtEnd    = input.coalesceMoveScoreAtEnd;
-                phase.boardSizeWeighting        = input.boardSizeWeighting;
-                for (const std::filesystem::path &path : input.trainingPaths)
-                    phase.trainDatasetPaths.emplace_back(path);
-                for (const std::filesystem::path &path : input.validationPaths)
-                    phase.validationDatasetPaths.emplace_back(path);
+                    createDataset(input.validationType, phase.validationDatasetPaths);
+                phase.trainingDataset         = input.trainingDataset.get();
+                phase.validationDataset       = input.validationDataset.get();
+                phase.trainDatasetFormat      = datasetFormatName(input.trainingType);
+                phase.validationDatasetFormat = datasetFormatName(input.validationType);
                 curriculumPhases.push_back(std::move(phase));
             }
         }
