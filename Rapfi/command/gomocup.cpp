@@ -640,15 +640,13 @@ void getBlock(bool remove = false)
             continue;
         }
 
-        bool alreadyInList = std::count(options.blockMoves.begin(), options.blockMoves.end(), pos);
-        if (!remove) {
-            if (!alreadyInList)
-                options.blockMoves.push_back(pos);
+        auto &blockMoves = options.blockMoves;
+        if (remove) {
+            blockMoves.erase(std::remove(blockMoves.begin(), blockMoves.end(), pos),
+                             blockMoves.end());
         }
-        else if (alreadyInList) {
-            options.blockMoves.erase(
-                std::remove(options.blockMoves.begin(), options.blockMoves.end(), pos),
-                options.blockMoves.end());
+        else if (std::find(blockMoves.begin(), blockMoves.end(), pos) == blockMoves.end()) {
+            blockMoves.push_back(pos);
         }
     }
 }
