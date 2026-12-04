@@ -41,6 +41,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #ifdef MULTI_THREADING
     #include <thread>
 #endif
@@ -58,24 +59,76 @@ constexpr uint32_t I(uint32_t y, uint32_t x)
     return y * N + x - combineNumber(y, 2);
 }
 
-constexpr std::array<char, 8> ClassicalModelExtensionMagic =
-    {'R', 'F', 'C', 'L', 'M', 'O', 'D', '1'};
-constexpr uint32_t ClassicalModelCompactP3Version       = 8;
-constexpr uint32_t ModelPolicyTableCount                = RULE_NB + 1;
-constexpr uint32_t ModelPolicyContextCount              = Evaluation::PolicyStoredContextCount;
-constexpr uint32_t ModelBlendComponentCount             = 0;
-constexpr uint32_t PolicyCrossPatternCount              = Evaluation::PolicyStoredPatternCount;
-constexpr uint32_t PolicyCrossTableBytes =
-    ModelPolicyContextCount * PolicyCrossPatternCount * PolicyCrossPatternCount * sizeof(Score);
-constexpr uint32_t ClassicalModelCompactP3PayloadBytes =
-    ModelPolicyTableCount * PolicyCrossTableBytes;
+constexpr uint32_t ModelPolicyTableCount      = RULE_NB + 1;
+constexpr uint32_t ModelPolicyContextCount    = Evaluation::PolicyStoredContextCount;
+constexpr uint32_t PolicyCrossPatternCount    = Evaluation::PolicyStoredPatternCount;
+constexpr uint32_t ClassicalModelPayloadBytes =
+    ModelPolicyTableCount * ModelPolicyContextCount * PolicyCrossPatternCount
+    * PolicyCrossPatternCount * sizeof(Score);
 static_assert(ModelPolicyContextCount == Evaluation::QUIET);
 static_assert(Evaluation::QUIET + 1 == Evaluation::POLICY_CONTEXT_NB);
 static_assert(ModelPolicyContextCount < Evaluation::PolicyContextCount);
 
 using StoredPolicyCrossTables =
     std::array<Evaluation::StoredPolicyCrossTable, ModelPolicyTableCount>;
-static_assert(sizeof(StoredPolicyCrossTables) == ClassicalModelCompactP3PayloadBytes);
+static_assert(sizeof(StoredPolicyCrossTables) == ClassicalModelPayloadBytes);
+
+constexpr std::array<char, 8> ClassicalModelExtensionMagic =
+    {'R', 'F', 'C', 'L', 'M', 'O', 'D', '1'};
+constexpr std::array<uint32_t, 6> ClassicalModelExtensionFields = {
+    8,  // Version
+    ClassicalModelPayloadBytes,
+    ModelPolicyTableCount,
+    ModelPolicyContextCount,
+    0,  // Blend component count
+    PolicyCrossPatternCount,
+};
+static_assert(sizeof(ClassicalModelExtensionMagic) == ClassicalModelExtensionMagic.size());
+static_assert(sizeof(ClassicalModelExtensionFields)
+              == ClassicalModelExtensionFields.size() * sizeof(uint32_t));
+
+struct ClassicalModelData
+{
+    double                            scalingFactor;
+    decltype(Evaluation::EVALS)        evals;
+    decltype(Evaluation::EVALS_THREAT)  evalsThreat;
+    Score                             scores[ModelPolicyTableCount][PCODE_NB][2];
+    StoredPolicyCrossTables           policyCross;
+};
+
+// Transfer each v8 field in wire order, excluding any padding of the staging struct.
+template <typename Stream>
+bool transferClassicalModel(Stream &stream, ClassicalModelData &model)
+{
+    constexpr bool Reading = std::is_same_v<Stream, std::istream>;
+    auto transfer = [&stream](auto &field) {
+        if constexpr (Reading)
+            return bool(stream.read(reinterpret_cast<char *>(&field), sizeof(field)));
+        else
+            return bool(stream.write(reinterpret_cast<const char *>(&field), sizeof(field)));
+    };
+
+    if (!transfer(model.scalingFactor) || !transfer(model.evals) || !transfer(model.evalsThreat)
+        || !transfer(model.scores))
+        return false;
+
+    if constexpr (Reading) {
+        const float scale = static_cast<float>(model.scalingFactor);
+        if (!std::isfinite(scale) || scale <= 0.0f)
+            return false;
+    }
+
+    auto magic  = ClassicalModelExtensionMagic;
+    auto fields = ClassicalModelExtensionFields;
+    if (!transfer(magic) || !transfer(fields))
+        return false;
+    if constexpr (Reading) {
+        if (magic != ClassicalModelExtensionMagic || fields != ClassicalModelExtensionFields)
+            return false;
+    }
+
+    return transfer(model.policyCross);
+}
 
 }  // namespace
 
@@ -814,54 +867,21 @@ bool Config::loadModel(std::istream &inStream)
     if (!in)
         return false;
 
-    double scalingFactorF64;
-    Eval   evals[RULE_NB + 1][PCODE_NB];
-    Eval   evalsThreat[RULE_NB + 1][THREAT_NB];
-    Score  scores[RULE_NB + 1][PCODE_NB][2];
-    in->read(reinterpret_cast<char *>(&scalingFactorF64), sizeof(scalingFactorF64));
-    in->read(reinterpret_cast<char *>(evals), sizeof(evals));
-    in->read(reinterpret_cast<char *>(evalsThreat), sizeof(evalsThreat));
-    in->read(reinterpret_cast<char *>(scores), sizeof(scores));
-
-    if (!*in)
+    ClassicalModelData model;
+    if (!transferClassicalModel(*in, model))
         return false;
-
-    const float scalingFactor = static_cast<float>(scalingFactorF64);
-    if (!std::isfinite(scalingFactor) || scalingFactor <= 0.0f)
-        return false;
-
-    std::array<char, ClassicalModelExtensionMagic.size()> magic;
-    uint32_t version, payloadBytes, tableCount, contextCount, componentCount, patternCount;
-    in->read(magic.data(), magic.size());
-    in->read(reinterpret_cast<char *>(&version), sizeof(version));
-    in->read(reinterpret_cast<char *>(&payloadBytes), sizeof(payloadBytes));
-    in->read(reinterpret_cast<char *>(&tableCount), sizeof(tableCount));
-    in->read(reinterpret_cast<char *>(&contextCount), sizeof(contextCount));
-    in->read(reinterpret_cast<char *>(&componentCount), sizeof(componentCount));
-    in->read(reinterpret_cast<char *>(&patternCount), sizeof(patternCount));
-    if (!*in || magic != ClassicalModelExtensionMagic || version != ClassicalModelCompactP3Version
-        || tableCount != ModelPolicyTableCount
-        || payloadBytes != ClassicalModelCompactP3PayloadBytes
-        || contextCount != ModelPolicyContextCount || patternCount != PolicyCrossPatternCount
-        || componentCount != ModelBlendComponentCount)
-        return false;
-
-    StoredPolicyCrossTables policyCross;
-    in->read(reinterpret_cast<char *>(policyCross.data()), sizeof(policyCross));
-    if (!*in)
-        return false;
-
     if (in->peek() != std::ios::traits_type::eof() || in->bad())
         return false;
+
     // A protocol LOADMODEL can arrive while a stopped ponder search is still draining.
     Search::Engine.waitForIdle();
-    std::memcpy(Evaluation::EVALS, evals, sizeof(Evaluation::EVALS));
-    std::memcpy(Evaluation::EVALS_THREAT, evalsThreat, sizeof(Evaluation::EVALS_THREAT));
-    std::memcpy(Evaluation::P4SCORES, scores, sizeof(Evaluation::P4SCORES));
+    std::memcpy(Evaluation::EVALS, model.evals, sizeof(model.evals));
+    std::memcpy(Evaluation::EVALS_THREAT, model.evalsThreat, sizeof(model.evalsThreat));
+    std::memcpy(Evaluation::P4SCORES, model.scores, sizeof(model.scores));
     Evaluation::refreshClassicalPolicyNumerators();
-    Evaluation::setScalingFactor(scalingFactor);
+    Evaluation::setScalingFactor(static_cast<float>(model.scalingFactor));
     for (size_t table = 0; table < ModelPolicyTableCount; table++)
-        Evaluation::installPolicyCross(table, policyCross[table]);
+        Evaluation::installPolicyCross(table, model.policyCross[table]);
     return true;
 }
 
@@ -871,39 +891,16 @@ void Config::exportModel(std::ostream &outStream)
     std::ostream *out = compressor.openOutputStream();
     assert(out);
 
-    double scalingFactorF64 = Evaluation::ScalingFactor;
-    out->write(reinterpret_cast<char *>(&scalingFactorF64), sizeof(scalingFactorF64));
-    out->write(reinterpret_cast<char *>(Evaluation::EVALS), sizeof(Evaluation::EVALS));
-    out->write(reinterpret_cast<char *>(Evaluation::EVALS_THREAT),
-               sizeof(Evaluation::EVALS_THREAT));
-
-    Score scores[PCODE_NB][2];
-    for (int rule = 0; rule < RULE_NB + 1; rule++) {
-        // Get score table out of P4SCORES
+    ClassicalModelData model;
+    model.scalingFactor = Evaluation::ScalingFactor;
+    std::memcpy(model.evals, Evaluation::EVALS, sizeof(model.evals));
+    std::memcpy(model.evalsThreat, Evaluation::EVALS_THREAT, sizeof(model.evalsThreat));
+    for (size_t table = 0; table < ModelPolicyTableCount; table++) {
         for (size_t pcode = 0; pcode < PCODE_NB; pcode++) {
-            scores[pcode][0] = (Score)Evaluation::P4SCORES[rule][pcode][0];
-            scores[pcode][1] = (Score)Evaluation::P4SCORES[rule][pcode][1];
+            model.scores[table][pcode][0] = Evaluation::P4SCORES[table][pcode][0];
+            model.scores[table][pcode][1] = Evaluation::P4SCORES[table][pcode][1];
         }
-
-        out->write(reinterpret_cast<char *>(scores), sizeof(scores));
+        model.policyCross[table] = Evaluation::storedPolicyCross(table);
     }
-
-    out->write(ClassicalModelExtensionMagic.data(), ClassicalModelExtensionMagic.size());
-    uint32_t version        = ClassicalModelCompactP3Version;
-    uint32_t payloadBytes   = ClassicalModelCompactP3PayloadBytes;
-    uint32_t tableCount     = ModelPolicyTableCount;
-    uint32_t contextCount   = ModelPolicyContextCount;
-    uint32_t componentCount = ModelBlendComponentCount;
-    uint32_t patternCount   = PolicyCrossPatternCount;
-    out->write(reinterpret_cast<const char *>(&version), sizeof(version));
-    out->write(reinterpret_cast<const char *>(&payloadBytes), sizeof(payloadBytes));
-    out->write(reinterpret_cast<const char *>(&tableCount), sizeof(tableCount));
-    out->write(reinterpret_cast<const char *>(&contextCount), sizeof(contextCount));
-    out->write(reinterpret_cast<const char *>(&componentCount), sizeof(componentCount));
-    out->write(reinterpret_cast<const char *>(&patternCount), sizeof(patternCount));
-
-    StoredPolicyCrossTables policyCross;
-    for (size_t table = 0; table < ModelPolicyTableCount; table++)
-        policyCross[table] = Evaluation::storedPolicyCross(table);
-    out->write(reinterpret_cast<const char *>(policyCross.data()), sizeof(policyCross));
+    transferClassicalModel(*out, model);
 }
