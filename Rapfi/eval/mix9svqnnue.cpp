@@ -774,7 +774,7 @@ Evaluator::Evaluator(int                   boardSize,
                      Numa::NumaNodeId      numaNodeId,
                      std::filesystem::path blackWeightPath,
                      std::filesystem::path whiteWeightPath)
-    : GroupedEvaluator(boardSize, rule)
+    : GroupedEvaluator(boardSize, rule, [](Weight *w) { WeightReg.unloadWeight(w); })
 {
     constexpr uint32_t ArchHash = ArchHashBase
                                   ^ (((FeatDWConvDim / 8) << 20) | ((ValueDim / 8) << 14)
@@ -792,13 +792,7 @@ Evaluator::Evaluator(int                   boardSize,
     initializeAccumulators();
 }
 
-Evaluator::~Evaluator()
-{
-    if (weight[BLACK])
-        WeightReg.unloadWeight(weight[BLACK]);
-    if (weight[WHITE])
-        WeightReg.unloadWeight(weight[WHITE]);
-}
+Evaluator::~Evaluator() = default;
 
 ValueType Evaluator::evaluateValue(const Board &board, AccLevel level)
 {

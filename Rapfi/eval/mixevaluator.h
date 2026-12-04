@@ -25,6 +25,7 @@
 
 namespace Evaluation::mixnet {
 
+/// A pending change can cancel the preceding change before the next evaluation.
 struct MoveCache
 {
     Color  oldColor, newColor;
@@ -38,6 +39,10 @@ struct MoveCache
     }
 };
 
+/// Each reference releases one acquisition from its model's registry.
+template <class Weight>
+using WeightReference = std::unique_ptr<Weight, void (*)(Weight *)>;
+
 /// Board replay and per-perspective queues shared by grouped mix networks.
 template <class Concrete, class Weight, class Accumulator>
 class GroupedEvaluator : public Evaluation::Evaluator
@@ -50,11 +55,15 @@ public:
     void afterUndo(const Board &board, Pos pos) override;
 
 protected:
-    using Evaluation::Evaluator::Evaluator;
+    GroupedEvaluator(int boardSize, Rule rule, void (*release)(Weight *))
+        : Evaluation::Evaluator(boardSize, rule)
+        , weight {{nullptr, release}, {nullptr, release}}
+    {}
+
     void initializeAccumulators();
     void flushMoveCache(Color side);
 
-    Weight *weight[2] {};
+    WeightReference<Weight>      weight[2];
     std::unique_ptr<Accumulator> accumulator[2];
 
 private:

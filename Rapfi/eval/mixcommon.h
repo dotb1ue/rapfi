@@ -708,7 +708,7 @@ inline void applyMoveCache(Color                   side,
 /// failure; on success `weight[BLACK]` / `weight[WHITE]` hold registry-owned pointers.
 template <typename Loader, typename Registry>
 void loadWeightPair(Registry &registry,
-                    typename Registry::WeightType *(&weight)[SIDE_NB],
+                    WeightReference<typename Registry::WeightType> (&weight)[SIDE_NB],
                     const char           *archName,
                     uint32_t              archHash,
                     int                   boardSize,
@@ -744,10 +744,8 @@ void loadWeightPair(Registry &registry,
              std::make_pair(BLACK, blackWeightPath),
              std::make_pair(WHITE, whiteWeightPath),
          }) {
-        weight[weightSide] = registry.loadWeightFromFile(loader,
-                                                         weightPath,
-                                                         numaNodeId,
-                                                         {{}, boardSize, rule, weightPath});
+        weight[weightSide].reset(
+            registry.loadWeightFromFile(loader, weightPath, numaNodeId, {{}, boardSize, rule, weightPath}));
         if (!weight[weightSide])
             throw std::runtime_error("failed to load nnue weight from "
                                      + pathToConsoleString(weightPath));
