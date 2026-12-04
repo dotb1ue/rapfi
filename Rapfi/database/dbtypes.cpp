@@ -35,7 +35,48 @@ constexpr int hexToCoord(char hex)
 }
 
 constexpr char BoardTextHeader[] = "@BTXT@";
-constexpr int  HeaderLength      = sizeof(BoardTextHeader) - 1;
+constexpr size_t HeaderLength = sizeof(BoardTextHeader) - 1;
+
+size_t boardTextEnd(std::string_view text)
+{
+    return std::min(text.find('\b'), text.size());
+}
+
+std::string_view boardTextBody(std::string_view text)
+{
+    return text.substr(HeaderLength, boardTextEnd(text) - HeaderLength);
+}
+
+std::string_view nextBoardTextRow(std::string_view &body)
+{
+    while (!body.empty()) {
+        const size_t end = body.find('\n');
+        const auto   row = body.substr(0, end);
+        body.remove_prefix(end == std::string_view::npos ? body.size() : end + 1);
+        if (row.size() > 2)
+            return row;
+    }
+    return {};
+}
+
+bool boardTextRowMatches(std::string_view row, Pos pos)
+{
+    // Compare decoded coordinates before packing, which can alias malformed coordinates.
+    return hexToCoord(row[0]) == pos.x() && hexToCoord(row[1]) == pos.y();
+}
+
+Pos boardTextRowPos(std::string_view row)
+{
+    return Pos {hexToCoord(row[0]), hexToCoord(row[1])};
+}
+
+std::string_view stripLegacyBoardTextNul(std::string_view row)
+{
+    // Early writers could append a trailing NUL to a row.
+    if (row.back() == '\0')
+        row.remove_suffix(1);
+    return row;
+}
 
 }  // namespace
 
@@ -89,15 +130,10 @@ std::string DBRecord::boardText(Pos canonicalPos)
     if (!hasBoardText())
         return {};  // No board text is recorded
 
-    size_t           boardTextSegmentSize = std::min(text.find('\b'), text.size());
-    std::string_view boardTextSegment(text.data() + HeaderLength,
-                                      boardTextSegmentSize - HeaderLength);
-
-    auto boardTextPairs = split(boardTextSegment, "\n");
-    for (std::string_view boardTextPair : boardTextPairs) {
-        if (boardTextPair.size() > 2 && hexToCoord(boardTextPair[0]) == canonicalPos.x()
-            && hexToCoord(boardTextPair[1]) == canonicalPos.y())
-            return std::string(boardTextPair.substr(2));
+    auto body = boardTextBody(text);
+    for (auto row = nextBoardTextRow(body); !row.empty(); row = nextBoardTextRow(body)) {
+        if (boardTextRowMatches(row, canonicalPos))
+            return std::string(row.substr(2));
     }
 
     return {};  // Did not find a board text
@@ -111,17 +147,9 @@ std::vector<std::pair<Pos, std::string_view>> DBRecord::getAllBoardTexts() const
     // A list of (Canonical Pos, Board Text) pairs
     std::vector<std::pair<Pos, std::string_view>> boardTexts;
 
-    size_t           boardTextSegmentSize = std::min(text.find('\b'), text.size());
-    std::string_view boardTextSegment(text.data() + HeaderLength,
-                                      boardTextSegmentSize - HeaderLength);
-
-    auto boardTextPairs = split(boardTextSegment, "\n");
-    for (std::string_view boardTextPair : boardTextPairs) {
-        if (boardTextPair.size() > 2) {
-            Pos canonicalPos {hexToCoord(boardTextPair[0]), hexToCoord(boardTextPair[1])};
-            boardTexts.emplace_back(canonicalPos, boardTextPair.substr(2));
-        }
-    }
+    auto body = boardTextBody(text);
+    for (auto row = nextBoardTextRow(body); !row.empty(); row = nextBoardTextRow(body))
+        boardTexts.emplace_back(boardTextRowPos(row), row.substr(2));
 
     return boardTexts;
 }
@@ -142,19 +170,11 @@ void DBRecord::setBoardText(Pos canonicalPos, std::string boardText)
 
     // Remove previous board text if it is recorded
     if (hasBoardText()) {
-        size_t           boardTextSegmentSize = std::min(text.find('\b'), text.size());
-        std::string_view oldBoardTextSegment(text.data() + HeaderLength,
-                                             boardTextSegmentSize - HeaderLength);
-
-        auto boardTextPairs = split(oldBoardTextSegment, "\n");
-        for (std::string_view boardTextPair : boardTextPairs) {
-            if (boardTextPair.size() > 2
-                && (hexToCoord(boardTextPair[0]) != canonicalPos.x()
-                    || hexToCoord(boardTextPair[1]) != canonicalPos.y())) {
-                // Remove extra '\0' due to bug in early implementation
-                if (boardTextPair.back() == '\0')
-                    boardTextPair.remove_suffix(1);
-                boardTextSegment.append(boardTextPair);
+        auto   body                 = boardTextBody(text);
+        size_t boardTextSegmentSize = HeaderLength + body.size();
+        for (auto row = nextBoardTextRow(body); !row.empty(); row = nextBoardTextRow(body)) {
+            if (!boardTextRowMatches(row, canonicalPos)) {
+                boardTextSegment.append(stripLegacyBoardTextNul(row));
                 boardTextSegment.push_back('\n');
                 boardTextCount++;
             }
@@ -191,7 +211,7 @@ void DBRecord::clearAllBoardText()
     if (text.rfind(BoardTextHeader, 0) != 0)
         return;
 
-    size_t boardTextSegmentSize = std::min(text.find('\b'), text.size());
+    size_t boardTextSegmentSize = boardTextEnd(text);
     if (boardTextSegmentSize < text.size())
         boardTextSegmentSize++;           // Erase '\b'
     text.erase(0, boardTextSegmentSize);  // Remove board text segment
@@ -205,7 +225,7 @@ void DBRecord::copyBoardTextFrom(const DBRecord &rhs, bool overwrite)
 
     // If this has no board text, copy directly from rhs
     if (!hasBoardText()) {
-        size_t boardTextSegmentSize = std::min(rhs.text.find('\b'), rhs.text.size());
+        size_t boardTextSegmentSize = boardTextEnd(rhs.text);
         if (text.empty()) {
             text.assign(rhs.text, 0, boardTextSegmentSize);
         }
@@ -220,39 +240,20 @@ void DBRecord::copyBoardTextFrom(const DBRecord &rhs, bool overwrite)
 
     // Get all positions in rhs that have board text
     {
-        size_t           boardTextSegmentSize = std::min(rhs.text.find('\b'), rhs.text.size());
-        std::string_view boardTextSegment(rhs.text.data() + HeaderLength,
-                                          boardTextSegmentSize - HeaderLength);
-        for (std::string_view boardTextPair : split(boardTextSegment, "\n")) {
-            if (boardTextPair.size() > 2) {
-                Pos p {hexToCoord(boardTextPair[0]), hexToCoord(boardTextPair[1])};
-
-                // Remove extra '\0' due to bug in early implementation
-                if (boardTextPair.back() == '\0')
-                    boardTextPair.remove_suffix(1);
-
-                boardTextToMerge.emplace(p, boardTextPair);
-            }
-        }
+        auto body = boardTextBody(rhs.text);
+        for (auto row = nextBoardTextRow(body); !row.empty(); row = nextBoardTextRow(body))
+            boardTextToMerge.emplace(boardTextRowPos(row), stripLegacyBoardTextNul(row));
     }
 
     std::string boardTextSegment = BoardTextHeader;
     size_t      boardTextCount   = 0;
     // Get all positions in this and remove either one according to overwrite flag
     {
-        size_t           boardTextSegmentSize = std::min(text.find('\b'), text.size());
-        std::string_view oldBoardTextSegment(text.data() + HeaderLength,
-                                             boardTextSegmentSize - HeaderLength);
-
-        for (std::string_view boardTextPair : split(oldBoardTextSegment, "\n")) {
-            if (boardTextPair.size() <= 2)
-                continue;
-
-            Pos p {hexToCoord(boardTextPair[0]), hexToCoord(boardTextPair[1])};
-
-            // Remove extra '\0' due to bug in early implementation
-            if (boardTextPair.back() == '\0')
-                boardTextPair.remove_suffix(1);
+        auto   body                 = boardTextBody(text);
+        size_t boardTextSegmentSize = HeaderLength + body.size();
+        for (auto row = nextBoardTextRow(body); !row.empty(); row = nextBoardTextRow(body)) {
+            Pos  p             = boardTextRowPos(row);
+            auto boardTextPair = stripLegacyBoardTextNul(row);
 
             if (auto it = boardTextToMerge.find(p); it != boardTextToMerge.end()) {
                 if (overwrite)
