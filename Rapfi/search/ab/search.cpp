@@ -93,6 +93,55 @@ void applyDeferredPolicyTrace(Tuning::PolicyTraceCandidate &candidate,
     candidate.alphaChanged     = deferred.alphaChanged;
 }
 
+void storePolicyTrace(Tuning::PolicyTraceCandidate *candidate,
+                      const DeferredPolicyTrace    &current,
+                      DeferredPolicyTrace          &deferred)
+{
+    if (candidate)
+        applyDeferredPolicyTrace(*candidate, current);
+    else
+        deferred = current;
+}
+
+void filterPolicyTraceMove(Tuning::PolicyTraceCandidate *candidate,
+                           DeferredPolicyTrace          &deferred,
+                           Pos                           move,
+                           Pos                           ttMove,
+                           Tuning::PolicyTraceFilter      filter,
+                           Tuning::PolicyTraceDisposition disposition)
+{
+    if (candidate) {
+        candidate->filter      = filter;
+        candidate->disposition = disposition;
+    }
+    else if (move == ttMove) {
+        deferred.move        = move;
+        deferred.filter      = filter;
+        deferred.disposition = disposition;
+        deferred.valid       = true;
+    }
+}
+
+void storeSearchedPolicyTraceResult(Tuning::PolicyTraceCandidate *candidate,
+                                    DeferredPolicyTrace          &current,
+                                    DeferredPolicyTrace          &deferred,
+                                    Value                         value,
+                                    Value                         beta,
+                                    uint64_t                      nodes)
+{
+    current.value        = value;
+    current.bound        = value >= beta                   ? BOUND_LOWER
+                           : value <= current.alphaBefore ? BOUND_UPPER
+                                                           : BOUND_EXACT;
+    current.nodes        = nodes;
+    current.alphaChanged = value > current.alphaBefore;
+    current.disposition = value >= beta ? Tuning::PolicyTraceDisposition::SearchedCutoff
+                          : current.alphaChanged
+                              ? Tuning::PolicyTraceDisposition::SearchedAlphaImprovement
+                              : Tuning::PolicyTraceDisposition::SearchedFailLow;
+    storePolicyTrace(candidate, current, deferred);
+}
+
 template <NodeType NT>
 void initializePolicyTraceEvent(MovePicker          &mp,
                                 SearchStack         *ss,
@@ -157,11 +206,12 @@ void finishPolicyTraceEvent(MovePicker   &mp,
         usedSelectionOrdinals[nextSelectionOrdinal] = true;
     }
     if (event->nodeType == Tuning::PolicyTraceNodeType::Root) {
-        event->rootEligibleMoves.reserve(thread.rootMoves.size());
-        for (const RootMove &rootMove : thread.rootMoves)
+        const auto &rootMoves = thread.rootMoves;
+        event->rootEligibleMoves.reserve(rootMoves.size());
+        for (const RootMove &rootMove : rootMoves)
             event->rootEligibleMoves.push_back(rootMove.pv[0]);
         for (Tuning::PolicyTraceCandidate &candidate : event->candidates)
-            if (!std::count(thread.rootMoves.begin(), thread.rootMoves.end(), candidate.move)) {
+            if (std::find(rootMoves.begin(), rootMoves.end(), candidate.move) == rootMoves.end()) {
                 candidate.filter      = Tuning::PolicyTraceFilter::RootExcluded;
                 candidate.disposition = Tuning::PolicyTraceDisposition::Filtered;
             }
@@ -1444,91 +1494,51 @@ moves_loop:
         // Skip excluded move when in Singular extension search
         if (!RootNode && move == skipMove) {
 #ifdef POLICY_TRAINING
-            if (policyTraceCandidate) {
-                policyTraceCandidate->filter = Tuning::PolicyTraceFilter::SingularExcluded;
-                policyTraceCandidate->disposition =
-                    Tuning::PolicyTraceDisposition::SingularExcluded;
-            }
-            else if (move == ttMove) {
-                deferredPolicyTrace.move        = move;
-                deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::SingularExcluded;
-                deferredPolicyTrace.disposition =
-                    Tuning::PolicyTraceDisposition::SingularExcluded;
-                deferredPolicyTrace.valid = true;
-            }
+            filterPolicyTraceMove(policyTraceCandidate,
+                                  deferredPolicyTrace,
+                                  move,
+                                  ttMove,
+                                  Tuning::PolicyTraceFilter::SingularExcluded,
+                                  Tuning::PolicyTraceDisposition::SingularExcluded);
 #endif
             continue;
         }
 
         if (RootNode) {
-            if (options.balanceMode == SearchOptions::BALANCE_TWO) {
+            const auto &rootMoves  = thisThread->rootMoves;
+            const auto  pvBegin    = rootMoves.begin() + searchData->pvIdx;
+            const bool  balanceTwo = options.balanceMode == SearchOptions::BALANCE_TWO;
+            bool        excluded;
+            if (balanceTwo) {
                 Balance2Move b2move {board.getLastMove(), move};
+                // The pair must be registered and absent from the already searched prefix.
+                excluded = thisThread->balance2Moves.find(b2move) == thisThread->balance2Moves.end()
+                           || std::find(rootMoves.begin(), pvBegin, b2move) != pvBegin;
+            }
+            else {
+                // Ordinary root moves must occur in the remaining suffix.
+                excluded = std::find(pvBegin, rootMoves.end(), move) == rootMoves.end();
+            }
 
-                // Skip balance move pair not listed in Root Move List
-                if (thisThread->balance2Moves.find(b2move) == thisThread->balance2Moves.end()) {
+            if (excluded) {
 #ifdef POLICY_TRAINING
-                    if (policyTraceCandidate) {
-                        policyTraceCandidate->filter = Tuning::PolicyTraceFilter::RootExcluded;
-                        policyTraceCandidate->disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                    }
-                    else if (move == ttMove) {
-                        deferredPolicyTrace.move        = move;
-                        deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                        deferredPolicyTrace.disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                        deferredPolicyTrace.valid = true;
-                    }
+                filterPolicyTraceMove(policyTraceCandidate,
+                                      deferredPolicyTrace,
+                                      move,
+                                      ttMove,
+                                      Tuning::PolicyTraceFilter::RootExcluded,
+                                      Tuning::PolicyTraceDisposition::Filtered);
 #endif
-                    continue;
-                }
+                continue;
+            }
 
-                // Skip moves not in root move list and PV moves that have been already searched
-                if (std::count(thisThread->rootMoves.begin(),
-                               thisThread->rootMoves.begin() + searchData->pvIdx,
-                               b2move)) {
-#ifdef POLICY_TRAINING
-                    if (policyTraceCandidate) {
-                        policyTraceCandidate->filter = Tuning::PolicyTraceFilter::RootExcluded;
-                        policyTraceCandidate->disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                    }
-                    else if (move == ttMove) {
-                        deferredPolicyTrace.move        = move;
-                        deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                        deferredPolicyTrace.disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                        deferredPolicyTrace.valid = true;
-                    }
-#endif
-                    continue;
-                }
-
-                // Restore previous movecount from stack
+            if (balanceTwo) {
+                // Restore previous move count from the stack.
                 if (!moveCount)
                     moveCount = ss->moveCount;
 
-                // Prevent moveCount overflow in reduction()
+                // Prevent moveCount overflow in reduction().
                 moveCount = std::min(moveCount, MAX_MOVES - 1);
-            }
-            // Skip moves not in root move list and PV moves that have been already searched
-            else if (!std::count(thisThread->rootMoves.begin() + searchData->pvIdx,
-                                 thisThread->rootMoves.end(),
-                                 move)) {
-#ifdef POLICY_TRAINING
-                if (policyTraceCandidate) {
-                    policyTraceCandidate->filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                    policyTraceCandidate->disposition = Tuning::PolicyTraceDisposition::Filtered;
-                }
-                else if (move == ttMove) {
-                    deferredPolicyTrace.move        = move;
-                    deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                    deferredPolicyTrace.disposition =
-                        Tuning::PolicyTraceDisposition::Filtered;
-                    deferredPolicyTrace.valid = true;
-                }
-#endif
-                continue;
             }
 
             curNumNodes = thisThread->numNodes.load(std::memory_order_relaxed);
@@ -1568,10 +1578,7 @@ moves_loop:
             if (moveCount >= futilityMoveCount(depth, improvement > 0)) {
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::MoveCountPruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1580,10 +1587,7 @@ moves_loop:
             if (mt.trivial && depth < TRIVIAL_PRUN_DEPTH) {
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::TrivialPruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1592,10 +1596,7 @@ moves_loop:
             if (mp.hasPolicyScore() && mp.curMoveScore() < policyPruningScore<Rule>(depth)) {
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::PolicyPruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1605,10 +1606,7 @@ moves_loop:
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition =
                     Tuning::PolicyTraceDisposition::DistractDefensePruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1828,10 +1826,7 @@ moves_loop:
             currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::DatabaseBlocked;
             currentPolicyTrace.nodes =
                 thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart;
-            if (policyTraceCandidate)
-                applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-            else
-                deferredPolicyTrace = currentPolicyTrace;
+            storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
             continue;
         }
@@ -1849,22 +1844,13 @@ moves_loop:
                                    nonMatedCount);
 
 #ifdef POLICY_TRAINING
-        currentPolicyTrace.value = value;
-        currentPolicyTrace.bound = value >= beta                             ? BOUND_LOWER
-                                   : value <= currentPolicyTrace.alphaBefore ? BOUND_UPPER
-                                                                             : BOUND_EXACT;
-        currentPolicyTrace.nodes =
-            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart;
-        currentPolicyTrace.alphaChanged = value > currentPolicyTrace.alphaBefore;
-        currentPolicyTrace.disposition =
-            value >= beta ? Tuning::PolicyTraceDisposition::SearchedCutoff
-            : value > currentPolicyTrace.alphaBefore
-                ? Tuning::PolicyTraceDisposition::SearchedAlphaImprovement
-                : Tuning::PolicyTraceDisposition::SearchedFailLow;
-        if (policyTraceCandidate)
-            applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-        else
-            deferredPolicyTrace = currentPolicyTrace;
+        storeSearchedPolicyTraceResult(
+            policyTraceCandidate,
+            currentPolicyTrace,
+            deferredPolicyTrace,
+            value,
+            beta,
+            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart);
 #endif
 
         // Update best value, best move and PV.
@@ -2209,22 +2195,13 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
             return VALUE_NONE;
 
 #ifdef POLICY_TRAINING
-        currentPolicyTrace.value = value;
-        currentPolicyTrace.bound = value >= beta                             ? BOUND_LOWER
-                                   : value <= currentPolicyTrace.alphaBefore ? BOUND_UPPER
-                                                                             : BOUND_EXACT;
-        currentPolicyTrace.nodes =
-            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart;
-        currentPolicyTrace.alphaChanged = value > currentPolicyTrace.alphaBefore;
-        currentPolicyTrace.disposition =
-            value >= beta ? Tuning::PolicyTraceDisposition::SearchedCutoff
-            : value > currentPolicyTrace.alphaBefore
-                ? Tuning::PolicyTraceDisposition::SearchedAlphaImprovement
-                : Tuning::PolicyTraceDisposition::SearchedFailLow;
-        if (policyTraceCandidate)
-            applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-        else
-            deferredPolicyTrace = currentPolicyTrace;
+        storeSearchedPolicyTraceResult(
+            policyTraceCandidate,
+            currentPolicyTrace,
+            deferredPolicyTrace,
+            value,
+            beta,
+            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart);
 #endif
 
         // Step 9. Check for a new best move
