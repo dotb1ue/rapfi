@@ -335,6 +335,26 @@ void preprocessLinear(InputType weight[OutSize * InSize])
     }
 }
 
+/// Match a row-major weight matrix to the lane-local int32 -> int8 CReLU packs.
+/// Apply before preprocessLinear, while each group of four columns is contiguous.
+template <int OutSize, int InSize, InstructionType Inst = NativeInstType>
+void preprocessCreluInputCols(int8_t weight[OutSize * InSize])
+{
+    if constexpr (Inst == AVX2 || Inst == AVX512) {
+        constexpr int Block = detail::VecBatch<InSize, int8_t, Inst>::RegWidth;
+        static_assert(InSize % Block == 0);
+        for (int base = 0; base < OutSize * InSize; base += Block) {
+            int8_t packed[Block];
+            for (int dst = 0; dst < Block; dst += 4) {
+                const int lane = dst / 16;
+                const int reg  = dst % 16 / 4;
+                std::memcpy(packed + dst, weight + base + reg * (Block / 4) + lane * 4, 4);
+            }
+            std::memcpy(weight + base, packed, Block);
+        }
+    }
+}
+
 /// Preprocess int8/int16 hyper linear layer used for computing dynamic linear weight.
 template <int DynamicOutSize,
           int DynamicInSize,
@@ -384,6 +404,30 @@ void preprocessDynamicWeightLinear(WeightType *weight, BiasType *bias)
 
             for (int i = 0; i < DynamicOutSize * DynamicInSize; i++)
                 bias[i + DynamicWeightOffset] = biasScrambled[i];
+        }
+    }
+}
+
+/// Place hypernetwork rows and biases so lane-local int32 -> int16 packing
+/// writes the dynamic weights directly in the consuming affine kernel's order.
+template <int DynamicSize, int HyperInSize, InstructionType Inst = NativeInstType>
+void preprocessDynamicPack32(int8_t *weight, int32_t *bias)
+{
+    if constexpr (Inst == AVX2 || Inst == AVX512) {
+        constexpr int Block = detail::VecBatch<DynamicSize, int16_t, Inst>::RegWidth;
+        static_assert(DynamicSize % Block == 0);
+        for (int base = 0; base < DynamicSize; base += Block) {
+            int8_t  rows[Block][HyperInSize];
+            int32_t biases[Block];
+            for (int r = 0; r < Block; ++r) {
+                const int reg  = r / (Block / 2);
+                const int lane = r % (Block / 2) / 4;
+                const int src  = base + lane * 8 + reg * 4 + r % 4;
+                std::memcpy(rows[r], weight + src * HyperInSize, HyperInSize);
+                biases[r] = bias[src];
+            }
+            std::memcpy(weight + base * HyperInSize, rows, sizeof(rows));
+            std::memcpy(bias + base, biases, sizeof(biases));
         }
     }
 }
