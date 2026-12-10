@@ -101,7 +101,8 @@ template <int             Size,
           int             Divisor,
           bool            NoReLU    = false,
           int             Alignment = NativeAlignment,
-          InstructionType Inst      = NativeInstType>
+          InstructionType Inst      = NativeInstType,
+          bool            NoPermute = false>
 FORCE_INLINE int8_t *crelu(int8_t output[Size], const int32_t input[Size])
 {
     static_assert(isAlignSizeOK(Alignment));
@@ -137,17 +138,19 @@ FORCE_INLINE int8_t *crelu(int8_t output[Size], const int32_t input[Size])
             result = I8Op::max(result, zero);
 
         // Permute values in different lanes if required.
-        if constexpr (Inst == AVX2) {
-            const auto control = simde_mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
-            result             = simde_mm256_permutevar8x32_epi32(result, control);
-        }
+        if constexpr (!NoPermute) {
+            if constexpr (Inst == AVX2) {
+                const auto control = simde_mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
+                result             = simde_mm256_permutevar8x32_epi32(result, control);
+            }
 #ifdef USE_AVX512
-        else if constexpr (Inst == AVX512) {
-            const auto control =
-                _mm512_set_epi32(15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0);
-            result = _mm512_permutexvar_epi32(control, result);
-        }
+            else if constexpr (Inst == AVX512) {
+                const auto control =
+                    _mm512_set_epi32(15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0);
+                result = _mm512_permutexvar_epi32(control, result);
+            }
 #endif
+        }
 
         I8LS::store(output + i * OutB::RegWidth, result);
     }
@@ -213,7 +216,8 @@ FORCE_INLINE int16_t *crelu(int16_t output[Size], const int32_t input[Size])
 template <int             OutSize,
           int             Divisor,
           int             Alignment = NativeAlignment,
-          InstructionType Inst      = NativeInstType>
+          InstructionType Inst      = NativeInstType,
+          bool            NoPermute = false>
 FORCE_INLINE int8_t *dot2(int8_t output[OutSize], int8_t input_u7[OutSize * 2], int8_t input_i8[OutSize * 2])
 {
     static_assert(isPowerOfTwo(Divisor), "divisor must be a power of two");
@@ -235,7 +239,12 @@ FORCE_INLINE int8_t *dot2(int8_t output[OutSize], int8_t input_u7[OutSize * 2], 
         auto dotsum1i16 = I8Op::dot2_u7i8(in11, in21);
         dotsum0i16      = I16Op::template srai<Log2Divisor>(dotsum0i16);
         dotsum1i16      = I16Op::template srai<Log2Divisor>(dotsum1i16);
-        auto dotsumi8   = I16Pack::packs_permuted(dotsum0i16, dotsum1i16);
+        auto dotsumi8 = [&]() {
+            if constexpr (NoPermute)
+                return I16Pack::packs(dotsum0i16, dotsum1i16);
+            else
+                return I16Pack::packs_permuted(dotsum0i16, dotsum1i16);
+        }();
 
         I8LS::store(output + i * OutB::RegWidth, dotsumi8);
     }
@@ -263,7 +272,12 @@ FORCE_INLINE int8_t *dot2(int8_t output[OutSize], int8_t input_u7[OutSize * 2], 
             auto dotsum1i16 = I8Op128::dot2_u7i8(in11, in21);
             dotsum0i16      = I16Op128::template srai<Log2Divisor>(dotsum0i16);
             dotsum1i16      = I16Op128::template srai<Log2Divisor>(dotsum1i16);
-            auto dotsumi8   = I16Pack128::packs_permuted(dotsum0i16, dotsum1i16);
+            auto dotsumi8 = [&]() {
+                if constexpr (NoPermute)
+                    return I16Pack128::packs(dotsum0i16, dotsum1i16);
+                else
+                    return I16Pack128::packs_permuted(dotsum0i16, dotsum1i16);
+            }();
 
             I8LS128::store(output + OutB::BatchedSize + i * OutBExtra::RegWidth, dotsumi8);
         }

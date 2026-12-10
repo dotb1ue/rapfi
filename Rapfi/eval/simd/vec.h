@@ -875,6 +875,7 @@ namespace detail {
         static FORCE_INLINE R sub(R a, R b) { return simde_mm_sub_epi8(a, b); }
         static FORCE_INLINE R min(R a, R b) { return simde_mm_min_epi8(a, b); }
         static FORCE_INLINE R max(R a, R b) { return simde_mm_max_epi8(a, b); }
+        static FORCE_INLINE R bitxor(R a, R b) { return simde_mm_xor_si128(a, b); }
         static FORCE_INLINE R avg(R a, R b) { return simde_mm_avg_epu8(a, b); }
         static FORCE_INLINE R dot2_u7i8(R a, R b) { return simde_mm_maddubs_epi16(a, b); }
 
@@ -936,6 +937,7 @@ namespace detail {
         static FORCE_INLINE R sub(R a, R b) { return simde_mm256_sub_epi8(a, b); }
         static FORCE_INLINE R min(R a, R b) { return simde_mm256_min_epi8(a, b); }
         static FORCE_INLINE R max(R a, R b) { return simde_mm256_max_epi8(a, b); }
+        static FORCE_INLINE R bitxor(R a, R b) { return simde_mm256_xor_si256(a, b); }
         static FORCE_INLINE R avg(R a, R b) { return simde_mm256_avg_epu8(a, b); }
         static FORCE_INLINE R dot2_u7i8(R a, R b) { return simde_mm256_maddubs_epi16(a, b); }
 
@@ -998,6 +1000,7 @@ namespace detail {
         static FORCE_INLINE R sub(R a, R b) { return _mm512_sub_epi8(a, b); }
         static FORCE_INLINE R min(R a, R b) { return _mm512_min_epi8(a, b); }
         static FORCE_INLINE R max(R a, R b) { return _mm512_max_epi8(a, b); }
+        static FORCE_INLINE R bitxor(R a, R b) { return _mm512_xor_si512(a, b); }
         static FORCE_INLINE R avg(R a, R b) { return _mm512_avg_epu8(a, b); }
         static FORCE_INLINE R dot2_u7i8(R a, R b) { return _mm512_maddubs_epi16(a, b); }
 
@@ -1022,8 +1025,9 @@ namespace detail {
             R low7 = _mm512_andnot_si512(highest_bit, a);
 
     #if defined(USE_VNNI)
-            msb  = _mm512_dpbusd_epi32(_mm512_setzero_si512(), msb, b);  // 0 or 128
-            low7 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), low7, b);
+            acc = _mm512_dpbusd_epi32(acc, low7, b);
+            msb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), msb, b);  // 0 or 128
+            acc = _mm512_sub_epi32(acc, msb);
     #else
             // Multiply a * b in two parts and accumulate neighbouring outputs into int16 values
             msb  = _mm512_maddubs_epi16(msb, b);  // 0 or 128
@@ -1033,11 +1037,11 @@ namespace detail {
             const R one = _mm512_set1_epi16(1);
             low7        = _mm512_madd_epi16(low7, one);
             msb         = _mm512_madd_epi16(msb, one);
-    #endif
 
             // Place value of the MSB was negative
             R product0 = _mm512_sub_epi32(low7, msb);
             acc        = _mm512_add_epi32(acc, product0);
+    #endif
         }
     };
 #endif
@@ -1221,7 +1225,19 @@ namespace detail {
         {
             return simde_mm_slli_epi16(a, i);
         }
-        static FORCE_INLINE R dot2(R a, R b) { return simde_mm_madd_epi16(a, b); }
+        static FORCE_INLINE R    dot2(R a, R b) { return simde_mm_madd_epi16(a, b); }
+        static FORCE_INLINE void dot2_accum(R &acc, R a, R b)
+        {
+#if defined(USE_VNNI)
+    #if !defined(USE_AVX512)
+            acc = _mm_dpwssd_avx_epi32(acc, a, b);
+    #else
+            acc = _mm_dpwssd_epi32(acc, a, b);
+    #endif
+#else
+            acc = simde_mm_add_epi32(acc, simde_mm_madd_epi16(a, b));
+#endif
+        }
     };
 
     template <>
@@ -1246,6 +1262,18 @@ namespace detail {
             return simde_mm256_slli_epi16(a, i);
         }
         static FORCE_INLINE R       dot2(R a, R b) { return simde_mm256_madd_epi16(a, b); }
+        static FORCE_INLINE void    dot2_accum(R &acc, R a, R b)
+        {
+#if defined(USE_VNNI)
+    #if !defined(USE_AVX512)
+            acc = _mm256_dpwssd_avx_epi32(acc, a, b);
+    #else
+            acc = _mm256_dpwssd_epi32(acc, a, b);
+    #endif
+#else
+            acc = simde_mm256_add_epi32(acc, simde_mm256_madd_epi16(a, b));
+#endif
+        }
         static FORCE_INLINE int32_t reduceadd(R a)
         {
             a          = simde_mm256_madd_epi16(a, set1(1));
@@ -1282,7 +1310,15 @@ namespace detail {
         {
             return _mm512_slli_epi16(a, i);
         }
-        static FORCE_INLINE R dot2(R a, R b) { return _mm512_madd_epi16(a, b); }
+        static FORCE_INLINE R    dot2(R a, R b) { return _mm512_madd_epi16(a, b); }
+        static FORCE_INLINE void dot2_accum(R &acc, R a, R b)
+        {
+#if defined(USE_VNNI)
+            acc = _mm512_dpwssd_epi32(acc, a, b);
+#else
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(a, b));
+#endif
+        }
     };
 #endif
 
@@ -1327,6 +1363,10 @@ namespace detail {
             int32x4_t high = vmull_high_s16(a, b);
             return vpaddq_s32(low, high);
         }
+        static FORCE_INLINE void dot2_accum(int32x4_t &acc, R a, R b)
+        {
+            acc = vaddq_s32(acc, dot2(a, b));
+        }
     };
 #endif
 
@@ -1357,7 +1397,11 @@ namespace detail {
         {
             return wasm_i16x8_shl(a, i);
         }
-        static FORCE_INLINE R dot2(R a, R b) { return wasm_i32x4_dot_i16x8(a, b); }
+        static FORCE_INLINE R    dot2(R a, R b) { return wasm_i32x4_dot_i16x8(a, b); }
+        static FORCE_INLINE void dot2_accum(R &acc, R a, R b)
+        {
+            acc = wasm_i32x4_add(acc, dot2(a, b));
+        }
     };
 #endif
 
@@ -1727,6 +1771,166 @@ namespace detail {
             return (a_.f32[0] + a_.f32[1]) + (a_.f32[2] + a_.f32[3]);
         }
     };
+
+    // On GCC, __m256i/__m512i use 64-bit vector modes (V4DI/V8DI) while x86 VNNI
+    // builtins operate in 32-bit mode (V8SI/V16SI). Holding loop-carried linear
+    // accumulators in the matching 32-bit vector mode eliminates V4DI<->V8SI and
+    // V8DI<->V16SI register-to-register copies and spills in register-dense dot loops.
+    template <InstructionType I>
+    struct LinearAcc
+    {
+        using I8R  = typename VecOp<int8_t, I>::R;
+        using I16R = typename VecOp<int16_t, I>::R;
+        using I32R = typename VecOp<int32_t, I>::R;
+        using R    = I32R;
+
+        static FORCE_INLINE R    fromI32(I32R v) { return v; }
+        static FORCE_INLINE I32R toI32(R v) { return v; }
+        static FORCE_INLINE void dot4_u7i8(R &acc, I8R a, I8R b)
+        {
+            VecOp<int8_t, I>::dot4_u7i8_accum(acc, a, b);
+        }
+        static FORCE_INLINE void dot4_i8i8(R &acc, I8R a, I8R b)
+        {
+            VecOp<int8_t, I>::dot4_i8i8_accum(acc, a, b);
+        }
+        static FORCE_INLINE void dot2_i16(R &acc, I16R a, I16R b)
+        {
+            VecOp<int16_t, I>::dot2_accum(acc, a, b);
+        }
+    };
+
+#if defined(__GNUC__) && !defined(__clang__)
+    #if defined(USE_SSE) && defined(__SSE4_1__) && !defined(USE_VNNI)
+    template <>
+    struct LinearAcc<SSE>
+    {
+        using I8R  = __m128i;
+        using I16R = __m128i;
+        using I32R = __m128i;
+        using R    = uint32_t __attribute__((vector_size(16)));
+
+        static FORCE_INLINE R    fromI32(I32R v) { return reinterpret_cast<R>(v); }
+        static FORCE_INLINE I32R toI32(R v) { return reinterpret_cast<I32R>(v); }
+        static FORCE_INLINE void dot4_u7i8(R &acc, I8R a, I8R b)
+        {
+            I8R prod = _mm_maddubs_epi16(a, b);
+            acc += reinterpret_cast<R>(_mm_madd_epi16(prod, _mm_set1_epi16(1)));
+        }
+        static FORCE_INLINE void dot4_i8i8(R &acc, I8R a, I8R b)
+        {
+            const I8R highest_bit = _mm_set1_epi8(static_cast<char>(0x80));
+            const I8R one         = _mm_set1_epi16(1);
+            I8R       msb         = _mm_maddubs_epi16(_mm_and_si128(a, highest_bit), b);
+            I8R       low7        = _mm_maddubs_epi16(_mm_andnot_si128(highest_bit, a), b);
+            acc += reinterpret_cast<R>(_mm_madd_epi16(low7, one))
+                   - reinterpret_cast<R>(_mm_madd_epi16(msb, one));
+        }
+        static FORCE_INLINE void dot2_i16(R &acc, I16R a, I16R b)
+        {
+            acc += reinterpret_cast<R>(_mm_madd_epi16(a, b));
+        }
+    };
+    #endif
+    #if defined(USE_AVX2) && defined(__AVX2__)
+    template <>
+    struct LinearAcc<AVX2>
+    {
+        using I8R  = __m256i;
+        using I16R = __m256i;
+        using I32R = __m256i;
+        #if defined(USE_VNNI) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+        using R = int32_t __attribute__((vector_size(32)));
+        #else
+        using R = uint32_t __attribute__((vector_size(32)));
+        #endif
+
+        static FORCE_INLINE R    fromI32(I32R v) { return reinterpret_cast<R>(v); }
+        static FORCE_INLINE I32R toI32(R v) { return reinterpret_cast<I32R>(v); }
+        static FORCE_INLINE void dot4_u7i8(R &acc, I8R a, I8R b)
+        {
+        #if defined(USE_VNNI) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+            acc = __builtin_ia32_vpdpbusd_v8si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        #else
+            I8R prod = _mm256_maddubs_epi16(a, b);
+            acc += reinterpret_cast<R>(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+        #endif
+        }
+        static FORCE_INLINE void dot4_i8i8(R &acc, I8R a, I8R b)
+        {
+        #if defined(USE_VNNI) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+            I32R tmp = toI32(acc);
+            VecOp<int8_t, AVX2>::dot4_i8i8_accum(tmp, a, b);
+            acc = fromI32(tmp);
+        #else
+            const I8R highest_bit = _mm256_set1_epi8(static_cast<char>(0x80));
+            const I8R one         = _mm256_set1_epi16(1);
+            I8R       msb         = _mm256_maddubs_epi16(_mm256_and_si256(a, highest_bit), b);
+            I8R       low7        = _mm256_maddubs_epi16(_mm256_andnot_si256(highest_bit, a), b);
+            acc += reinterpret_cast<R>(_mm256_madd_epi16(low7, one))
+                   - reinterpret_cast<R>(_mm256_madd_epi16(msb, one));
+        #endif
+        }
+        static FORCE_INLINE void dot2_i16(R &acc, I16R a, I16R b)
+        {
+        #if defined(USE_VNNI) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+            acc = __builtin_ia32_vpdpwssd_v8si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        #else
+            acc += reinterpret_cast<R>(_mm256_madd_epi16(a, b));
+        #endif
+        }
+    };
+    #endif
+    #if defined(USE_AVX512) && defined(__AVX512BW__)
+    template <>
+    struct LinearAcc<AVX512>
+    {
+        using I8R  = __m512i;
+        using I16R = __m512i;
+        using I32R = __m512i;
+        #if defined(USE_VNNI) && defined(__AVX512VNNI__)
+        using R = int32_t __attribute__((vector_size(64)));
+        #else
+        using R = uint32_t __attribute__((vector_size(64)));
+        #endif
+
+        static FORCE_INLINE R    fromI32(I32R v) { return reinterpret_cast<R>(v); }
+        static FORCE_INLINE I32R toI32(R v) { return reinterpret_cast<I32R>(v); }
+        static FORCE_INLINE void dot4_u7i8(R &acc, I8R a, I8R b)
+        {
+        #if defined(USE_VNNI) && defined(__AVX512VNNI__)
+            acc = __builtin_ia32_vpdpbusd_v16si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        #else
+            I8R prod = _mm512_maddubs_epi16(a, b);
+            acc += reinterpret_cast<R>(_mm512_madd_epi16(prod, _mm512_set1_epi16(1)));
+        #endif
+        }
+        static FORCE_INLINE void dot4_i8i8(R &acc, I8R a, I8R b)
+        {
+        #if defined(USE_VNNI) && defined(__AVX512VNNI__)
+            I32R tmp = toI32(acc);
+            VecOp<int8_t, AVX512>::dot4_i8i8_accum(tmp, a, b);
+            acc = fromI32(tmp);
+        #else
+            const I8R highest_bit = _mm512_set1_epi8(static_cast<char>(0x80));
+            const I8R one         = _mm512_set1_epi16(1);
+            I8R       msb         = _mm512_maddubs_epi16(_mm512_and_si512(a, highest_bit), b);
+            I8R       low7        = _mm512_maddubs_epi16(_mm512_andnot_si512(highest_bit, a), b);
+            acc += reinterpret_cast<R>(_mm512_madd_epi16(low7, one))
+                   - reinterpret_cast<R>(_mm512_madd_epi16(msb, one));
+        #endif
+        }
+        static FORCE_INLINE void dot2_i16(R &acc, I16R a, I16R b)
+        {
+        #if defined(USE_VNNI) && defined(__AVX512VNNI__)
+            acc = __builtin_ia32_vpdpwssd_v16si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        #else
+            acc += reinterpret_cast<R>(_mm512_madd_epi16(a, b));
+        #endif
+        }
+    };
+    #endif
+#endif
 
 }  // namespace detail
 
