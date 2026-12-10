@@ -68,37 +68,47 @@ namespace detail {
             typedef detail::VecOp<int8_t, I>                    I8Op;
             typedef detail::VecOp<int32_t, I>                   I32Op;
 
-            const auto input32 = reinterpret_cast<const int32_t *>(input);
-
-            typedef VecBatch<OutSize, int32_t, I> OutB;
-            typename I32Op::R                     acc[OutB::NumBatch];
-            for (int j = 0; j < OutB::NumBatch; j++) {
-                if constexpr (Bias)
-                    acc[j] = I32LS::load(bias + j * OutB::RegWidth);
-                else
-                    acc[j] = I32Op::setzero();
-            }
-
-            for (int i = 0; i < NumChunks; i++) {
-                auto in0 = typename I8Op::R(I32Op::set1(input32[i]));  // Broadcast input value
-                auto w0 =
-                    reinterpret_cast<const typename I8Op::R *>(weight + i * OutSize * ChunkSize);
-                if constexpr (PreReLU)
-                    in0 = I8Op::max(in0, I8Op::setzero());
-
-                for (int j = 0; j < OutB::NumBatch; j++) {
-                    if constexpr (SignedInput)
-                        I8Op::dot4_i8i8_accum(acc[j], in0, I8LS::load(&w0[j]));
+            using OutB = VecBatch<OutSize, int32_t, I>;
+            constexpr int MaxTile = I == AVX512 ? 16 : 8;
+            auto runTile = [&](int first, auto width) {
+                constexpr int Tile = decltype(width)::value;
+                typename I32Op::R acc[Tile];
+                for (int j = 0; j < Tile; ++j) {
+                    if constexpr (Bias)
+                        acc[j] = I32LS::load(bias + (first + j) * OutB::RegWidth);
                     else
-                        I8Op::dot4_u7i8_accum(acc[j], in0, I8LS::load(&w0[j]));
+                        acc[j] = I32Op::setzero();
                 }
-            }
 
-            for (int j = 0; j < OutB::NumBatch; j++) {
-                if constexpr (PostReLU)
-                    acc[j] = I32Op::max(acc[j], I32Op::setzero());
-                I32LS::store(output + j * OutB::RegWidth, acc[j]);
-            }
+                for (int i = 0; i < NumChunks; ++i) {
+                    int32_t word;
+                    std::memcpy(&word, input + i * ChunkSize, sizeof(word));
+                    auto in = typename I8Op::R(I32Op::set1(word));
+                    if constexpr (PreReLU)
+                        in = I8Op::max(in, I8Op::setzero());
+                    const auto *weights = weight + (i * OutSize + first * OutB::RegWidth) * ChunkSize;
+                    for (int j = 0; j < Tile; ++j) {
+                        auto w = I8LS::load(weights + j * OutB::RegWidth * ChunkSize);
+                        if constexpr (SignedInput)
+                            I8Op::dot4_i8i8_accum(acc[j], in, w);
+                        else
+                            I8Op::dot4_u7i8_accum(acc[j], in, w);
+                    }
+                }
+
+                for (int j = 0; j < Tile; ++j) {
+                    if constexpr (PostReLU)
+                        acc[j] = I32Op::max(acc[j], I32Op::setzero());
+                    I32LS::store(output + (first + j) * OutB::RegWidth, acc[j]);
+                }
+            };
+
+            constexpr int Tail = OutB::NumBatch % MaxTile;
+            constexpr int Full = OutB::NumBatch - Tail;
+            for (int first = 0; first < Full; first += MaxTile)
+                runTile(first, std::integral_constant<int, MaxTile> {});
+            if constexpr (Tail)
+                runTile(Full, std::integral_constant<int, Tail> {});
         }
     };
 
