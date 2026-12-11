@@ -25,19 +25,20 @@
 
 namespace Evaluation::mix10 {
 
-template <int FeatureDim, bool VQ>
+template <int FeatureDim, bool VQ, int ConvDim = 32, int ValueDim = 64>
 struct Weight;
-template <int FeatureDim>
+template <int FeatureDim, int ConvDim = 32, int ValueDim = 64>
 class Accumulator;
 
-template <int FeatureDim, bool VQ>
+template <int FeatureDim, bool VQ, int ConvDim = 32, int ValueDim = 64>
 class TypedEvaluator
-    : public mixnet::GroupedEvaluator<TypedEvaluator<FeatureDim, VQ>,
-                                      Weight<FeatureDim, VQ>,
-                                      Accumulator<FeatureDim>>
+    : public mixnet::GroupedEvaluator<TypedEvaluator<FeatureDim, VQ, ConvDim, ValueDim>,
+                                      Weight<FeatureDim, VQ, ConvDim, ValueDim>,
+                                      Accumulator<FeatureDim, ConvDim, ValueDim>>
 {
-    using Base =
-        mixnet::GroupedEvaluator<TypedEvaluator, Weight<FeatureDim, VQ>, Accumulator<FeatureDim>>;
+    using Base = mixnet::GroupedEvaluator<TypedEvaluator,
+                                          Weight<FeatureDim, VQ, ConvDim, ValueDim>,
+                                          Accumulator<FeatureDim, ConvDim, ValueDim>>;
 
 public:
     TypedEvaluator(int                          boardSize,
