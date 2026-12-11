@@ -478,16 +478,30 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
         int16_t  newMapIdx;
         uint16_t oldCodebookIdx;
         uint16_t newCodebookIdx;
-    } changeTable[4 * 11];
+    } changeTable[4 * 10];
     int changeCount = 0;
     int dPower3     = pieceColor + 1;
 
     // Update shape table and record changes
     const int boardSizeSub1 = boardSize - 1;
     int       newMapIdx     = maps.start.inner;
+    const int center = y * boardSize + x;
+    const int oldCenter = maps.inner[center];
+    const int newCenter = maps.inner[center] = newMapIdx++;
+    uint16_t oldCenterCode[4], newCenterCode[4];
+    for (int dir = 0; dir < 4; ++dir) {
+        const uint32_t oldShape = indexTable[oldCenter][dir];
+        const uint32_t newShape = oldShape + dPower3 * Power3[5];
+        assert(newShape < ShapeNum);
+        indexTable[newCenter][dir] = newShape;
+        oldCenterCode[dir] = w.mapping_index[dir / 2][oldShape];
+        newCenterCode[dir] = w.mapping_index[dir / 2][newShape];
+    }
     auto updateLines = [&](auto interior) {
         for (int dir = 0; dir < 4; dir++) {
             for (int dist = -5; dist <= 5; dist++) {
+                if (dist == 0)
+                    continue;
                 int xi = x + dist * DX[dir];
                 int yi = y + dist * DY[dir];
 
@@ -523,33 +537,7 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
 
     GroupDelta vSumGroup {};
 
-    // Incremental update feature sum
-    for (int i = 0; i < changeCount; i++) {
-        const OnePointChange &c = changeTable[i];
-        if (i + 1 < changeCount) {
-            const OnePointChange &cnext = changeTable[i + 1];
-            multiPrefetch<sizeof(int16_t) * FeatureDim>(
-                w.codebook[cnext.mappingIdx][cnext.oldCodebookIdx]);
-            multiPrefetch<sizeof(int16_t) * FeatureDim>(
-                w.codebook[cnext.mappingIdx][cnext.newCodebookIdx]);
-        }
-
-        // Update mapSum
-        I16Op::R oldFeats[FeatB::NumBatch];
-        I16Op::R newFeats[FeatB::NumBatch];
-        for (int b = 0; b < FeatB::NumBatch; b++) {
-            auto oldMapFeat =
-                I16LS::load(w.codebook[c.mappingIdx][c.oldCodebookIdx] + b * FeatB::RegWidth);
-            auto newMapFeat =
-                I16LS::load(w.codebook[c.mappingIdx][c.newCodebookIdx] + b * FeatB::RegWidth);
-            oldFeats[b] = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
-            newFeats[b] = I16Op::sub(oldFeats[b], oldMapFeat);
-            newFeats[b] = I16Op::add(newFeats[b], newMapFeat);
-            I16LS::store(mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
-            oldFeats[b] = I16Op::max(oldFeats[b], I16Op::setzero());
-            newFeats[b] = I16Op::max(newFeats[b], I16Op::setzero());
-        }
-
+    auto accumulatePoint = [&](int xi, int yi, auto &oldFeats, auto &newFeats) {
         // Update mapConv
         for (int b = 0; b < ConvB::NumBatch; b++) {
             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
@@ -570,15 +558,15 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
                 }
             }
         };
-        if (c.x > 0 && c.x < boardSizeSub1 && c.y > 0 && c.y < boardSizeSub1) {
+        if (xi > 0 && xi < boardSizeSub1 && yi > 0 && yi < boardSizeSub1) {
             // All nine outputs are in this move's dense rectangle.
             const int width = maps.box.x1 - maps.box.x0;
-            const int first = maps.start.outer + (c.y - maps.box.y0) * width + (c.x - maps.box.x0);
+            const int first = maps.start.outer + (yi - maps.box.y0) * width + (xi - maps.box.x0);
             scatter([&](int dy, int dx) { return first + dy * width + dx; });
         }
         else {
             const auto *indices =
-                maps.outer + c.y * outerBoardSize + c.x;
+                maps.outer + yi * outerBoardSize + xi;
             scatter([&](int dy, int dx) { return indices[dy * outerBoardSize + dx]; });
         }
 
@@ -588,10 +576,58 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
             auto [deltaF0, deltaF1] = Convert<int16_t, int32_t>::convert(deltaF);
 
             const int offset   = 2 * b;
-            auto     &vGroup   = vSumGroup[groupIndex[c.y]][groupIndex[c.x]];
+            auto     &vGroup   = vSumGroup[groupIndex[yi]][groupIndex[xi]];
             vGroup[offset + 0] = I32Op::add(vGroup[offset + 0], deltaF0);
             vGroup[offset + 1] = I32Op::add(vGroup[offset + 1], deltaF1);
         }
+    };
+
+    // Visit the center once, then each off-center row, with a common convolution loop.
+    for (int i = -1; i < changeCount; ++i) {
+        I16Op::R oldFeats[FeatB::NumBatch], newFeats[FeatB::NumBatch];
+        int xi = x, yi = y;
+        if (i < 0) {
+            for (int b = 0; b < FeatB::NumBatch; ++b) {
+                const int offset = b * FeatB::RegWidth;
+                auto oldSum = I16LS::load(mapSum[oldCenter].data() + offset);
+                auto newSum = oldSum;
+                for (int dir = 0; dir < 4; ++dir) {
+                    const auto &book = w.codebook[dir / 2];
+                    newSum = I16Op::sub(newSum, I16LS::load(book[oldCenterCode[dir]] + offset));
+                    newSum = I16Op::add(newSum, I16LS::load(book[newCenterCode[dir]] + offset));
+                }
+                I16LS::store(mapSum[newCenter].data() + offset, newSum);
+                oldFeats[b] = I16Op::max(oldSum, I16Op::setzero());
+                newFeats[b] = I16Op::max(newSum, I16Op::setzero());
+            }
+        }
+        else {
+            const OnePointChange &c = changeTable[i];
+            if (i + 1 < changeCount) {
+                const OnePointChange &cnext = changeTable[i + 1];
+                multiPrefetch<sizeof(int16_t) * FeatureDim>(
+                    w.codebook[cnext.mappingIdx][cnext.oldCodebookIdx]);
+                multiPrefetch<sizeof(int16_t) * FeatureDim>(
+                    w.codebook[cnext.mappingIdx][cnext.newCodebookIdx]);
+            }
+
+            // Update mapSum
+            for (int b = 0; b < FeatB::NumBatch; b++) {
+                auto oldMapFeat =
+                    I16LS::load(w.codebook[c.mappingIdx][c.oldCodebookIdx] + b * FeatB::RegWidth);
+                auto newMapFeat =
+                    I16LS::load(w.codebook[c.mappingIdx][c.newCodebookIdx] + b * FeatB::RegWidth);
+                oldFeats[b] = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
+                newFeats[b] = I16Op::sub(oldFeats[b], oldMapFeat);
+                newFeats[b] = I16Op::add(newFeats[b], newMapFeat);
+                I16LS::store(mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
+                oldFeats[b] = I16Op::max(oldFeats[b], I16Op::setzero());
+                newFeats[b] = I16Op::max(newFeats[b], I16Op::setzero());
+            }
+            xi = c.x;
+            yi = c.y;
+        }
+        accumulatePoint(xi, yi, oldFeats, newFeats);
     }
 
     ++currentVersion;
