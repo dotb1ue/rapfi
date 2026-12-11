@@ -22,9 +22,9 @@
 #include "../game/board.h"
 #include "dbclient.h"
 
+#include <istream>
 #include <map>
 #include <memory>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -34,6 +34,8 @@ using Renlib::MAX_RENLIB_BOARD_SIZE;
 
 /// Size of the fixed lib file header in bytes.
 constexpr int HEADER_SIZE = 20;
+
+constexpr uint8_t COMMENT_MARKER = 0x08;
 
 /// Flag bits of a lib node's flag byte.
 enum NodeFlag {
@@ -82,16 +84,17 @@ private:
         bool    ok;
     } byteQueue[BYTE_QUEUE_SIZE];
 
-    bool    hasNextNode() { return byteQueue[0].ok && byteQueue[1].ok; }
-    void    fetchOneByte();
-    uint8_t popByte();
-    void    skipFileHeader();
-    LibNode readNode();
-    size_t  processNode(Board                                   &board,
-                        Rule                                     rule,
-                        const LibNode                           *node,
-                        std::function<Renlib::TraverseCallback> &callback,
-                        int                                      depth);
+    bool        hasNextNode() { return byteQueue[0].ok && byteQueue[1].ok; }
+    void        fetchOneByte();
+    uint8_t     popByte();
+    void        skipFileHeader();
+    std::string readAlignedString();
+    LibNode     readNode();
+    size_t      processNode(Board                                   &board,
+                            Rule                                     rule,
+                            const LibNode                           *node,
+                            std::function<Renlib::TraverseCallback> &callback,
+                            int                                      depth);
 };
 
 // Renlib Tree Writing code following the same pattern as RenlibReader.
@@ -119,6 +122,7 @@ private:
 
     void   writeFileHeader();
     void   writeByte(uint8_t byte);
+    void   writeAlignedString(const std::string &value, uint8_t marker = 0);
     void   writeNode(int boardSize);
     size_t exportSubTree(Database::DBClient &dbClient, Board &board, Rule rule);
 };
@@ -194,6 +198,23 @@ void RenlibReader::skipFileHeader()
         popByte();
 }
 
+std::string RenlibReader::readAlignedString()
+{
+    std::string value;
+    while (true) {
+        // Consume the full pair even when its first byte is the terminator.
+        uint8_t first  = popByte();
+        uint8_t second = popByte();
+        if (!first)
+            break;
+        value.push_back(static_cast<char>(first));
+        if (!second)
+            break;
+        value.push_back(static_cast<char>(second));
+    }
+    return value;
+}
+
 RenlibReader::LibNode RenlibReader::readNode()
 {
     uint8_t move = popByte();
@@ -207,40 +228,15 @@ RenlibReader::LibNode RenlibReader::readNode()
         popByte(), popByte();  // Skip 0x00, 0x01
 
     if (node.hasComment()) {
-        std::stringstream ss;
-        while (true) {  // look ahead two byte
-            uint8_t byte1 = popByte();
-            uint8_t byte2 = popByte();
-            if (byte1) {
-                ss << (char)byte1;
-                if (byte2)
-                    ss << (char)byte2;
-            }
-            if (!byte1 || !byte2)
-                break;
-        }
-        node.comment = ss.str();
+        node.comment = readAlignedString();
         // Comments are stored with a leading 0x08 marker byte; it is part of
         // the encoding, not of the comment itself.
-        if (!node.comment.empty() && node.comment.front() == '\b')
+        if (!node.comment.empty() && node.comment.front() == COMMENT_MARKER)
             node.comment.erase(0, 1);
     }
 
-    if (node.hasText()) {
-        std::stringstream ss;
-        while (true) {  // look ahead two byte
-            uint8_t byte1 = popByte();
-            uint8_t byte2 = popByte();
-            if (byte1) {
-                ss << (char)byte1;
-                if (byte2)
-                    ss << (char)byte2;
-            }
-            if (!byte1 || !byte2)
-                break;
-        }
-        node.text = ss.str();
-    }
+    if (node.hasText())
+        node.text = readAlignedString();
 
     return node;
 }
@@ -381,6 +377,19 @@ void RenlibWriter::writeByte(uint8_t byte)
     out.put(static_cast<char>(byte));
 }
 
+void RenlibWriter::writeAlignedString(const std::string &value, uint8_t marker)
+{
+    if (marker)
+        writeByte(marker);
+    for (unsigned char ch : value)
+        writeByte(ch);
+
+    // Terminate the string and pad its encoded length to a whole pair.
+    writeByte(0);
+    if ((value.size() + (marker != 0)) % 2 == 0)
+        writeByte(0);
+}
+
 void RenlibWriter::writeNode(int boardSize)
 {
     // Write move byte
@@ -403,41 +412,15 @@ void RenlibWriter::writeNode(int boardSize)
     // Write flag byte
     writeByte(static_cast<uint8_t>(currentFlags));
 
-    // Write text placeholder if text exists
+    // The text placeholder precedes the comment, and the text payload follows it.
     if (currentFlags & MASK_TEXT) {
         writeByte(0x00);
         writeByte(0x01);
     }
-
-    // Write comment if exists (before text according to the document)
-    if (currentFlags & MASK_COMMENT) {
-        writeByte(0x08);                         // Comment marker
-        for (unsigned char ch : currentComment)  // Write comment bytes
-            writeByte(ch);
-        // Add padding based on total length (including 0x08 byte)
-        size_t totalLength = 1 + currentComment.length();  // Include 0x08 byte
-        if (totalLength % 2 == 1) {
-            writeByte(0x00);  // Odd total length: append one 0x00 byte
-        }
-        else {
-            writeByte(0x00);  // Even total length: append two 0x00 bytes
-            writeByte(0x00);
-        }
-    }
-
-    // Write text if exists (after comment according to the document)
-    if (currentFlags & MASK_TEXT) {
-        for (unsigned char ch : currentText)  // Write text bytes
-            writeByte(ch);
-        // Add padding based on text length
-        if (currentText.length() % 2 == 1) {
-            writeByte(0x00);  // Odd length: append one 0x00 byte
-        }
-        else {
-            writeByte(0x00);  // Even length: append two 0x00 bytes
-            writeByte(0x00);
-        }
-    }
+    if (currentFlags & MASK_COMMENT)
+        writeAlignedString(currentComment, COMMENT_MARKER);
+    if (currentFlags & MASK_TEXT)
+        writeAlignedString(currentText);
 }
 
 size_t RenlibWriter::exportSubTree(Database::DBClient &dbClient, Board &board, Rule rule)
