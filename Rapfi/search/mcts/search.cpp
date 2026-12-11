@@ -679,14 +679,20 @@ uint32_t searchNode(Node                    &node,
     return actualNewVisits;
 }
 
+struct ChildSelection
+{
+    std::vector<uint32_t> edgeIndices;
+    std::vector<float>    values, lcbValues, lcbRadius;
+};
+
 /// Bestmove-selection pass 1: fill edgeIndices/selectionValues from all
 /// expanded children of the node, accumulating their bound stats.
-/// @return Tuple of (best index, best selection value, accumulated max bound).
+/// @return Tuple of (best selection slot, best selection value, accumulated max bound).
 std::tuple<int, float, ValueBound> computeSelectionValues(const Node            &node,
                                                           std::vector<uint32_t> &edgeIndices,
                                                           std::vector<float>    &selectionValues)
 {
-    int        bestmoveIndex          = -1;
+    int        bestSlot               = -1;
     float      bestmoveSelectionValue = std::numeric_limits<float>::lowest();
     ValueBound maxBound {-VALUE_INFINITE};
 
@@ -715,7 +721,7 @@ std::tuple<int, float, ValueBound> computeSelectionValues(const Node            
 
         // Find the best edge with the highest selection value
         if (selectionValue > bestmoveSelectionValue) {
-            bestmoveIndex          = edgeIndices.size();
+            bestSlot               = edgeIndices.size();
             bestmoveSelectionValue = selectionValue;
         }
         edgeIndices.push_back(edgeIndex);
@@ -725,25 +731,24 @@ std::tuple<int, float, ValueBound> computeSelectionValues(const Node            
         maxBound |= childNode->getBound();
     }
 
-    return {bestmoveIndex, bestmoveSelectionValue, maxBound};
+    return {bestSlot, bestmoveSelectionValue, maxBound};
 }
 
 /// Bestmove-selection pass 2 (UseLCBForBestmoveSelection): fill lcbValues and
 /// give the best-LCB child a selection value bonus.
-/// @return The updated best index.
-int applyLCBSelection(const Node                  &node,
-                      const std::vector<uint32_t> &edgeIndices,
-                      std::vector<float>          &selectionValues,
-                      std::vector<float>          &lcbValues,
-                      int                          bestmoveIndex,
-                      float                        bestmoveSelectionValue)
+/// @return The updated best selection slot.
+int applyLCBSelection(const Node     &node,
+                      ChildSelection &selection,
+                      int             bestSlot,
+                      float           bestmoveSelectionValue)
 {
-    const EdgeArray &edges = *node.getEdges();
+    auto &[edgeIndices, selectionValues, lcbValues, lcbRadius] = selection;
+    const EdgeArray &edges                                     = *node.getEdges();
 
-    int   bestLCBIndex = -1;
+    int   bestLCBSlot  = -1;
     float bestLCBValue = std::numeric_limits<float>::lowest();
 
-    std::vector<float> lcbRadius;
+    lcbRadius.clear();
 
     // Compute LCB values for all selectable children and find highest LCB value
     for (size_t i = 0; i < edgeIndices.size(); i++) {
@@ -769,17 +774,17 @@ int applyLCBSelection(const Node                  &node,
             if (selectionValues[i] > 0
                 && selectionValues[i] >= LCBMinVisitProp * bestmoveSelectionValue
                 && lcbValues[i] > bestLCBValue) {
-                bestLCBIndex = i;
+                bestLCBSlot  = i;
                 bestLCBValue = lcbValues[i];
             }
         }
     }
 
     // Best LCB child gets a bonus on selection value
-    if (bestLCBIndex >= 0) {
-        float bestLCBSelectionValue = selectionValues[bestLCBIndex];
+    if (bestLCBSlot >= 0) {
+        float bestLCBSelectionValue = selectionValues[bestLCBSlot];
         for (size_t i = 0; i < edgeIndices.size(); i++) {
-            if (i == bestLCBIndex)
+            if (i == bestLCBSlot)
                 continue;
 
             // Compute how much the best LCB value is better than the current child
@@ -793,17 +798,17 @@ int applyLCBSelection(const Node                  &node,
             if (lbound > bestLCBSelectionValue)
                 bestLCBSelectionValue = lbound;
         }
-        selectionValues[bestLCBIndex] = bestLCBSelectionValue;
-        bestmoveIndex                 = bestLCBIndex;
+        selectionValues[bestLCBSlot] = bestLCBSelectionValue;
+        bestSlot                     = bestLCBSlot;
     }
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
 /// Bestmove-selection pass 3 (a proven mate exists below): reweight children to
 /// prefer the shortest proven mate.
 /// @param maxBound The bound accumulated by computeSelectionValues.
-/// @return The updated best index.
+/// @return The updated best selection slot.
 int overrideBestByMateBounds(const Node                  &node,
                              ValueBound                   maxBound,
                              const std::vector<uint32_t> &edgeIndices,
@@ -811,7 +816,7 @@ int overrideBestByMateBounds(const Node                  &node,
 {
     const EdgeArray &edges = *node.getEdges();
 
-    int   bestmoveIndex          = -1;
+    int   bestSlot               = -1;
     float bestmoveSelectionValue = std::numeric_limits<float>::lowest();
 
     // Make best move the one with the maximum lower bound
@@ -829,31 +834,31 @@ int overrideBestByMateBounds(const Node                  &node,
 
         // Find the best edge with the highest selection value
         if (selectionValues[i] > bestmoveSelectionValue) {
-            bestmoveIndex          = i;
+            bestSlot               = i;
             bestmoveSelectionValue = selectionValues[i];
         }
     }
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
 /// Bestmove-selection pass 4 (no expanded children): select from unexplored
 /// children by their raw policy prior.
-/// @return The updated best index.
+/// @return The updated best selection slot.
 int selectByRawPolicy(const Node            &node,
                       std::vector<uint32_t> &edgeIndices,
                       std::vector<float>    &selectionValues)
 {
     const EdgeArray &edges = *node.getEdges();
 
-    int   bestmoveIndex          = -1;
+    int   bestSlot               = -1;
     float bestmoveSelectionValue = std::numeric_limits<float>::lowest();
 
     for (uint32_t edgeIndex = 0; edgeIndex < edges.numEdges; edgeIndex++) {
         const Edge &childEdge   = edges[edgeIndex];
         float       childPolicy = childEdge.getP();
         if (childPolicy > bestmoveSelectionValue) {
-            bestmoveIndex          = edgeIndices.size();
+            bestSlot               = edgeIndices.size();
             bestmoveSelectionValue = childPolicy;
         }
         edgeIndices.push_back(edgeIndex);
@@ -861,75 +866,51 @@ int selectByRawPolicy(const Node            &node,
     }
     assert(!edgeIndices.empty());
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
-/// Select best move to play for the given node.
-/// @param node The node to compute selection value. Must be expanded.
-/// @param edgeIndices[out] The edge indices of selectable children.
-/// @param selectionValues[out] The selection values of selectable children.
-/// @param lcbValues[out] The lower confidence bound values of selectable children.
-///     Only filled when we are using LCB for selection.
-/// @param allowDirectPolicyMove If true and the node has no explored children,
-///     allow to select from those unexplored children by policy prior directly.
-/// @return The index of the best move (with highest selection value) to select.
-///     Returns -1 if there is no selectable children.
-int selectBestmoveOfChildNode(const Node            &node,
-                              std::vector<uint32_t> &edgeIndices,
-                              std::vector<float>    &selectionValues,
-                              std::vector<float>    &lcbValues,
-                              bool                   allowDirectPolicyMove)
+/// Select an expanded child, falling back to its raw prior if no child has been explored.
+int selectBestmoveOfChildNode(const Node &node, ChildSelection &selection)
 {
+    auto &[edgeIndices, selectionValues, lcbValues, lcbRadius] = selection;
     assert(!node.isLeaf());
     edgeIndices.clear();
     selectionValues.clear();
     lcbValues.clear();
 
-    auto [bestmoveIndex, bestmoveSelectionValue, maxBound] =
+    auto [bestSlot, bestmoveSelectionValue, maxBound] =
         computeSelectionValues(node, edgeIndices, selectionValues);
 
     // Compute lower confidence bound values if needed
     if (UseLCBForBestmoveSelection && !edgeIndices.empty())
-        bestmoveIndex = applyLCBSelection(node,
-                                          edgeIndices,
-                                          selectionValues,
-                                          lcbValues,
-                                          bestmoveIndex,
-                                          bestmoveSelectionValue);
+        bestSlot = applyLCBSelection(node, selection, bestSlot, bestmoveSelectionValue);
 
     // Select best check mate move if possible
     if (maxBound.lower >= VALUE_MATE_IN_MAX_PLY)
-        bestmoveIndex = overrideBestByMateBounds(node, maxBound, edgeIndices, selectionValues);
+        bestSlot = overrideBestByMateBounds(node, maxBound, edgeIndices, selectionValues);
 
-    // If we have no expanded children for selection, try select by raw policy if allowed
-    if (edgeIndices.empty() && allowDirectPolicyMove)
-        bestmoveIndex = selectByRawPolicy(node, edgeIndices, selectionValues);
+    if (edgeIndices.empty())
+        bestSlot = selectByRawPolicy(node, edgeIndices, selectionValues);
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
-/// Extract PV of the given node recursively.
-/// @param node The node to extract PV.
-/// @param pv[out] The extracted PV will be appended to this array.
-/// @param maxDepth Only extract PV within this depth.
-void extractPVOfChildNode(const Node &node, std::vector<Pos> &pv, int maxDepth = 100)
+/// Append the principal variation using scratch shared across this root's child lines.
+void extractPVOfChildNode(const Node       &node,
+                          std::vector<Pos> &pv,
+                          ChildSelection   &selection,
+                          int               maxDepth = 100)
 {
-    const Node           *curNode = &node;
-    std::vector<uint32_t> tempEdgeIndices;
-    std::vector<float>    tempSelectionValues, tempLCBValues;
+    const Node *curNode = &node;
     for (int depth = 0; depth < maxDepth; depth++) {
         if (curNode->isLeaf())
             break;
 
-        int bestmoveIndex = selectBestmoveOfChildNode(*curNode,
-                                                      tempEdgeIndices,
-                                                      tempSelectionValues,
-                                                      tempLCBValues,
-                                                      true);
-        if (bestmoveIndex < 0)
+        int bestSlot = selectBestmoveOfChildNode(*curNode, selection);
+        if (bestSlot < 0)
             break;
 
-        uint32_t         bestEdgeIndex = tempEdgeIndices[bestmoveIndex];
+        uint32_t         bestEdgeIndex = selection.edgeIndices[bestSlot];
         const EdgeArray &edges         = *curNode->getEdges();
         const Edge      &bestEdge      = edges[bestEdgeIndex];
         Pos              bestmove      = bestEdge.getMove();
@@ -1304,9 +1285,8 @@ void MCTSSearcher::updateRootMovesData(SearchThread &th)
     assert(graph.root != nullptr);
     assert(!graph.root->isLeaf());
 
-    std::vector<uint32_t> edgeIndices;
-    std::vector<float>    selectionValues, lcbValues;
-    selectBestmoveOfChildNode(*graph.root, edgeIndices, selectionValues, lcbValues, true);
+    ChildSelection rootSelection, pvSelection;
+    selectBestmoveOfChildNode(*graph.root, rootSelection);
     uint32_t maxNumRootMovesToPrint =
         std::max<uint32_t>(th.options().multiPV, SearchCfg.maxNonPVRootmovesToPrint);
 
@@ -1319,8 +1299,8 @@ void MCTSSearcher::updateRootMovesData(SearchThread &th)
 
     EdgeArray &edges               = *graph.root->getEdges();
     scratch.numSelectableRootMoves = 0;
-    for (size_t i = 0; i < edgeIndices.size(); i++) {
-        uint32_t edgeIndex = edgeIndices[i];
+    for (size_t i = 0; i < rootSelection.edgeIndices.size(); i++) {
+        uint32_t edgeIndex = rootSelection.edgeIndices[i];
         Edge    &childEdge = edges[edgeIndex];
         Pos      move      = childEdge.getMove();
 
@@ -1348,15 +1328,15 @@ void MCTSSearcher::updateRootMovesData(SearchThread &th)
                 scratch.numSelectableRootMoves++;
             }
             rm->numNodes = childEdge.getVisits();
-            extractPVOfChildNode(*childNode, rm->pv);
+            extractPVOfChildNode(*childNode, rm->pv, pvSelection);
         }
         else {
             rm->numNodes = 0;
         }
         rm->policyPrior = childEdge.getP();
-        rm->lcbValue =
-            i < lcbValues.size() ? lcbValues[i] : std::numeric_limits<float>::quiet_NaN();
-        rm->selectionValue = selectionValues[i];
+        rm->lcbValue       = i < rootSelection.lcbValues.size() ? rootSelection.lcbValues[i]
+                                                                : std::numeric_limits<float>::quiet_NaN();
+        rm->selectionValue = rootSelection.values[i];
     }
 
     // If we do not have any visited children, display all of them to show policy
