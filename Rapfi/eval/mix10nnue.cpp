@@ -336,6 +336,59 @@ template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
 static WeightRegistry<StandardHeaderLoader<Mix10WeightLoader<FeatureDim, VQ, ConvDim, ValueDim>>>
     WeightReg;
 
+#if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+template <int Tile, int OutSize, int InSize>
+static void
+signedRegionAffine(int32_t *output, const int8_t *input, const FCWeight<OutSize, InSize> &layer)
+{
+    constexpr int Lanes = sizeof(simde__m256i) / sizeof(int32_t);
+    constexpr int Chunk = sizeof(int32_t);
+    static_assert(InSize % sizeof(simde__m256i) == 0);
+    static_assert(OutSize % (Tile * Lanes) == 0);
+    using Affine = simd::detail::Affine<OutSize, InSize, int8_t, ByteRowAlignment<InSize>, IT>;
+    static_assert(Affine::ChunkSize == Chunk);
+
+    const auto zero = simde_mm256_setzero_si256();
+    auto       sad  = zero;
+    for (int i = 0; i < InSize; i += 32) {
+        const auto x                 = simde_mm256_loadu_si256(input + i);
+        const auto negativeMagnitude = simde_mm256_abs_epi8(simde_mm256_min_epi8(x, zero));
+        sad = simde_mm256_add_epi64(sad, simde_mm256_sad_epu8(negativeMagnitude, zero));
+    }
+    alignas(32) uint64_t partial[4];
+    simde_mm256_storeu_si256(partial, sad);
+    const auto correction = simde_mm256_set1_epi32(
+        static_cast<int32_t>(partial[0] + partial[1] + partial[2] + partial[3]));
+    const auto ones = simde_mm256_set1_epi16(1);
+
+    // Keep one tile of output vectors live across the whole input.
+    for (int first = 0; first < OutSize; first += Tile * Lanes) {
+        simde__m256i sum[Tile];
+        for (int j = 0; j < Tile; ++j)
+            sum[j] = simde_mm256_add_epi32(simde_mm256_loadu_si256(layer.bias + first + Lanes * j),
+                                           correction);
+        for (int i = 0; i < InSize; i += Chunk) {
+            int32_t word;
+            std::memcpy(&word, input + i, sizeof(word));
+            const auto  x         = simde_mm256_set1_epi32(word);
+            const auto  magnitude = simde_mm256_abs_epi8(x);
+            const auto  signMask  = simde_mm256_cmpgt_epi8(zero, x);
+            const auto *weights   = layer.weight + i * OutSize + first * Chunk;
+            for (int j = 0; j < Tile; ++j) {
+                const auto w = simde_mm256_loadu_si256(weights + Lanes * Chunk * j);
+                // For negative x, |x| * ~w + |x| equals x * w, including -128.
+                const auto adjusted = simde_mm256_xor_si256(w, signMask);
+                const auto pair     = simde_mm256_maddubs_epi16(magnitude, adjusted);
+                const auto dot      = simde_mm256_madd_epi16(pair, ones);
+                sum[j]              = simde_mm256_add_epi32(sum[j], dot);
+            }
+        }
+        for (int j = 0; j < Tile; ++j)
+            simde_mm256_storeu_si256(output + first + Lanes * j, sum[j]);
+    }
+}
+#endif
+
 template <bool SignedInput = false,
           bool NoReLU      = false,
           int  Divisor     = 128,
@@ -345,11 +398,20 @@ inline void
 linearBlock(int8_t output[], const int8_t input[], const FCWeight<OutSize, InSize> &layerWeight)
 {
     alignas(Alignment) int32_t outputi32[OutSize];
-    simd::linear<OutSize, InSize, SignedInput, true, false, false, ByteRowAlignment<InSize>>(
-        outputi32,
-        input,
-        layerWeight.weight,
-        layerWeight.bias);
+#if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+    // Each tile holds complete eight-output AVX2 vectors. The signed kernel
+    // requires whole 32-byte input rows and no partial output tile.
+    if constexpr (SignedInput && InSize % 32 == 0 && OutSize % 64 == 0)
+        signedRegionAffine<8>(outputi32, input, layerWeight);
+    else if constexpr (SignedInput && InSize % 32 == 0 && OutSize % 48 == 0)
+        signedRegionAffine<6>(outputi32, input, layerWeight);
+    else
+#endif
+        simd::linear<OutSize, InSize, SignedInput, true, false, false, ByteRowAlignment<InSize>>(
+            outputi32,
+            input,
+            layerWeight.weight,
+            layerWeight.bias);
     simd::crelu<OutSize, Divisor, NoReLU, ByteRowAlignment<OutSize>, ByteRowIT<OutSize>>(output,
                                                                                          outputi32);
 }
