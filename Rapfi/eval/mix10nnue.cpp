@@ -28,6 +28,7 @@
 #include "weightloader.h"
 
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 
 namespace Evaluation::mix10 {
@@ -288,6 +289,46 @@ struct Mix10WeightLoader : WeightLoader<Weight<FeatureDim, VQ>>
 template <int FeatureDim, bool VQ>
 static WeightRegistry<StandardHeaderLoader<Mix10WeightLoader<FeatureDim, VQ>>> WeightReg;
 
+#if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+static void signedRegionAffine(int32_t                *output,
+                               const int8_t           *input,
+                               const FCWeight<64, 96> &layer)
+{
+    const auto zero = simde_mm256_setzero_si256();
+    auto       sad  = zero;
+    for (int i = 0; i < 96; i += 32) {
+        const auto x = simde_mm256_loadu_si256(input + i);
+        const auto negativeMagnitude = simde_mm256_abs_epi8(simde_mm256_min_epi8(x, zero));
+        sad = simde_mm256_add_epi64(sad, simde_mm256_sad_epu8(negativeMagnitude, zero));
+    }
+    alignas(32) uint64_t partial[4];
+    simde_mm256_storeu_si256(partial, sad);
+    const auto correction = simde_mm256_set1_epi32(
+        static_cast<int32_t>(partial[0] + partial[1] + partial[2] + partial[3]));
+
+    simde__m256i sum[8];
+    for (int j = 0; j < 8; ++j)
+        sum[j] = simde_mm256_add_epi32(simde_mm256_loadu_si256(layer.bias + 8 * j), correction);
+    for (int i = 0; i < 96; i += 4) {
+        int32_t word;
+        std::memcpy(&word, input + i, sizeof(word));
+        const auto x         = simde_mm256_set1_epi32(word);
+        const auto magnitude = simde_mm256_abs_epi8(x);
+        const auto signMask  = simde_mm256_cmpgt_epi8(zero, x);
+        for (int j = 0; j < 8; ++j) {
+            const auto w = simde_mm256_loadu_si256(layer.weight + i * 64 + 32 * j);
+            // For a negative x, |x| * ~w + |x| equals x * w, including -128.
+            const auto adjusted = simde_mm256_xor_si256(w, signMask);
+            const auto pair     = simde_mm256_maddubs_epi16(magnitude, adjusted);
+            const auto dot      = simde_mm256_madd_epi16(pair, simde_mm256_set1_epi16(1));
+            sum[j]              = simde_mm256_add_epi32(sum[j], dot);
+        }
+    }
+    for (int j = 0; j < 8; ++j)
+        simde_mm256_storeu_si256(output + 8 * j, sum[j]);
+}
+#endif
+
 template <bool SignedInput = false,
           bool NoReLU      = false,
           int  Divisor     = 128,
@@ -297,10 +338,15 @@ inline void
 linearBlock(int8_t output[], const int8_t input[], const FCWeight<OutSize, InSize> &layerWeight)
 {
     alignas(Alignment) int32_t outputi32[OutSize];
-    simd::linear<OutSize, InSize, SignedInput>(outputi32,
-                                               input,
-                                               layerWeight.weight,
-                                               layerWeight.bias);
+#if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+    if constexpr (SignedInput && OutSize == 64 && InSize == 96)
+        signedRegionAffine(outputi32, input, layerWeight);
+    else
+#endif
+        simd::linear<OutSize, InSize, SignedInput>(outputi32,
+                                                   input,
+                                                   layerWeight.weight,
+                                                   layerWeight.bias);
 
     constexpr auto InstType = getInstTypeOfWidth(IT, 8 * OutSize);
     simd::crelu<OutSize, Divisor, NoReLU, Alignment, InstType>(output, outputi32);
