@@ -356,11 +356,65 @@ static void signedRegionAffine(int32_t                *output,
     for (int j = 0; j < 8; ++j)
         simde_mm256_storeu_si256(output + 8 * j, sum[j]);
 }
+
+static void signedRegionAffineD64(int32_t                  *output,
+                                  const int8_t             *input,
+                                  const FCWeight<96, 128> &layer)
+{
+    constexpr int InSize  = 128;
+    constexpr int OutSize = 96;
+    constexpr int Tile    = 6;
+    constexpr int Lanes   = 8;
+    constexpr int Chunk  = 4;
+    static_assert(OutSize % (Tile * Lanes) == 0);
+    static_assert(simd::detail::Affine<OutSize, InSize, int8_t, ByteRowAlignment<InSize>, IT>::ChunkSize
+                  == Chunk);
+
+    const auto zero = simde_mm256_setzero_si256();
+    auto       sad  = zero;
+    for (int i = 0; i < InSize; i += 32) {
+        const auto x = simde_mm256_loadu_si256(input + i);
+        const auto negativeMagnitude = simde_mm256_abs_epi8(simde_mm256_min_epi8(x, zero));
+        sad = simde_mm256_add_epi64(sad, simde_mm256_sad_epu8(negativeMagnitude, zero));
+    }
+    alignas(32) uint64_t partial[4];
+    simde_mm256_storeu_si256(partial, sad);
+    const auto correction = simde_mm256_set1_epi32(
+        static_cast<int32_t>(partial[0] + partial[1] + partial[2] + partial[3]));
+    const auto ones = simde_mm256_set1_epi16(1);
+
+    // Each tile keeps six accumulator vectors live through the whole input.
+    for (int first = 0; first < OutSize; first += Tile * Lanes) {
+        simde__m256i sum[Tile];
+        for (int j = 0; j < Tile; ++j)
+            sum[j] = simde_mm256_add_epi32(
+                simde_mm256_loadu_si256(layer.bias + first + Lanes * j), correction);
+        for (int i = 0; i < InSize; i += Chunk) {
+            int32_t word;
+            std::memcpy(&word, input + i, sizeof(word));
+            const auto x         = simde_mm256_set1_epi32(word);
+            const auto magnitude = simde_mm256_abs_epi8(x);
+            const auto signMask  = simde_mm256_cmpgt_epi8(zero, x);
+            const auto *weights = layer.weight + i * OutSize + first * Chunk;
+            for (int j = 0; j < Tile; ++j) {
+                const auto w = simde_mm256_loadu_si256(weights + Lanes * Chunk * j);
+                // The negative-input complement is balanced by the shared correction.
+                const auto adjusted = simde_mm256_xor_si256(w, signMask);
+                const auto pair     = simde_mm256_maddubs_epi16(magnitude, adjusted);
+                const auto dot      = simde_mm256_madd_epi16(pair, ones);
+                sum[j]              = simde_mm256_add_epi32(sum[j], dot);
+            }
+        }
+        for (int j = 0; j < Tile; ++j)
+            simde_mm256_storeu_si256(output + first + Lanes * j, sum[j]);
+    }
+}
 #endif
 
 template <bool SignedInput = false,
           bool NoReLU      = false,
           int  Divisor     = 128,
+          bool D64Region   = false,
           int  OutSize     = 0,
           int  InSize      = 0>
 inline void
@@ -370,6 +424,8 @@ linearBlock(int8_t output[], const int8_t input[], const FCWeight<OutSize, InSiz
 #if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
     if constexpr (SignedInput && OutSize == 64 && InSize == 96)
         signedRegionAffine(outputi32, input, layerWeight);
+    else if constexpr (D64Region && SignedInput && OutSize == 96 && InSize == 128)
+        signedRegionAffineD64(outputi32, input, layerWeight);
     else
 #endif
         simd::linear<OutSize, InSize, SignedInput, true, false, false, ByteRowAlignment<InSize>>(
@@ -692,7 +748,8 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::updateSharedLargeHead(const Mod
         constexpr int HalfAlignment = std::gcd(Half, Alignment);
         simd::dot2<Half, 128, HalfAlignment>(gated, pooled, gate);
         simd::dot2<Half, 128, HalfAlignment>(gated + Half, pooled, gate + FeatureDim);
-        linearBlock<true>(group1[y][x], gated, projection);
+        constexpr bool D64Region = FeatureDim == 128 && ConvDim == 64 && ValueDim == 96;
+        linearBlock<true, false, 128, D64Region>(group1[y][x], gated, projection);
     };
     projectGroup(0, 0, bucket.value_corner);
     projectGroup(0, 2, bucket.value_corner);
