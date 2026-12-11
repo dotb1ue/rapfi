@@ -27,6 +27,7 @@
 #include <functional>
 #include <istream>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 
 namespace Evaluation {
@@ -74,11 +75,28 @@ struct WeightLoader
 /// Standard NNUE weight format header, contains common information about weights.
 struct StandardHeader
 {
+    static constexpr uint32_t Magic = 0xacd8cc6a;  // crc32("gomoku network weight version 1")
+
     uint32_t          archHash;
     std::vector<Rule> supportedRules;
     std::vector<int>  supportedBoardSizes;
     std::string       description;
 };
+
+/// Inspect a seekable weight stream and leave it positioned at the original header.
+/// Unknown magic is rejected by the standard header reader.
+inline Compressor::Type detectWeightCompression(std::istream &input)
+{
+    uint32_t magic = 0;
+    if (input.read(reinterpret_cast<char *>(&magic), sizeof(magic)))
+        input.seekg(-static_cast<std::streamoff>(sizeof(magic)), std::ios::cur);
+
+    constexpr uint32_t Lz4FrameMagic     = 0x184d2204;
+    constexpr uint32_t Lz4SkippableMagic = 0x184d2a50;
+    if (magic == Lz4FrameMagic || (magic & 0xfffffff0U) == Lz4SkippableMagic)
+        return Compressor::Type::LZ4_CHECKED;
+    return Compressor::Type::NO_COMPRESS;
+}
 
 /// Load arguments for standard header weight loader.
 template <typename BaseLoader>
@@ -115,7 +133,7 @@ struct StandardHeaderLoader
     {
         struct RawHeaderData
         {
-            uint32_t magic;      // 0xacd8cc6a = crc32("gomoku network weight version 1")
+            uint32_t magic;
             uint32_t arch_hash;  // architecture hash, which is hash of the network architecture
                                  // (network type, num of channels, layers, ...)
             uint32_t rule_mask;  // applicable rule bitmask (1=gomoku, 2=standard, 4=renju)
@@ -125,7 +143,7 @@ struct StandardHeaderLoader
         } headerData;
 
         is.read(reinterpret_cast<char *>(&headerData), sizeof(RawHeaderData));
-        if (!is || headerData.magic != 0xacd8cc6a)
+        if (!is || headerData.magic != StandardHeader::Magic)
             return nullptr;
 
         // Bound allocations from a corrupt header before reading its description.
@@ -190,6 +208,9 @@ struct CompressedWrapper : BaseLoader
     using typename BaseLoader::LoadArgs;
     using typename BaseLoader::WeightType;
 
+    /// Detect raw or LZ4 standard weights on a registry miss.
+    CompressedWrapper() = default;
+
     template <typename... Args>
     CompressedWrapper(Compressor::Type compressType, Args... args)
         : BaseLoader(std::forward<Args>(args)...)
@@ -200,16 +221,20 @@ struct CompressedWrapper : BaseLoader
 
     LargePagePtr<WeightType> load(std::istream &rawInputStream, LoadArgs loadArgs) override
     {
-        Compressor    compressor(rawInputStream, compressType);
+        const auto type = compressType ? *compressType : detectWeightCompression(rawInputStream);
+        Compressor    compressor(rawInputStream, type);
         std::istream *is = compressor.openInputStream(entryName);
         if (!is)
             return nullptr;
-        return BaseLoader::load(*is, loadArgs);
+        auto weight = BaseLoader::load(*is, loadArgs);
+        if (is->bad())
+            return nullptr;
+        return weight;
     }
 
 private:
-    Compressor::Type compressType;
-    std::string      entryName;
+    std::optional<Compressor::Type> compressType;
+    std::string                     entryName;
 };
 
 /// WeightRegistry is the global registry for loaded weights.
@@ -237,6 +262,16 @@ public:
                                    std::filesystem::path filepath,
                                    Numa::NumaNodeId      numaNodeId,
                                    LoadArgs              loadArgs = {});
+
+    /// A live weight on any NUMA node can supply this architecture without reopening the file.
+    bool hasLoadedWeight(const std::filesystem::path &filepath, const LoadArgs &loadArgs)
+    {
+        std::lock_guard<std::mutex> lock(poolMutex);
+        for (const auto &w : weightPool)
+            if (w.filepath == filepath && w.loadArgs == loadArgs)
+                return true;
+        return false;
+    }
 
     /// Unloads a loaded weight.
     void unloadWeight(WeightType *weight);

@@ -40,7 +40,6 @@ namespace Evaluation::mix9svq {
 using namespace Evaluation;
 using namespace Evaluation::mixnet;
 
-constexpr uint32_t ArchHashBase    = 0x84a071fe;
 constexpr int      FeatureDim      = 64;
 constexpr int      PolicyDim       = 32;
 constexpr int      ValueDim        = 64;
@@ -59,13 +58,46 @@ struct StarBlockWeight
     FCWeight<OutSize, OutSize>    value_corner_down;
 };
 
-struct alignas(64) Weight
+struct VQMapping
 {
-    // 1  mapping layer
-    int16_t  codebook[2][65536][FeatureDim];
-    uint16_t mapping_index[2][ShapeNum];
-    char     __padding_to_64bytes_0[36];
+    using RowIndex = uint16_t;
 
+    static constexpr uint32_t    ArchHashBase = 0x84a071fe;  // Mix9sVQNet, basicns
+    static constexpr const char *Name         = "mix9svq nnue";
+
+    int16_t  rows[2][65536][FeatureDim];
+    RowIndex indices[2][ShapeNum];
+
+    RowIndex rowIndex(int mapping, uint32_t shape) const { return indices[mapping][shape]; }
+
+    void read(std::istream &in)
+    {
+        for (auto &codebook : rows)
+            readPackedMapping(in, codebook);
+        in.read(reinterpret_cast<char *>(indices), sizeof(indices));
+    }
+};
+
+struct DenseMapping
+{
+    using RowIndex = uint32_t;
+
+    static constexpr uint32_t    ArchHashBase = 0x0ceabe4a;  // Mix9sNet, basicns
+    static constexpr const char *Name         = "mix9s nnue";
+
+    int16_t rows[2][ShapeNum][FeatureDim];
+
+    RowIndex rowIndex(int, uint32_t shape) const { return shape; }
+
+    void read(std::istream &in)
+    {
+        for (auto &table : rows)
+            readPackedMapping(in, table);
+    }
+};
+
+struct alignas(64) Head
+{
     // 2  Depthwise conv
     int16_t feature_dwconv_weight[9][FeatDWConvDim];
     int16_t feature_dwconv_bias[FeatDWConvDim];
@@ -95,13 +127,23 @@ struct alignas(64) Weight
     } buckets[NumHeadBucket];
 };
 
+template <class Mapping>
+struct Weight
+{
+    Mapping mapping;
+    Head    head;
+};
+
+// Both serializers write the same tail, including the final 44 padding bytes.
+static_assert(sizeof(Head) == 153408);
+
 // Make sure we have proper alignment for SIMD operations
-static_assert(offsetof(Weight, feature_dwconv_weight) % 64 == 0);
-static_assert(offsetof(Weight, buckets) % 64 == 0);
-static_assert(offsetof(Weight::HeadBucket, value_corner) % 64 == 0);
-static_assert(offsetof(Weight::HeadBucket, value_l1) % 64 == 0);
-static_assert(offsetof(Weight::HeadBucket, policy_output_weight) % 16 == 0);
-static_assert(sizeof(Weight::HeadBucket) % 64 == 0);
+static_assert(offsetof(Head, feature_dwconv_weight) % 64 == 0);
+static_assert(offsetof(Head, buckets) % 64 == 0);
+static_assert(offsetof(Head::HeadBucket, value_corner) % 64 == 0);
+static_assert(offsetof(Head::HeadBucket, value_l1) % 64 == 0);
+static_assert(offsetof(Head::HeadBucket, policy_output_weight) % 16 == 0);
+static_assert(sizeof(Head::HeadBucket) % 64 == 0);
 
 struct alignas(64) ValueSumType
 {
@@ -121,18 +163,20 @@ public:
     explicit Accumulator(int boardSize) : MixAccumulatorState(boardSize) {}
 
     /// Init accumulator state to empty board.
-    void clear(const Weight &w);
+    template <class Mapping>
+    void clear(const Weight<Mapping> &w);
     /// Incrementally update the network state for a stone of pieceColor placed at (x, y).
-    void move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode);
+    template <class Mapping>
+    void move(const Weight<Mapping> &w, Color pieceColor, int x, int y, PoolMode mode);
     using MixAccumulatorState::finishDeferred;
     using MixAccumulatorState::reuseForSibling;
     using MixAccumulatorState::matchesRoot;
     using MixAccumulatorState::undo;
 
     /// Calculate value (win/loss/draw tuple) of current network state.
-    std::tuple<float, float, float> evaluateValue(const Weight &w);
+    std::tuple<float, float, float> evaluateValue(const Head &head);
     /// Calculate policy value of current network state.
-    void evaluatePolicy(const Weight &w, PolicyBuffer &policyBuffer);
+    void evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer);
 
 private:
     friend MixAccumulatorState;
@@ -145,7 +189,7 @@ private:
                  OutputBox   exclude = {});
 
     // Each perspective owns its accumulator. All nine slots are populated together.
-    const Weight::HeadBucket *cachedGroupBucket = nullptr;
+    const Head::HeadBucket *cachedGroupBucket = nullptr;
     alignas(Alignment) int8_t groupInput[ValueSumType::NGroup][ValueSumType::NGroup][FeatureDim];
     alignas(Alignment) int8_t groupOutput[ValueSumType::NGroup][ValueSumType::NGroup][ValueDim];
 
@@ -158,42 +202,27 @@ namespace {
 
 using namespace Evaluation::mix9svq;
 
-struct Mix9svqWeightLoader : WeightLoader<mix9svq::Weight>
+template <class Mapping>
+struct MixWeightLoader : WeightLoader<Weight<Mapping>>
 {
-    LargePagePtr<Weight> load(std::istream &in, Evaluation::EmptyLoadArgs args)
+    LargePagePtr<Weight<Mapping>> load(std::istream &in, Evaluation::EmptyLoadArgs) override
     {
-        auto w = make_unique_large_page<Weight>();
-
-        read_compressed_mapping(in, *w);
-        in.read(reinterpret_cast<char *>(&w->feature_dwconv_weight[0][0]),
-                sizeof(w->feature_dwconv_weight));
-        in.read(reinterpret_cast<char *>(&w->feature_dwconv_bias[0]),
-                sizeof(w->feature_dwconv_bias));
-        for (int headIdx = 0; headIdx < NumHeadBucket; headIdx++)
-            in.read(reinterpret_cast<char *>(&w->buckets[headIdx]), sizeof(w->buckets[headIdx]));
+        auto w = make_unique_large_page<Weight<Mapping>>();
+        w->mapping.read(in);
+        in.read(reinterpret_cast<char *>(&w->head), sizeof(w->head));
 
         if (in && in.peek() == std::ios::traits_type::eof()) {
-            preprocess(*w);
+            preprocess(w->head);
             return w;
         }
         else
             return nullptr;
     }
 
-    void read_compressed_mapping(std::istream &in, Weight &w)
-    {
-        // Read the feature codebook (each codebook is its own 10-bit packed stream)
-        for (auto &codebook : w.codebook)
-            readPackedMapping(in, codebook);
-
-        // Read the codebook index
-        in.read(reinterpret_cast<char *>(&w.mapping_index[0][0]), sizeof(w.mapping_index));
-    }
-
-    void preprocess(Weight &w)
+    void preprocess(Head &head)
     {
         for (int bucketIdx = 0; bucketIdx < NumHeadBucket; bucketIdx++) {
-            auto &b = w.buckets[bucketIdx];
+            auto &b = head.buckets[bucketIdx];
             simd::preprocessCreluInputCols<PolicyDim * 2, FeatureDim>(b.policy_pwconv_layer_l1.weight);
             simd::preprocessLinear<PolicyDim * 2, FeatureDim>(b.policy_pwconv_layer_l1.weight);
             simd::preprocessCreluInputCols<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2>(
@@ -250,7 +279,8 @@ struct Mix9svqWeightLoader : WeightLoader<mix9svq::Weight>
     }
 };
 
-static Evaluation::WeightRegistry<StandardHeaderLoader<Mix9svqWeightLoader>> WeightReg;
+template <class Mapping>
+Evaluation::WeightRegistry<StandardHeaderLoader<MixWeightLoader<Mapping>>> WeightReg;
 
 // We can only use alignment 16 here due to a bug in the weight layout:
 // policy_output_weight is only aligned to a 16-byte boundary.
@@ -411,11 +441,12 @@ starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<Ou
 
 namespace Evaluation::mix9svq {
 
-void Accumulator::clear(const Weight &w)
+template <class Mapping>
+void Accumulator::clear(const Weight<Mapping> &w)
 {
     if (currentVersion == -1) {
-        initializeEmptyMaps(w, [&](int mapping, uint32_t shape) {
-            return w.codebook[mapping][w.mapping_index[mapping][shape]];
+        initializeEmptyMaps(w.head, [&](int mapping, uint32_t shape) {
+            return w.mapping.rows[mapping][w.mapping.rowIndex(mapping, shape)];
         });
     }
     currentVersion = 0;
@@ -466,7 +497,8 @@ void Accumulator::poolBox(OutputBox   box,
     }
 }
 
-void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode)
+template <class Mapping>
+void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y, PoolMode mode)
 {
     assert(pieceColor == BLACK || pieceColor == WHITE);
 
@@ -474,6 +506,7 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
     using ConvB = Batch<FeatDWConvDim, int16_t>;
     const auto maps = prepareMoveMaps(x, y, mode);
 
+    using RowIndex = typename Mapping::RowIndex;
     struct OnePointChange
     {
         int8_t   x;
@@ -481,8 +514,8 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
         int16_t  mappingIdx;
         int16_t  oldMapIdx;
         int16_t  newMapIdx;
-        uint16_t oldCodebookIdx;
-        uint16_t newCodebookIdx;
+        RowIndex oldRowIdx;
+        RowIndex newRowIdx;
     } changeTable[4 * 10];
     int changeCount = 0;
     int dPower3     = pieceColor + 1;
@@ -493,14 +526,14 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
     const int center = y * boardSize + x;
     const int oldCenter = maps.inner[center];
     const int newCenter = maps.inner[center] = newMapIdx++;
-    uint16_t oldCenterCode[4], newCenterCode[4];
+    RowIndex oldCenterRow[4], newCenterRow[4];
     for (int dir = 0; dir < 4; ++dir) {
         const uint32_t oldShape = indexTable[oldCenter][dir];
         const uint32_t newShape = oldShape + dPower3 * Power3[5];
         assert(newShape < ShapeNum);
         indexTable[newCenter][dir] = newShape;
-        oldCenterCode[dir] = w.mapping_index[dir / 2][oldShape];
-        newCenterCode[dir] = w.mapping_index[dir / 2][newShape];
+        oldCenterRow[dir] = w.mapping.rowIndex(dir / 2, oldShape);
+        newCenterRow[dir] = w.mapping.rowIndex(dir / 2, newShape);
     }
     auto updateLines = [&](auto interior) {
         for (int dir = 0; dir < 4; dir++) {
@@ -528,8 +561,8 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
                 uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
                 assert(newShape < ShapeNum);
 
-                c.oldCodebookIdx = w.mapping_index[c.mappingIdx][oldShape];
-                c.newCodebookIdx = w.mapping_index[c.mappingIdx][newShape];
+                c.oldRowIdx = w.mapping.rowIndex(c.mappingIdx, oldShape);
+                c.newRowIdx = w.mapping.rowIndex(c.mappingIdx, newShape);
 
                 maps.inner[innerIdx] = newMapIdx++;
             }
@@ -551,7 +584,7 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
         auto scatter = [&](auto index) {
             for (int dy = 0; dy <= 2; dy++) {
                 for (int dx = 0; dx <= 2; dx++) {
-                    auto *convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
+                    auto *convWeightBase = w.head.feature_dwconv_weight[8 - dy * 3 - dx];
                     auto *convBase       = mapConv[index(dy, dx)].data();
                     for (int b = 0; b < ConvB::NumBatch; b++) {
                         auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
@@ -597,9 +630,9 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
                 auto oldSum = I16LS::load(mapSum[oldCenter].data() + offset);
                 auto newSum = oldSum;
                 for (int dir = 0; dir < 4; ++dir) {
-                    const auto &book = w.codebook[dir / 2];
-                    newSum = I16Op::sub(newSum, I16LS::load(book[oldCenterCode[dir]] + offset));
-                    newSum = I16Op::add(newSum, I16LS::load(book[newCenterCode[dir]] + offset));
+                    const auto &rows = w.mapping.rows[dir / 2];
+                    newSum = I16Op::sub(newSum, I16LS::load(rows[oldCenterRow[dir]] + offset));
+                    newSum = I16Op::add(newSum, I16LS::load(rows[newCenterRow[dir]] + offset));
                 }
                 I16LS::store(mapSum[newCenter].data() + offset, newSum);
                 oldFeats[b] = I16Op::max(oldSum, I16Op::setzero());
@@ -611,17 +644,17 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
             if (i + 1 < changeCount) {
                 const OnePointChange &cnext = changeTable[i + 1];
                 multiPrefetch<sizeof(int16_t) * FeatureDim>(
-                    w.codebook[cnext.mappingIdx][cnext.oldCodebookIdx]);
+                    w.mapping.rows[cnext.mappingIdx][cnext.oldRowIdx]);
                 multiPrefetch<sizeof(int16_t) * FeatureDim>(
-                    w.codebook[cnext.mappingIdx][cnext.newCodebookIdx]);
+                    w.mapping.rows[cnext.mappingIdx][cnext.newRowIdx]);
             }
 
             // Update mapSum
             for (int b = 0; b < FeatB::NumBatch; b++) {
                 auto oldMapFeat =
-                    I16LS::load(w.codebook[c.mappingIdx][c.oldCodebookIdx] + b * FeatB::RegWidth);
+                    I16LS::load(w.mapping.rows[c.mappingIdx][c.oldRowIdx] + b * FeatB::RegWidth);
                 auto newMapFeat =
-                    I16LS::load(w.codebook[c.mappingIdx][c.newCodebookIdx] + b * FeatB::RegWidth);
+                    I16LS::load(w.mapping.rows[c.mappingIdx][c.newRowIdx] + b * FeatB::RegWidth);
                 oldFeats[b] = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
                 newFeats[b] = I16Op::sub(oldFeats[b], oldMapFeat);
                 newFeats[b] = I16Op::add(newFeats[b], newMapFeat);
@@ -640,10 +673,10 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
     poolMove(mode, maps.box, vSumGroup);
 }
 
-std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w)
+std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
 {
     const auto &valueSum = valueSumTable[currentVersion];
-    const auto &bucket   = w.buckets[getBucketIndex()];
+    const auto &bucket   = head.buckets[getBucketIndex()];
 
     // convert value sum from int32 to int8
     // global feature sum
@@ -737,10 +770,10 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w)
     return {layer3i32[0] * scale, layer3i32[1] * scale, layer3i32[2] * scale};
 }
 
-void Accumulator::evaluatePolicy(const Weight &w, PolicyBuffer &policyBuffer)
+void Accumulator::evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer)
 {
     const auto &valueSum = valueSumTable[currentVersion];
-    const auto &bucket   = w.buckets[getBucketIndex()];
+    const auto &bucket   = head.buckets[getBucketIndex()];
 
     alignas(Alignment) int8_t layer0[FeatureDim];
     simd::crelu<FeatureDim, 256, true, Alignment, IT, true>(layer0, valueSum.global.data());
@@ -810,48 +843,65 @@ void Accumulator::evaluatePolicy(const Weight &w, PolicyBuffer &policyBuffer)
     }
 }
 
-Evaluator::Evaluator(int                   boardSize,
-                     Rule                  rule,
-                     Numa::NumaNodeId      numaNodeId,
-                     std::filesystem::path blackWeightPath,
-                     std::filesystem::path whiteWeightPath)
-    : GroupedEvaluator(boardSize, rule, [](Weight *w) { WeightReg.unloadWeight(w); })
+template <class Mapping>
+MixEvaluator<Mapping>::MixEvaluator(int                          boardSize,
+                                    Rule                         rule,
+                                    Numa::NumaNodeId             numaNodeId,
+                                    const std::filesystem::path &blackWeightPath,
+                                    const std::filesystem::path &whiteWeightPath)
+    : Base(boardSize, rule, [](Weight<Mapping> *w) { WeightReg<Mapping>.unloadWeight(w); })
 {
-    constexpr uint32_t ArchHash = ArchHashBase
+    constexpr uint32_t ArchHash = Mapping::ArchHashBase
                                   ^ (((FeatDWConvDim / 8) << 20) | ((ValueDim / 8) << 14)
                                      | ((PolicyDim / 8) << 8) | (FeatureDim / 8));
-    loadWeightPair<CompressedWrapper<StandardHeaderLoader<Mix9svqWeightLoader>>>(WeightReg,
-                                                                                 weight,
-                                                                                 "mix9svq nnue",
-                                                                                 ArchHash,
-                                                                                 boardSize,
-                                                                                 rule,
-                                                                                 numaNodeId,
-                                                                                 blackWeightPath,
-                                                                                 whiteWeightPath);
+    using Loader = CompressedWrapper<StandardHeaderLoader<MixWeightLoader<Mapping>>>;
+    loadWeightPair<Loader>(WeightReg<Mapping>,
+                           this->weight,
+                           Mapping::Name,
+                           ArchHash,
+                           boardSize,
+                           rule,
+                           numaNodeId,
+                           blackWeightPath,
+                           whiteWeightPath);
 
-    initializeAccumulators();
+    this->initializeAccumulators();
 }
 
-Evaluator::~Evaluator() = default;
+template <class Mapping>
+MixEvaluator<Mapping>::~MixEvaluator() = default;
 
-ValueType Evaluator::evaluateValue(const Board &board, AccLevel level)
+template <class Mapping>
+ValueType MixEvaluator<Mapping>::evaluateValue(const Board &board, AccLevel level)
 {
     Color self = board.sideToMove();
 
     // Flush the side-to-move perspective before reading its value head.
-    flushMoveCache(self);
-    auto [win, loss, draw] = accumulator[self]->evaluateValue(*weight[self]);
+    this->flushMoveCache(self);
+    auto [win, loss, draw] = this->accumulator[self]->evaluateValue(this->weight[self]->head);
 
     return ValueType(win, loss, draw, true);
 }
 
-void Evaluator::evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level)
+template <class Mapping>
+void MixEvaluator<Mapping>::evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer,
+                                          AccLevel level)
 {
     Color self = board.sideToMove();
 
-    flushMoveCache(self);
-    accumulator[self]->evaluatePolicy(*weight[self], policyBuffer);
+    this->flushMoveCache(self);
+    this->accumulator[self]->evaluatePolicy(this->weight[self]->head, policyBuffer);
+}
+
+template class MixEvaluator<VQMapping>;
+
+std::unique_ptr<Evaluation::Evaluator> makeDenseEvaluator(int                          boardSize,
+                                                          Rule                         rule,
+                                                          Numa::NumaNodeId             numaId,
+                                                          const std::filesystem::path &black,
+                                                          const std::filesystem::path &white)
+{
+    return std::make_unique<MixEvaluator<DenseMapping>>(boardSize, rule, numaId, black, white);
 }
 
 }  // namespace Evaluation::mix9svq

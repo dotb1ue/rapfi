@@ -33,6 +33,7 @@ public:
         NO_COMPRESS,  ///< Pass-through; the sub-stream is the sink/source unchanged.
         LZ4_DEFAULT,  ///< Single-entry LZ4 frame.
         ZIP_DEFAULT,  ///< Multi-entry ZIP archive (requires command modules to be enabled).
+        LZ4_CHECKED,  ///< LZ4_DEFAULT with input EOF required to fall on a frame boundary.
     };
 
     /// Wrap an output byte stream for compressed writing.

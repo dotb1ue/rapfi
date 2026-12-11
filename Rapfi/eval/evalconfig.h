@@ -58,7 +58,7 @@ extern EvaluatorConfig EvalCfg;
 /// error - the capture mirrors cpptoml::option engagement 1:1.
 struct EvaluatorWeightsConfig
 {
-    std::string type;       ///< "mix9svq" | "mix10" | "ort"
+    std::string type;       ///< "mix9s" | "mix9svq" | "mix10" | "mix10vq" | "ort"
     std::string ortDevice;  ///< [model.evaluator] ort_device ("ort" only)
     struct WeightFiles
     {
