@@ -25,28 +25,44 @@
 
 namespace Evaluation::mix10 {
 
-// Weight layout and the incremental accumulator are implementation details
-// (see mix10nnue.cpp); only the Evaluator plugin surface is public.
+template <int FeatureDim, bool VQ>
 struct Weight;
+template <int FeatureDim>
 class Accumulator;
 
-class Evaluator : public mixnet::GroupedEvaluator<Evaluator, Weight, Accumulator>
+template <int FeatureDim, bool VQ>
+class TypedEvaluator
+    : public mixnet::GroupedEvaluator<TypedEvaluator<FeatureDim, VQ>,
+                                      Weight<FeatureDim, VQ>,
+                                      Accumulator<FeatureDim>>
 {
+    using Base =
+        mixnet::GroupedEvaluator<TypedEvaluator, Weight<FeatureDim, VQ>, Accumulator<FeatureDim>>;
+
 public:
-    Evaluator(int                   boardSize,
-              Rule                  rule,
-              Numa::NumaNodeId      numaNodeId,
-              std::filesystem::path blackWeightPath,
-              std::filesystem::path whiteWeightPath);
-    ~Evaluator() override;
+    TypedEvaluator(int                          boardSize,
+                   Rule                         rule,
+                   Numa::NumaNodeId             numaId,
+                   const std::filesystem::path &black,
+                   const std::filesystem::path &white);
+    ~TypedEvaluator() override;
 
     int getNumPolicyAccLevel() const override
     {
-        return rule == FREESTYLE && (boardSize == 15 || boardSize == 20) ? 2 : 1;
+        return this->rule == FREESTYLE && (this->boardSize == 15 || this->boardSize == 20) ? 2 : 1;
     }
 
     ValueType evaluateValue(const Board &board, AccLevel level) override;
-    void      evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level) override;
+    void evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level) override;
 };
+
+using Evaluator = TypedEvaluator<64, false>;
+
+std::unique_ptr<Evaluation::Evaluator> makeEvaluator(int                          boardSize,
+                                                     Rule                         rule,
+                                                     Numa::NumaNodeId             numaId,
+                                                     const std::filesystem::path &black,
+                                                     const std::filesystem::path &white,
+                                                     bool                         vq);
 
 }  // namespace Evaluation::mix10

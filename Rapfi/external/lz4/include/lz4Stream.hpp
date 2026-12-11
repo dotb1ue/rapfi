@@ -255,8 +255,8 @@ public:
      *
      * @param source The stream to read LZ4 compressed data from
      */
-    basic_istream(std::istream &source)
-        : std::istream(new input_buffer(source))
+    basic_istream(std::istream &source, bool require_complete_frames = false)
+        : std::istream(new input_buffer(source, require_complete_frames))
         , buffer_(dynamic_cast<input_buffer *>(rdbuf()))
     {
         assert(buffer_);
@@ -290,7 +290,9 @@ private:
     class input_buffer : public std::streambuf
     {
     public:
-        input_buffer(std::istream &source) : source_(source), offset_(0), src_buf_size_(0)
+        input_buffer(std::istream &source, bool require_complete_frames)
+            : source_(source), offset_(0), src_buf_size_(0),
+              require_complete_frames_(require_complete_frames)
         {
             setg(&src_buf_.front(), &src_buf_.front(), &src_buf_.front());
 
@@ -308,6 +310,9 @@ private:
                 }
 
                 if (src_buf_size_ == 0) {
+                    if (require_complete_frames_ && !at_frame_end_) {
+                        throw std::runtime_error("Incomplete LZ4 frame at end of input");
+                    }
                     return traits_type::eof();
                 }
 
@@ -323,6 +328,8 @@ private:
                     throw std::runtime_error(std::string("LZ4 decompression failed: ")
                                              + LZ4F_getErrorName(ret));
                 }
+                // A zero hint marks the end of a data or skippable frame, including its footer.
+                at_frame_end_ = ret == 0;
                 written_size = dest_size;
                 offset_ += src_size;
             }
@@ -339,6 +346,8 @@ private:
         std::array<char, DestBufSize> dest_buf_;
         size_t                        offset_;
         size_t                        src_buf_size_;
+        bool                          require_complete_frames_;
+        bool                          at_frame_end_ = false;
         decompression_context         context_;
     };
 

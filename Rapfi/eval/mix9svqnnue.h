@@ -22,26 +22,42 @@
 #include "mixevaluator.h"
 
 #include <filesystem>
+#include <memory>
 
 namespace Evaluation::mix9svq {
 
 // Weight layout and the incremental accumulator are implementation details
 // (see mix9svqnnue.cpp); only the Evaluator plugin surface is public.
+struct VQMapping;
+template <class Mapping>
 struct Weight;
 class Accumulator;
 
-class Evaluator : public mixnet::GroupedEvaluator<Evaluator, Weight, Accumulator>
+template <class Mapping>
+class MixEvaluator
+    : public mixnet::GroupedEvaluator<MixEvaluator<Mapping>, Weight<Mapping>, Accumulator>
 {
+    using Base = mixnet::GroupedEvaluator<MixEvaluator<Mapping>, Weight<Mapping>, Accumulator>;
+
 public:
-    Evaluator(int                   boardSize,
-              Rule                  rule,
-              Numa::NumaNodeId      numaNodeId,
-              std::filesystem::path blackWeightPath,
-              std::filesystem::path whiteWeightPath);
-    ~Evaluator() override;
+    MixEvaluator(int                          boardSize,
+                 Rule                         rule,
+                 Numa::NumaNodeId             numaNodeId,
+                 const std::filesystem::path &blackWeightPath,
+                 const std::filesystem::path &whiteWeightPath);
+    ~MixEvaluator() override;
 
     ValueType evaluateValue(const Board &board, AccLevel level) override;
     void      evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level) override;
 };
+
+extern template class MixEvaluator<VQMapping>;
+using Evaluator = MixEvaluator<VQMapping>;
+
+std::unique_ptr<Evaluation::Evaluator> makeDenseEvaluator(int                          boardSize,
+                                                          Rule                         rule,
+                                                          Numa::NumaNodeId             numaId,
+                                                          const std::filesystem::path &black,
+                                                          const std::filesystem::path &white);
 
 }  // namespace Evaluation::mix9svq

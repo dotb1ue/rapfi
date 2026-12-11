@@ -136,6 +136,7 @@ std::ostream *Compressor::openOutputStream(std::string entryName)
     }
 
     switch (data->type) {
+    case Type::LZ4_CHECKED:
     case Type::LZ4_DEFAULT: {
         assert(entryName == "");
         static const LZ4F_preferences_t LZ4Perf = {{LZ4F_default,
@@ -186,10 +187,12 @@ std::istream *Compressor::openInputStream(std::string entryName)
     }
 
     switch (data->type) {
+    case Type::LZ4_CHECKED:
     case Type::LZ4_DEFAULT: {
         assert(entryName == "");
         data->openedInputStreams.emplace_back(
-            std::make_unique<lz4_stream::istream>(*data->istreamSink),
+            std::make_unique<lz4_stream::istream>(*data->istreamSink,
+                                                  data->type == Type::LZ4_CHECKED),
             entryName);
     } break;
     case Type::ZIP_DEFAULT:
