@@ -10,6 +10,8 @@
 
 #include "tuneshard.h"
 
+#include "crc32.h"
+
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -46,48 +48,15 @@ namespace {
         uint32_t crc32;
     };
 
-    class Crc32
+    template <typename UInt>
+    void addLittleEndian(Crc32 &crc, UInt value)
     {
-    public:
-        void addByte(uint8_t byte) { state = (state >> 8) ^ table()[(state ^ byte) & 0xffU]; }
-
-        void addBytes(const void *data, size_t size)
-        {
-            const uint8_t *bytes = static_cast<const uint8_t *>(data);
-            for (size_t i = 0; i < size; i++)
-                addByte(bytes[i]);
+        static_assert(std::is_unsigned<UInt>::value, "CRC input must be unsigned");
+        for (size_t i = 0; i < sizeof(UInt); i++) {
+            crc.byte(static_cast<uint8_t>(value));
+            value >>= 8;
         }
-
-        template <typename UInt>
-        void addLittleEndian(UInt value)
-        {
-            static_assert(std::is_unsigned<UInt>::value, "CRC input must be unsigned");
-            for (size_t i = 0; i < sizeof(UInt); i++) {
-                addByte(static_cast<uint8_t>(value));
-                value >>= 8;
-            }
-        }
-
-        uint32_t value() const { return state ^ 0xffffffffU; }
-
-    private:
-        static const std::array<uint32_t, 256> &table()
-        {
-            static const std::array<uint32_t, 256> values = [] {
-                std::array<uint32_t, 256> result {};
-                for (uint32_t i = 0; i < result.size(); i++) {
-                    uint32_t value = i;
-                    for (int bit = 0; bit < 8; bit++)
-                        value = (value >> 1) ^ (0xedb88320U & (0U - (value & 1U)));
-                    result[i] = value;
-                }
-                return result;
-            }();
-            return values;
-        }
-
-        uint32_t state = 0xffffffffU;
-    };
+    }
 
     uint64_t checkedByteSize(size_t count, size_t elementSize, const char *section)
     {
@@ -219,7 +188,7 @@ namespace {
                 refill();
             uint8_t value = static_cast<uint8_t>(buffer[bufferPosition++]);
             if (verifyChecksum)
-                crc.addByte(value);
+                crc.byte(value);
             bytesRead++;
             return value;
         }
@@ -292,43 +261,43 @@ namespace {
             checkedByteSize(corpus.boardSizes().size(), 1, "board size");
         metadata[BoardSizes].crc32 = sectionCrc([&](Crc32 &crc) {
             for (uint8_t value : corpus.boardSizes())
-                crc.addByte(value);
+                crc.byte(value);
         });
         metadata[Results].byteSize = checkedByteSize(corpus.results().size(), 1, "result");
         metadata[Results].crc32    = sectionCrc([&](Crc32 &crc) {
             for (uint8_t value : corpus.results())
-                crc.addByte(value);
+                crc.byte(value);
         });
         metadata[StaticEvals].byteSize =
             checkedByteSize(corpus.staticEvals().size(), 2, "static eval");
         metadata[StaticEvals].crc32 = sectionCrc([&](Crc32 &crc) {
             for (int16_t value : corpus.staticEvals())
-                crc.addLittleEndian(static_cast<uint16_t>(value));
+                addLittleEndian(crc, static_cast<uint16_t>(value));
         });
         metadata[BestCandidates].byteSize =
             checkedByteSize(corpus.bestCandidates().size(), 2, "best candidate");
         metadata[BestCandidates].crc32 = sectionCrc([&](Crc32 &crc) {
             for (uint16_t value : corpus.bestCandidates())
-                crc.addLittleEndian(value);
+                addLittleEndian(crc, value);
         });
         metadata[EvalOffsets].byteSize =
             checkedByteSize(corpus.evalOffsets().size(), 4, "value offset");
         metadata[EvalOffsets].crc32  = sectionCrc([&](Crc32 &crc) {
             for (uint32_t value : corpus.evalOffsets())
-                crc.addLittleEndian(value);
+                addLittleEndian(crc, value);
         });
         metadata[EvalTerms].byteSize = checkedByteSize(corpus.evalTerms().size(), 4, "value term");
         metadata[EvalTerms].crc32    = sectionCrc([&](Crc32 &crc) {
             for (const TuneCoeff &term : corpus.evalTerms()) {
-                crc.addLittleEndian(static_cast<uint16_t>(term.coeff));
-                crc.addLittleEndian(term.index);
+                addLittleEndian(crc, static_cast<uint16_t>(term.coeff));
+                addLittleEndian(crc, term.index);
             }
         });
         metadata[PolicyOffsets].byteSize =
             checkedByteSize(corpus.policyOffsets().size(), 4, "policy offset");
         metadata[PolicyOffsets].crc32       = sectionCrc([&](Crc32 &crc) {
             for (uint32_t value : corpus.policyOffsets())
-                crc.addLittleEndian(value);
+                addLittleEndian(crc, value);
         });
         metadata[PolicyCandidates].byteSize = checkedByteSize(corpus.policyCandidates().size(),
                                                               sizeof(PolicyCandidate),
@@ -336,20 +305,20 @@ namespace {
         metadata[PolicyCandidates].crc32    = sectionCrc([&](Crc32 &crc) {
             for (const PolicyCandidate &candidate : corpus.policyCandidates())
                 for (ParameterId index : candidate.indices)
-                    crc.addLittleEndian(index);
+                    addLittleEndian(crc, index);
         });
         metadata[PolicyTargetOffsets].byteSize =
             checkedByteSize(corpus.policyTargetOffsets().size(), 4, "policy target offset");
         metadata[PolicyTargetOffsets].crc32 = sectionCrc([&](Crc32 &crc) {
             for (uint32_t value : corpus.policyTargetOffsets())
-                crc.addLittleEndian(value);
+                addLittleEndian(crc, value);
         });
         metadata[PolicyTargets].byteSize =
             checkedByteSize(corpus.policyTargets().size(), 4, "policy target");
         metadata[PolicyTargets].crc32 = sectionCrc([&](Crc32 &crc) {
             for (const PolicyTargetTerm &target : corpus.policyTargets()) {
-                crc.addLittleEndian(target.candidate);
-                crc.addLittleEndian(target.weight);
+                addLittleEndian(crc, target.candidate);
+                addLittleEndian(crc, target.weight);
             }
         });
         return metadata;
