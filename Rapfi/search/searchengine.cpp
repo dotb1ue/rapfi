@@ -110,13 +110,18 @@ void generateRootMoves(SearchThread &th)
         Opening::filterSymmetryMoves(*th.board, rootMoveList);
 
         if (rootMoveList.size() < th.rootMoves.size()) {
-            // Remove root moves that are not in the filtered list
-            auto pred = [&rootMoveList](const Search::RootMove &rm) -> bool {
-                return std::find(rootMoveList.begin(), rootMoveList.end(), rm.pv[0])
-                       == rootMoveList.end();
-            };
-            th.rootMoves.erase(std::remove_if(th.rootMoves.begin(), th.rootMoves.end(), pred),
-                               th.rootMoves.end());
+            // Symmetry filtering keeps a stable subsequence, including surviving duplicates.
+            auto kept = th.rootMoves.begin();
+            auto next = kept;
+            for (Pos move : rootMoveList) {
+                next = std::find(next, th.rootMoves.end(), move);
+                assert(next != th.rootMoves.end());
+                if (kept != next)
+                    *kept = std::move(*next);
+                ++kept;
+                ++next;
+            }
+            th.rootMoves.erase(kept, th.rootMoves.end());
         }
     }
 }

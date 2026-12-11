@@ -51,7 +51,8 @@ void expandCandidateHalfBoard(Board &board);
 /// Check if the board is symmetry under the given transform.
 bool isBoardSymmetry(const Board &board, TransformType symTrans);
 
-/// Remove redundant symmetry moves from move list.
+/// Remove redundant symmetry moves from the move list, preserving the order and
+/// multiplicity of surviving coordinates.
 void filterSymmetryMoves(const Board &board, std::vector<Pos> &moveList);
 
 /// OpeningGenConfig struct contains information on how to generate a opening.
