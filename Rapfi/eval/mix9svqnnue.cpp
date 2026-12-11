@@ -194,13 +194,18 @@ struct Mix9svqWeightLoader : WeightLoader<mix9svq::Weight>
     {
         for (int bucketIdx = 0; bucketIdx < NumHeadBucket; bucketIdx++) {
             auto &b = w.buckets[bucketIdx];
+            simd::preprocessCreluInputCols<PolicyDim * 2, FeatureDim>(b.policy_pwconv_layer_l1.weight);
             simd::preprocessLinear<PolicyDim * 2, FeatureDim>(b.policy_pwconv_layer_l1.weight);
+            simd::preprocessCreluInputCols<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2>(
+                b.policy_pwconv_layer_l2.weight);
             simd::preprocessDynamicWeightLinear<PolicyPWConvDim,
                                                 PolicyDim,
                                                 int16_t,
                                                 PolicyDim * 2,
                                                 0>(b.policy_pwconv_layer_l2.weight,
                                                    b.policy_pwconv_layer_l2.bias);
+            simd::preprocessDynamicPack32<PolicyPWConvDim * PolicyDim, PolicyDim * 2>(
+                b.policy_pwconv_layer_l2.weight, b.policy_pwconv_layer_l2.bias);
             simd::preprocessLinear<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2>(
                 b.policy_pwconv_layer_l2.weight);
             preprocess(b.value_corner);
@@ -738,7 +743,7 @@ void Accumulator::evaluatePolicy(const Weight &w, PolicyBuffer &policyBuffer)
     const auto &bucket   = w.buckets[getBucketIndex()];
 
     alignas(Alignment) int8_t layer0[FeatureDim];
-    simd::crelu<FeatureDim, 256, true>(layer0, valueSum.global.data());
+    simd::crelu<FeatureDim, 256, true, Alignment, IT, true>(layer0, valueSum.global.data());
 
     // policy pwconv weight layer
     alignas(Alignment) int32_t layer1i32[PolicyDim * 2];
@@ -747,7 +752,7 @@ void Accumulator::evaluatePolicy(const Weight &w, PolicyBuffer &policyBuffer)
                                             layer0,
                                             bucket.policy_pwconv_layer_l1.weight,
                                             bucket.policy_pwconv_layer_l1.bias);
-    simd::crelu<PolicyDim * 2, 128>(layer1, layer1i32);
+    simd::crelu<PolicyDim * 2, 128, false, Alignment, IT, true>(layer1, layer1i32);
 
     alignas(Alignment) int32_t layer2i32[PolicyPWConvDim * PolicyDim + PolicyPWConvDim];
     alignas(Alignment) int16_t pwconvWeighti16[PolicyPWConvDim * PolicyDim];
@@ -757,7 +762,7 @@ void Accumulator::evaluatePolicy(const Weight &w, PolicyBuffer &policyBuffer)
         layer1,
         bucket.policy_pwconv_layer_l2.weight,
         bucket.policy_pwconv_layer_l2.bias);
-    simd::crelu<PolicyPWConvDim * PolicyDim, 1, true>(pwconvWeighti16, layer2i32);
+    simd::crelu<PolicyPWConvDim * PolicyDim, 1, true, Alignment, IT, true>(pwconvWeighti16, layer2i32);
     // To get pwconv bias, we need to scale the output of layer2 by 128
     {
         typedef Batch<PolicyPWConvDim, int32_t> B;

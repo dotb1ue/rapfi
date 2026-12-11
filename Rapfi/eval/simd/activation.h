@@ -101,7 +101,8 @@ template <int             Size,
           int             Divisor,
           bool            NoReLU    = false,
           int             Alignment = NativeAlignment,
-          InstructionType Inst      = NativeInstType>
+          InstructionType Inst      = NativeInstType,
+          bool            NoPermute = false>
 FORCE_INLINE int8_t *crelu(int8_t output[Size], const int32_t input[Size])
 {
     static_assert(isAlignSizeOK(Alignment));
@@ -137,12 +138,12 @@ FORCE_INLINE int8_t *crelu(int8_t output[Size], const int32_t input[Size])
             result = I8Op::max(result, zero);
 
         // Permute values in different lanes if required.
-        if constexpr (Inst == AVX2) {
+        if constexpr (!NoPermute && Inst == AVX2) {
             const auto control = simde_mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
             result             = simde_mm256_permutevar8x32_epi32(result, control);
         }
 #ifdef USE_AVX512
-        else if constexpr (Inst == AVX512) {
+        else if constexpr (!NoPermute && Inst == AVX512) {
             const auto control =
                 _mm512_set_epi32(15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0);
             result = _mm512_permutexvar_epi32(control, result);
@@ -161,7 +162,8 @@ template <int             Size,
           int             Divisor,
           bool            NoReLU    = false,
           int             Alignment = NativeAlignment,
-          InstructionType Inst      = NativeInstType>
+          InstructionType Inst      = NativeInstType,
+          bool            NoPermute = false>
 FORCE_INLINE int16_t *crelu(int16_t output[Size], const int32_t input[Size])
 {
     static_assert(isAlignSizeOK(Alignment));
@@ -192,12 +194,12 @@ FORCE_INLINE int16_t *crelu(int16_t output[Size], const int32_t input[Size])
             result = I16Op::max(result, zero);
 
         // Permute values in different lanes if required.
-        if constexpr (Inst == AVX2) {
+        if constexpr (!NoPermute && Inst == AVX2) {
             const auto control = SIMDE_MM_SHUFFLE(3, 1, 2, 0);
             result             = simde_mm256_permute4x64_epi64(result, control);
         }
 #ifdef USE_AVX512
-        else if constexpr (Inst == AVX512) {
+        else if constexpr (!NoPermute && Inst == AVX512) {
             const auto control = _mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0);
             result             = _mm512_permutexvar_epi64(control, result);
         }
