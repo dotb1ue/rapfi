@@ -76,11 +76,7 @@ EvaluatorMakerFunc wrapEvaluatorMaker(EvaluatorWeightsConfig cfg,
                 }
 
                 try {
-                    return maker(boardSize,
-                                 rule,
-                                 numaId,
-                                 weightPath,
-                                 std::make_pair(blackWeightPath, whiteWeightPath));
+                    return maker(boardSize, rule, numaId, blackWeightPath, whiteWeightPath);
                 }
                 catch (const UnsupportedRuleError &e) {
                 }
@@ -113,20 +109,22 @@ EvaluatorMakerFunc wrapEvaluatorMaker(EvaluatorWeightsConfig cfg,
 
 EvaluatorMakerFunc makeEvaluatorMaker(EvaluatorWeightsConfig cfg, PathResolver resolvePath)
 {
-    if (cfg.type == "mix9svq") {
+    if (cfg.type == "mix9s") {
+        return wrapEvaluatorMaker(std::move(cfg),
+                                  std::move(resolvePath),
+                                  mix9svq::makeDenseEvaluator,
+                                  true);
+    }
+    else if (cfg.type == "mix9svq") {
         return wrapEvaluatorMaker(
             std::move(cfg),
             std::move(resolvePath),
-            [](int boardSize,
-               Rule rule,
+            [](int              boardSize,
+               Rule             rule,
                Numa::NumaNodeId numaId,
-               const path &weightPath,
-               std::pair<path, path> blackAndWhiteWeightPath) {
-                return std::make_unique<mix9svq::Evaluator>(boardSize,
-                                                            rule,
-                                                            numaId,
-                                                            blackAndWhiteWeightPath.first,
-                                                            blackAndWhiteWeightPath.second);
+               const path      &black,
+               const path      &white) {
+                return std::make_unique<mix9svq::Evaluator>(boardSize, rule, numaId, black, white);
             },
             true);
     }
@@ -134,16 +132,12 @@ EvaluatorMakerFunc makeEvaluatorMaker(EvaluatorWeightsConfig cfg, PathResolver r
         return wrapEvaluatorMaker(
             std::move(cfg),
             std::move(resolvePath),
-            [](int boardSize,
-               Rule rule,
-               Numa::NumaNodeId numaId,
-               const path &weightPath,
-               std::pair<path, path> blackAndWhiteWeightPath) {
-                return std::make_unique<mix10::Evaluator>(boardSize,
-                                                          rule,
-                                                          numaId,
-                                                          blackAndWhiteWeightPath.first,
-                                                          blackAndWhiteWeightPath.second);
+            [](int              boardSize,
+                 Rule             rule,
+                 Numa::NumaNodeId numaId,
+                 const path      &black,
+                 const path      &white) {
+                return std::make_unique<mix10::Evaluator>(boardSize, rule, numaId, black, white);
             },
             true);
     }
@@ -153,11 +147,11 @@ EvaluatorMakerFunc makeEvaluatorMaker(EvaluatorWeightsConfig cfg, PathResolver r
         return wrapEvaluatorMaker(
             std::move(cfg),
             std::move(resolvePath),
-            [deviceName](int boardSize,
+            [deviceName](int  boardSize,
                          Rule rule,
-                         Numa::NumaNodeId numaId,
+                         Numa::NumaNodeId,
                          const path &weightPath,
-                         std::pair<path, path>) {
+                         const path &) {
                 return std::make_unique<onnx::OnnxEvaluator>(boardSize,
                                                              rule,
                                                              weightPath,
