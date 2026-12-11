@@ -22,6 +22,8 @@
 #include "../game/board.h"
 #include "weightloader.h"
 
+#include <algorithm>
+#include <initializer_list>
 #include <onnxruntime_cxx_api.h>
 
 namespace Evaluation::onnx {
@@ -91,6 +93,7 @@ enum OnnxModelIOVersion : uint16_t {
     RAPFI_MODEL_V1 = 1,
     RAPFI_MODEL_V2 = 2,  // Logical board size input.
     RAPFI_MODEL_V3 = 3,  // Canonical training rule index input.
+    RAPFI_MODEL_V4 = 4,  // Current pattern4 and pattern-code planes.
     VERSION_END,
 };
 
@@ -146,6 +149,7 @@ public:
                                      + std::to_string(modelVersion));
 
         allocator = Ort::AllocatorWithDefaultOptions {};
+        validateIO(args.boardSize);
     }
 
     bool supportRule(Rule rule) const
@@ -165,6 +169,60 @@ public:
 
     OnnxModelIOVersion getIOVersion() const { return modelIOVersion; }
 
+    void validateIO(int side) const
+    {
+        auto check = [](const std::string             &name,
+                        const Ort::TypeInfo           &info,
+                        ONNXTensorElementDataType      type,
+                        std::initializer_list<int64_t> expected) {
+            if (info.GetONNXType() != ONNX_TYPE_TENSOR)
+                throw std::runtime_error("expected a tensor for ONNX port " + name);
+            auto tensor = info.GetTensorTypeAndShapeInfo();
+            auto shape  = tensor.GetShape();
+            if (tensor.GetElementType() != type || shape.size() != expected.size()
+                || !std::equal(shape.begin(), shape.end(), expected.begin(),
+                               [](int64_t graph, int64_t actual) {
+                                   return graph < 0 || graph == actual;
+                               }))
+                throw std::runtime_error("incompatible type or shape for ONNX port " + name);
+        };
+
+        // Exporters may prune unused inputs. Every remaining port must accept
+        // the batch-one view that this evaluator will bind for the requested board.
+        for (size_t i = 0; i < session.GetInputCount(); ++i) {
+            std::string name = session.GetInputNameAllocated(i, allocator).get();
+            auto        info = session.GetInputTypeInfo(i);
+            if (name == "board_input")
+                check(name, info, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {1, 2, side, side});
+            else if (name == "global_input")
+                check(name, info, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 1});
+            else if (name == "board_size" && modelIOVersion == RAPFI_MODEL_V2)
+                check(name, info, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {1, 2});
+            else if (name == "rule_index" && modelIOVersion == RAPFI_MODEL_V3)
+                check(name, info, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {1, 1});
+            else if (name == "pattern_input" && modelIOVersion == RAPFI_MODEL_V4)
+                check(name, info, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {1, 4, side, side});
+            else
+                throw std::runtime_error("unknown input for this ONNX I/O version: " + name);
+        }
+        bool hasValue = false, hasPolicy = false;
+        for (size_t i = 0; i < session.GetOutputCount(); ++i) {
+            std::string name = session.GetOutputNameAllocated(i, allocator).get();
+            if (name == "value") {
+                check(name, session.GetOutputTypeInfo(i), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                      {1, 3});
+                hasValue = true;
+            }
+            else if (name == "policy") {
+                check(name, session.GetOutputTypeInfo(i), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                      {1, side, side});
+                hasPolicy = true;
+            }
+        }
+        if (!hasValue || !hasPolicy)
+            throw std::runtime_error("Rapfi ONNX model requires value and policy outputs");
+    }
+
     std::vector<std::string> getInputNames() const
     {
         std::vector<std::string> inputNames;
@@ -174,17 +232,6 @@ public:
             inputNames.emplace_back(inputName.get());
         }
         return inputNames;
-    }
-
-    std::vector<std::string> getOutputNames() const
-    {
-        std::vector<std::string> outputNames;
-        size_t                   numOutputs = session.GetOutputCount();
-        for (size_t i = 0; i < numOutputs; i++) {
-            auto outputName = session.GetOutputNameAllocated(i, allocator);
-            outputNames.emplace_back(outputName.get());
-        }
-        return outputNames;
     }
 
     void run(const std::vector<const char *> &inputNames,
@@ -340,42 +387,26 @@ public:
                     memoryInfo, &ruleIndex, 1, ruleShape, arraySize(ruleShape)));
                 inputNames.push_back("rule_index");
             }
+            else if (name == "pattern_input" && model.getIOVersion() == RAPFI_MODEL_V4) {
+                const int64_t shape[] = {BatchSize, 4, boardHeight, boardWidth};
+                patternInput.resize(4 * boardHeight * boardWidth);
+                inputTensors.push_back(Ort::Value::CreateTensor<int32_t>(
+                    memoryInfo, patternInput.data(), patternInput.size(), shape, arraySize(shape)));
+                inputNames.push_back("pattern_input");
+            }
             else {
                 throw std::runtime_error("unknown input name for this Rapfi ONNX I/O version: " + name);
             }
         }
 
         outputTensors.clear();
-        outputNames.clear();
-        std::vector<std::string> modelOutputNames = model.getOutputNames();
-        if (contains(modelOutputNames, "value")) {
-            const int64_t valueOutputShape[] = {BatchSize, 3};
-
-            outputTensors.push_back(Ort::Value::CreateTensor<float>(memoryInfo,
-                                                                    valueOutput.data(),
-                                                                    valueOutput.size(),
-                                                                    valueOutputShape,
-                                                                    arraySize(valueOutputShape)));
-            outputNames.push_back("value");
-        }
-        else {
-            throw std::runtime_error("no 'value' output in Rapfi ONNX model");
-        }
-        if (contains(modelOutputNames, "policy")) {
-            const int64_t policyOutputShape[] = {BatchSize,
-                                                 (int64_t)boardHeight,
-                                                 (int64_t)boardWidth};
-
-            outputTensors.push_back(Ort::Value::CreateTensor<float>(memoryInfo,
-                                                                    policyOutput.data(),
-                                                                    policyOutput.size(),
-                                                                    policyOutputShape,
-                                                                    arraySize(policyOutputShape)));
-            outputNames.push_back("policy");
-        }
-        else {
-            throw std::runtime_error("no 'policy' output in Rapfi ONNX model");
-        }
+        outputNames = {"value", "policy"};
+        const int64_t valueShape[]  = {BatchSize, 3};
+        const int64_t policyShape[] = {BatchSize, boardHeight, boardWidth};
+        outputTensors.push_back(Ort::Value::CreateTensor<float>(
+            memoryInfo, valueOutput.data(), valueOutput.size(), valueShape, arraySize(valueShape)));
+        outputTensors.push_back(Ort::Value::CreateTensor<float>(
+            memoryInfo, policyOutput.data(), policyOutput.size(), policyShape, arraySize(policyShape)));
     }
 
     void clear(OnnxModel &model) override
@@ -407,18 +438,18 @@ public:
         outputDirty = true;
     }
 
-    ValueType evaluateValue(OnnxModel &model) override
+    ValueType evaluateValue(OnnxModel &model, const Board &board) override
     {
         if (outputDirty)
-            runInference(model);
+            runInference(model, board);
 
         return ValueType(valueOutput[0], valueOutput[1], valueOutput[2], true);
     }
 
-    void evaluatePolicy(OnnxModel &model, PolicyBuffer &policyBuffer) override
+    void evaluatePolicy(OnnxModel &model, const Board &board, PolicyBuffer &policyBuffer) override
     {
         if (outputDirty)
-            runInference(model);
+            runInference(model, board);
 
         // Copy policy output to policy buffer
         for (int i = 0; i < boardHeight * boardWidth; i++)
@@ -428,8 +459,21 @@ public:
 private:
     static constexpr int64_t     BatchSize     = 1;
 
-    void runInference(OnnxModel &model)
+    void runInference(OnnxModel &model, const Board &board)
     {
+        if (!patternInput.empty()) {
+            static_assert(PATTERN_NB == 16 && PATTERN4_NB == 14);
+            const int cells = boardHeight * boardWidth;
+            FOR_EVERY_POSITION(&board, pos)
+            {
+                const int  i = pos.y() * boardWidth + pos.x();
+                const auto codes = board.pcodePair(pos);
+                patternInput[i]             = board.pattern4(pos, sideToMove);
+                patternInput[cells + i]     = board.pattern4(pos, ~sideToMove);
+                patternInput[2 * cells + i] = sideToMove == BLACK ? codes.first : codes.second;
+                patternInput[3 * cells + i] = sideToMove == BLACK ? codes.second : codes.first;
+            }
+        }
         model.run(inputNames, inputTensors, outputNames, outputTensors);
         outputDirty = false;
     }
@@ -439,10 +483,11 @@ private:
     int64_t             logicalSize[2];
     int64_t             ruleIndex;
     bool                outputDirty;
-    std::vector<int8_t> boardInput;
-    std::vector<float>  globalInput;
-    std::vector<float>  valueOutput;
-    std::vector<float>  policyOutput;
+    std::vector<int8_t>  boardInput;
+    std::vector<float>   globalInput;
+    std::vector<int32_t> patternInput;
+    std::vector<float>   valueOutput;
+    std::vector<float>   policyOutput;
 
     std::vector<Ort::Value>   inputTensors;
     std::vector<const char *> inputNames;
@@ -492,7 +537,8 @@ makeOnnxAccumulator(OnnxModel &model, int boardSize, Rule rule, Color side)
     switch (model.getIOVersion()) {
     case RAPFI_MODEL_V1:
     case RAPFI_MODEL_V2:
-    case RAPFI_MODEL_V3: ptr = std::make_unique<OnnxRapfiModel>(boardSize, rule, side); break;
+    case RAPFI_MODEL_V3:
+    case RAPFI_MODEL_V4: ptr = std::make_unique<OnnxRapfiModel>(boardSize, rule, side); break;
     default:
         throw std::runtime_error("unsupported onnx model IO version "
                                  + std::to_string(model.getIOVersion()));
@@ -562,13 +608,13 @@ void OnnxEvaluator::afterUndo(const Board &board, Pos pos)
 ValueType OnnxEvaluator::evaluateValue(const Board &board, AccLevel level)
 {
     Color self = board.sideToMove();
-    return accumulator[self]->evaluateValue(*model);
+    return accumulator[self]->evaluateValue(*model, board);
 }
 
 void OnnxEvaluator::evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level)
 {
     Color self = board.sideToMove();
-    accumulator[self]->evaluatePolicy(*model, policyBuffer);
+    accumulator[self]->evaluatePolicy(*model, board, policyBuffer);
 }
 
 }  // namespace Evaluation::onnx
