@@ -456,8 +456,27 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
     // Update shape table and record changes
     const int boardSizeSub1 = this->boardSize - 1;
     int       newMapIdx     = maps.start.inner;
+    constexpr bool FuseCenter =
+        FeatureDim == F96D32V64::Features && ConvDim == F96D32V64::ConvChannels;
+    int            oldCenter, newCenter;
+    const int16_t *oldCenterRows[4], *newCenterRows[4];
+    if constexpr (FuseCenter) {
+        const int center   = y * this->boardSize + x;
+        oldCenter          = maps.inner[center];
+        maps.inner[center] = newCenter = newMapIdx++;
+        for (int dir = 0; dir < 4; ++dir) {
+            const auto oldShape = this->indexTable[oldCenter][dir];
+            const auto newShape = oldShape + dPower3 * Power3[5];
+            assert(newShape < ShapeNum);
+            this->indexTable[newCenter][dir] = newShape;
+            oldCenterRows[dir]               = w.mapping.row(dir / 2, oldShape);
+            newCenterRows[dir]               = w.mapping.row(dir / 2, newShape);
+        }
+    }
     for (int dir = 0; dir < 4; dir++) {
         for (int dist = -5; dist <= 5; dist++) {
+            if (FuseCenter && dist == 0)
+                continue;
             int xi = x + dist * DX[dir];
             int yi = y + dist * DY[dir];
 
@@ -485,8 +504,7 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
     GroupDelta vSumGroup {};
 
     // Incremental update feature sum
-    for (int i = 0; i < changeCount; i++) {
-        const OnePointChange &c = changeTable[i];
+    for (int i = FuseCenter ? -1 : 0; i < changeCount; i++) {
         if (i + 1 < changeCount) {
             const OnePointChange &cnext = changeTable[i + 1];
             multiPrefetch<FeatureDim * sizeof(int16_t)>(
@@ -496,22 +514,41 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
         }
 
         // Update mapSum
-        const int16_t *oldRow = w.mapping.row(c.mappingIdx, c.oldShape);
-        const int16_t *newRow = w.mapping.row(c.mappingIdx, c.newShape);
-        I16Op::R       oldFeats[FeatB::NumBatch];
-        I16Op::R       newFeats[FeatB::NumBatch];
-        for (int b = 0; b < FeatB::NumBatch; b++) {
-            auto newMapFeat = I16LS::load(newRow + b * FeatB::RegWidth);
-            auto oldMapFeat = I16LS::load(oldRow + b * FeatB::RegWidth);
-            oldFeats[b]     = I16LS::load(this->mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
-            newFeats[b]     = I16Op::sub(oldFeats[b], oldMapFeat);
-            newFeats[b]     = I16Op::add(newFeats[b], newMapFeat);
-            I16LS::store(this->mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
+        I16Op::R oldFeats[FeatB::NumBatch], newFeats[FeatB::NumBatch];
+        int      xi = x, yi = y;
+        if (FuseCenter && i < 0) {
+            // At the center the four successive scatter deltas telescope at each tap.
+            for (int b = 0; b < FeatB::NumBatch; ++b) {
+                const int offset = b * FeatB::RegWidth;
+                oldFeats[b]      = I16LS::load(this->mapSum[oldCenter].data() + offset);
+                auto sum         = oldFeats[b];
+                for (int dir = 0; dir < 4; ++dir) {
+                    sum = I16Op::sub(sum, I16LS::load(oldCenterRows[dir] + offset));
+                    sum = I16Op::add(sum, I16LS::load(newCenterRows[dir] + offset));
+                }
+                newFeats[b] = sum;
+                I16LS::store(this->mapSum[newCenter].data() + offset, sum);
+            }
+        }
+        else {
+            const auto &c      = changeTable[i];
+            const auto *oldRow = w.mapping.row(c.mappingIdx, c.oldShape);
+            const auto *newRow = w.mapping.row(c.mappingIdx, c.newShape);
+            xi                 = c.x;
+            yi                 = c.y;
+            for (int b = 0; b < FeatB::NumBatch; ++b) {
+                const int offset = b * FeatB::RegWidth;
+                oldFeats[b]      = I16LS::load(this->mapSum[c.oldMapIdx].data() + offset);
+                newFeats[b]      = I16Op::sub(oldFeats[b], I16LS::load(oldRow + offset));
+                newFeats[b]      = I16Op::add(newFeats[b], I16LS::load(newRow + offset));
+                I16LS::store(this->mapSum[c.newMapIdx].data() + offset, newFeats[b]);
+            }
+        }
+        for (int b = 0; b < FeatB::NumBatch; ++b) {
             oldFeats[b] = I16Op::max(oldFeats[b], I16Op::setzero());
             newFeats[b] = I16Op::max(newFeats[b], I16Op::setzero());
         }
 
-        const int xi = c.x, yi = c.y;
         // Update mapConv
         for (int b = 0; b < ConvB::NumBatch; b++) {
             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
