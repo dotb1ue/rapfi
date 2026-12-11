@@ -43,9 +43,9 @@ public:
     /// Undo a move on the board at coord (x, y) which was placed with piece color.
     virtual void undo(OnnxModel &model, Color color, int x, int y) = 0;
     /// Calculate value of current network state.
-    virtual ValueType evaluateValue(OnnxModel &model) = 0;
+    virtual ValueType evaluateValue(OnnxModel &model, const Board &board) = 0;
     /// Calculate policy value of current network state.
-    virtual void evaluatePolicy(OnnxModel &model, PolicyBuffer &policyBuffer) = 0;
+    virtual void evaluatePolicy(OnnxModel &model, const Board &board, PolicyBuffer &policyBuffer) = 0;
 };
 
 class OnnxEvaluator : public Evaluator
