@@ -10,6 +10,8 @@
 
 #include "policytrace.h"
 
+#include "crc32.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -33,37 +35,6 @@ namespace {
                                          + MAX_MOVES * (2 * sizeof(uint16_t) + CandidateBytes)
                                          + sizeof(uint32_t);
     constexpr uint16_t MissingOrdinal = std::numeric_limits<uint16_t>::max();
-
-    class Crc32
-    {
-    public:
-        void add(const void *data, size_t size)
-        {
-            const auto *bytes = static_cast<const uint8_t *>(data);
-            for (size_t i = 0; i < size; i++)
-                state = (state >> 8) ^ table()[(state ^ bytes[i]) & 0xffU];
-        }
-
-        uint32_t value() const { return state ^ 0xffffffffU; }
-
-    private:
-        static const std::array<uint32_t, 256> &table()
-        {
-            static const std::array<uint32_t, 256> values = [] {
-                std::array<uint32_t, 256> result {};
-                for (uint32_t i = 0; i < result.size(); i++) {
-                    uint32_t value = i;
-                    for (int bit = 0; bit < 8; bit++)
-                        value = (value >> 1) ^ (0xedb88320U & (0U - (value & 1U)));
-                    result[i] = value;
-                }
-                return result;
-            }();
-            return values;
-        }
-
-        uint32_t state = 0xffffffffU;
-    };
 
     template <typename UInt>
     void appendUnsigned(std::vector<uint8_t> &bytes, UInt value)
@@ -366,7 +337,7 @@ namespace {
             throw std::logic_error("policy trace frame size mismatch");
 
         Crc32 crc;
-        crc.add(frame.data(), frame.size());
+        crc.addBytes(frame.data(), frame.size());
         appendUnsigned(frame, crc.value());
         return frame;
     }
@@ -378,7 +349,7 @@ namespace {
             throw std::runtime_error("invalid policy trace frame size");
 
         Crc32 crc;
-        crc.add(frame.data(), frame.size() - sizeof(uint32_t));
+        crc.addBytes(frame.data(), frame.size() - sizeof(uint32_t));
         const uint8_t *storedCursor = frame.data() + frame.size() - sizeof(uint32_t);
         const uint8_t *storedEnd    = frame.data() + frame.size();
         if (crc.value() != takeUnsigned<uint32_t>(storedCursor, storedEnd))

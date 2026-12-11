@@ -287,6 +287,7 @@ set(HEADERS
     game/scopedmove.h
     game/wincheck.h
 
+    tuning/crc32.h
     tuning/dataentry.h
     tuning/dataformat.h
     tuning/dataset.h
