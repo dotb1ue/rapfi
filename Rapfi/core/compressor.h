@@ -33,10 +33,11 @@ public:
         NO_COMPRESS,  ///< Pass-through; the sub-stream is the sink/source unchanged.
         LZ4_DEFAULT,  ///< Single-entry LZ4 frame.
         ZIP_DEFAULT,  ///< Multi-entry ZIP archive (requires command modules to be enabled).
+        LZ4_CHECKED,  ///< LZ4_DEFAULT with input EOF required to fall on a frame boundary.
     };
 
     /// Wrap an output byte stream for compressed writing.
-    /// @param lz4CompressionLevel LZ4 frame compression level (LZ4_DEFAULT only).
+    /// @param lz4CompressionLevel Frame compression level for LZ4_DEFAULT and LZ4_CHECKED.
     ///     Levels below LZ4HC_CLEVEL_MIN (3) select the fast compressor; the default 3 is
     ///     the lowest LZ4HC level, trading compression time for smaller output.
     Compressor(std::ostream &ostream, Type type, int lz4CompressionLevel = 3);

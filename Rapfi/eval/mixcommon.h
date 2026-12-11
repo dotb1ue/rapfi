@@ -187,7 +187,8 @@ struct MixAccumulatorState
         int nInnerChanges = MaxInnerChanges[boardSize];
         int nOuterChanges = MaxOuterChanges[boardSize];
 
-        valueSumTable          = MemAlloc::alignedArrayAlloc<ValueSumT, Alignment>(nCells + 1);
+        constexpr size_t ValueSumAlignment = std::max<size_t>(Alignment, alignof(ValueSumT));
+        valueSumTable = MemAlloc::alignedArrayAlloc<ValueSumT, ValueSumAlignment>(nCells + 1);
         versionChangeNumTable  = new ChangeNum[nCells + 1];
         versionInnerIndexTable = new uint16_t[(nCells + 1) * nCells];
         versionOuterIndexTable = new uint16_t[(nCells + 2) * outerBoardSize * outerBoardSize];
@@ -701,11 +702,26 @@ inline void applyMoveCache(Color                   side,
 // -------------------------------------------------
 // Weight-loading scaffolding shared by the mix evaluator constructors.
 
-/// Load the black/white weight pair of a mix-family evaluator through its weight
-/// registry, using a fresh LZ4 `Loader`. Installs the standard header validator
-/// (arch-hash, rule and board-size checks, plus one load message per file when
-/// messages are enabled) and prints the total load time afterwards. Throws on any
-/// failure; on success `weight[BLACK]` / `weight[WHITE]` hold registry-owned pointers.
+/// Read only the standard header prefix for architecture dispatch. The selected
+/// typed loader validates the full header, rule, board size and payload for each color.
+inline uint32_t readMixArchHash(const std::filesystem::path &path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (input) {
+        Compressor compressor(input, detectWeightCompression(input));
+        auto      *stream = compressor.openInputStream();
+        uint32_t   prefix[2];
+        if (stream && stream->read(reinterpret_cast<char *>(prefix), sizeof(prefix))
+            && prefix[0] == StandardHeader::Magic)
+            return prefix[1];
+    }
+    throw IncompatibleWeightFileError("failed to read nnue weight header from "
+                                      + pathToConsoleString(path));
+}
+
+/// Load both colors through the typed registry. Each file can be raw or LZ4 and
+/// must match the architecture hash, rule and board size. The references release
+/// their acquisitions even if construction fails while loading the second color.
 template <typename Loader, typename Registry>
 void loadWeightPair(Registry &registry,
                     WeightReference<typename Registry::WeightType> (&weight)[SIDE_NB],
@@ -720,7 +736,7 @@ void loadWeightPair(Registry &registry,
     if (boardSize > MAX_BOARD_SIZE)
         throw UnsupportedBoardSizeError(boardSize);
 
-    Loader loader(Compressor::Type::LZ4_DEFAULT);
+    Loader loader;
     Time   startTime     = now();
     bool   printLoadInfo = false;
     loader.setHeaderValidator([&, archName, archHash](StandardHeader header, auto &args) -> bool {
