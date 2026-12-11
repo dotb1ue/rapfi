@@ -109,10 +109,12 @@ void PolicyBuffer::applySoftmax(PolicyType temp)
     }
 
     // Divide sum policy to normalize
+    if (sumPolicy == 0)
+        return;
     PolicyType invSumPolicy = 1 / sumPolicy;
-    for (int i = 0; i < bufferSize; i++) {
-        policy[i] *= invSumPolicy;
-    }
+    for (int i = 0; i < bufferSize; i++)
+        if (computeFlag[i])
+            policy[i] *= invSumPolicy;
 }
 
 Evaluator::Evaluator(int boardSize, Rule rule) : boardSize(boardSize), rule(rule) {}
