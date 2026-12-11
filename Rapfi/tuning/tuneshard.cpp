@@ -26,7 +26,6 @@ namespace {
 
     constexpr std::array<uint8_t, 8> Magic            = {'R', 'F', 'T', 'U', 'N', 'E', '0', '1'};
     constexpr uint32_t               FormatVersion    = 11;
-    constexpr size_t                 SectionCount     = 10;
     constexpr size_t                 FingerprintBytes = 32;
 
     enum Section : size_t {
@@ -40,7 +39,28 @@ namespace {
         PolicyCandidates,
         PolicyTargetOffsets,
         PolicyTargets,
+        SectionCount,
     };
+
+    struct SectionFormat
+    {
+        uint64_t    elementBytes;
+        const char *name;
+    };
+
+    // Version 11 wire widths, in section order.
+    constexpr std::array<SectionFormat, SectionCount> SectionFormats {{
+        {1, "board size"},
+        {1, "result"},
+        {2, "static eval"},
+        {2, "best candidate"},
+        {4, "value offset"},
+        {4, "value term"},
+        {4, "policy offset"},
+        {4, "policy candidate"},
+        {4, "policy target offset"},
+        {4, "policy target"},
+    }};
 
     struct SectionMeta
     {
@@ -48,21 +68,12 @@ namespace {
         uint32_t crc32;
     };
 
-    template <typename UInt>
-    void addLittleEndian(Crc32 &crc, UInt value)
+    uint64_t checkedSectionSize(size_t section, uint64_t count)
     {
-        static_assert(std::is_unsigned<UInt>::value, "CRC input must be unsigned");
-        for (size_t i = 0; i < sizeof(UInt); i++) {
-            crc.byte(static_cast<uint8_t>(value));
-            value >>= 8;
-        }
-    }
-
-    uint64_t checkedByteSize(size_t count, size_t elementSize, const char *section)
-    {
-        if (count > std::numeric_limits<uint64_t>::max() / elementSize)
-            throw std::length_error(std::string("prepared shard ") + section + " size overflows");
-        return uint64_t(count) * elementSize;
+        const auto &[elementBytes, name] = SectionFormats[section];
+        if (count > std::numeric_limits<uint64_t>::max() / elementBytes)
+            throw std::length_error(std::string("prepared shard ") + name + " size overflows");
+        return count * elementBytes;
     }
 
     std::array<uint8_t, FingerprintBytes> decodeFingerprint(const std::string &fingerprint)
@@ -104,16 +115,6 @@ namespace {
             buffer[used++] = static_cast<char>(value);
         }
 
-        template <typename UInt>
-        void littleEndian(UInt value)
-        {
-            static_assert(std::is_unsigned<UInt>::value, "serialized integer must be unsigned");
-            for (size_t i = 0; i < sizeof(UInt); i++) {
-                byte(static_cast<uint8_t>(value));
-                value >>= 8;
-            }
-        }
-
         void flush()
         {
             if (used != 0) {
@@ -128,10 +129,14 @@ namespace {
         size_t                  used = 0;
     };
 
-    template <typename UInt>
-    void writeLittleEndian(BufferedWriter &out, UInt value)
+    template <typename Sink, typename UInt>
+    void writeLittleEndian(Sink &sink, UInt value)
     {
-        out.littleEndian(value);
+        static_assert(std::is_unsigned<UInt>::value, "serialized integer must be unsigned");
+        for (size_t i = 0; i < sizeof(UInt); i++) {
+            sink.byte(static_cast<uint8_t>(value));
+            value >>= 8;
+        }
     }
 
     uint8_t readByte(std::istream &in)
@@ -163,14 +168,6 @@ namespace {
     {
         const uint16_t value = 1;
         return *reinterpret_cast<const uint8_t *>(&value) == 1;
-    }
-
-    template <typename Encode>
-    uint32_t sectionCrc(Encode encode)
-    {
-        Crc32 crc;
-        encode(crc);
-        return crc.value();
     }
 
     class CheckedSectionReader
@@ -215,8 +212,9 @@ namespace {
             bytesRead += size;
         }
 
-        void finish(const char *name)
+        void finish(Section section)
         {
+            const char *name = SectionFormats[section].name;
             if (bytesRead != meta.byteSize)
                 throw std::runtime_error(std::string("prepared shard ") + name
                                          + " section size mismatch");
@@ -248,6 +246,60 @@ namespace {
         bool                    verifyChecksum;
     };
 
+    template <typename Sink>
+    void encodeSection(Sink &sink, const PreparedCorpus &corpus, Section section)
+    {
+        switch (section) {
+        case BoardSizes:
+            for (uint8_t value : corpus.boardSizes())
+                sink.byte(value);
+            return;
+        case Results:
+            for (uint8_t value : corpus.results())
+                sink.byte(value);
+            return;
+        case StaticEvals:
+            for (int16_t value : corpus.staticEvals())
+                writeLittleEndian(sink, static_cast<uint16_t>(value));
+            return;
+        case BestCandidates:
+            for (uint16_t value : corpus.bestCandidates())
+                writeLittleEndian(sink, value);
+            return;
+        case EvalOffsets:
+            for (uint32_t value : corpus.evalOffsets())
+                writeLittleEndian(sink, value);
+            return;
+        case EvalTerms:
+            for (const TuneCoeff &term : corpus.evalTerms()) {
+                writeLittleEndian(sink, static_cast<uint16_t>(term.coeff));
+                writeLittleEndian(sink, term.index);
+            }
+            return;
+        case PolicyOffsets:
+            for (uint32_t value : corpus.policyOffsets())
+                writeLittleEndian(sink, value);
+            return;
+        case PolicyCandidates:
+            for (const PolicyCandidate &candidate : corpus.policyCandidates())
+                for (ParameterId index : candidate.indices)
+                    writeLittleEndian(sink, index);
+            return;
+        case PolicyTargetOffsets:
+            for (uint32_t value : corpus.policyTargetOffsets())
+                writeLittleEndian(sink, value);
+            return;
+        case PolicyTargets:
+            for (const PolicyTargetTerm &target : corpus.policyTargets()) {
+                writeLittleEndian(sink, target.candidate);
+                writeLittleEndian(sink, target.weight);
+            }
+            return;
+        case SectionCount: break;
+        }
+        throw std::logic_error("invalid prepared shard section");
+    }
+
     std::array<SectionMeta, SectionCount> makeSectionMetadata(const PreparedCorpus &corpus)
     {
         if (corpus.size() > std::numeric_limits<uint32_t>::max()
@@ -256,71 +308,25 @@ namespace {
             || corpus.policyTargets().size() > std::numeric_limits<uint32_t>::max())
             throw std::length_error("prepared shard count exceeds 32-bit format capacity");
 
+        const std::array<size_t, SectionCount> counts {
+            corpus.boardSizes().size(),
+            corpus.results().size(),
+            corpus.staticEvals().size(),
+            corpus.bestCandidates().size(),
+            corpus.evalOffsets().size(),
+            corpus.evalTerms().size(),
+            corpus.policyOffsets().size(),
+            corpus.policyCandidates().size(),
+            corpus.policyTargetOffsets().size(),
+            corpus.policyTargets().size(),
+        };
         std::array<SectionMeta, SectionCount> metadata;
-        metadata[BoardSizes].byteSize =
-            checkedByteSize(corpus.boardSizes().size(), 1, "board size");
-        metadata[BoardSizes].crc32 = sectionCrc([&](Crc32 &crc) {
-            for (uint8_t value : corpus.boardSizes())
-                crc.byte(value);
-        });
-        metadata[Results].byteSize = checkedByteSize(corpus.results().size(), 1, "result");
-        metadata[Results].crc32    = sectionCrc([&](Crc32 &crc) {
-            for (uint8_t value : corpus.results())
-                crc.byte(value);
-        });
-        metadata[StaticEvals].byteSize =
-            checkedByteSize(corpus.staticEvals().size(), 2, "static eval");
-        metadata[StaticEvals].crc32 = sectionCrc([&](Crc32 &crc) {
-            for (int16_t value : corpus.staticEvals())
-                addLittleEndian(crc, static_cast<uint16_t>(value));
-        });
-        metadata[BestCandidates].byteSize =
-            checkedByteSize(corpus.bestCandidates().size(), 2, "best candidate");
-        metadata[BestCandidates].crc32 = sectionCrc([&](Crc32 &crc) {
-            for (uint16_t value : corpus.bestCandidates())
-                addLittleEndian(crc, value);
-        });
-        metadata[EvalOffsets].byteSize =
-            checkedByteSize(corpus.evalOffsets().size(), 4, "value offset");
-        metadata[EvalOffsets].crc32  = sectionCrc([&](Crc32 &crc) {
-            for (uint32_t value : corpus.evalOffsets())
-                addLittleEndian(crc, value);
-        });
-        metadata[EvalTerms].byteSize = checkedByteSize(corpus.evalTerms().size(), 4, "value term");
-        metadata[EvalTerms].crc32    = sectionCrc([&](Crc32 &crc) {
-            for (const TuneCoeff &term : corpus.evalTerms()) {
-                addLittleEndian(crc, static_cast<uint16_t>(term.coeff));
-                addLittleEndian(crc, term.index);
-            }
-        });
-        metadata[PolicyOffsets].byteSize =
-            checkedByteSize(corpus.policyOffsets().size(), 4, "policy offset");
-        metadata[PolicyOffsets].crc32       = sectionCrc([&](Crc32 &crc) {
-            for (uint32_t value : corpus.policyOffsets())
-                addLittleEndian(crc, value);
-        });
-        metadata[PolicyCandidates].byteSize = checkedByteSize(corpus.policyCandidates().size(),
-                                                              sizeof(PolicyCandidate),
-                                                              "policy candidate");
-        metadata[PolicyCandidates].crc32    = sectionCrc([&](Crc32 &crc) {
-            for (const PolicyCandidate &candidate : corpus.policyCandidates())
-                for (ParameterId index : candidate.indices)
-                    addLittleEndian(crc, index);
-        });
-        metadata[PolicyTargetOffsets].byteSize =
-            checkedByteSize(corpus.policyTargetOffsets().size(), 4, "policy target offset");
-        metadata[PolicyTargetOffsets].crc32 = sectionCrc([&](Crc32 &crc) {
-            for (uint32_t value : corpus.policyTargetOffsets())
-                addLittleEndian(crc, value);
-        });
-        metadata[PolicyTargets].byteSize =
-            checkedByteSize(corpus.policyTargets().size(), 4, "policy target");
-        metadata[PolicyTargets].crc32 = sectionCrc([&](Crc32 &crc) {
-            for (const PolicyTargetTerm &target : corpus.policyTargets()) {
-                addLittleEndian(crc, target.candidate);
-                addLittleEndian(crc, target.weight);
-            }
-        });
+        for (size_t i = 0; i < metadata.size(); i++) {
+            uint64_t byteSize = checkedSectionSize(i, counts[i]);
+            Crc32    crc;
+            encodeSection(crc, corpus, static_cast<Section>(i));
+            metadata[i] = {byteSize, crc.value()};
+        }
         return metadata;
     }
 
@@ -330,20 +336,21 @@ namespace {
                               uint32_t                                     policyCandidateCount,
                               uint32_t                                     policyTargetCount)
     {
-        std::array<uint64_t, SectionCount> expected = {
-            checkedByteSize(sampleCount, 1, "board size"),
-            checkedByteSize(sampleCount, 1, "result"),
-            checkedByteSize(sampleCount, 2, "static eval"),
-            checkedByteSize(sampleCount, 2, "best candidate"),
-            checkedByteSize(uint64_t(sampleCount) + 1, 4, "value offset"),
-            checkedByteSize(evalTermCount, 4, "value term"),
-            checkedByteSize(uint64_t(sampleCount) + 1, 4, "policy offset"),
-            checkedByteSize(policyCandidateCount, sizeof(PolicyCandidate), "policy candidate"),
-            checkedByteSize(uint64_t(sampleCount) + 1, 4, "policy target offset"),
-            checkedByteSize(policyTargetCount, 4, "policy target"),
+        const uint64_t offsetCount = uint64_t(sampleCount) + 1;
+        const std::array<uint64_t, SectionCount> counts {
+            sampleCount,
+            sampleCount,
+            sampleCount,
+            sampleCount,
+            offsetCount,
+            evalTermCount,
+            offsetCount,
+            policyCandidateCount,
+            offsetCount,
+            policyTargetCount,
         };
         for (size_t i = 0; i < SectionCount; i++)
-            if (metadata[i].byteSize != expected[i])
+            if (metadata[i].byteSize != checkedSectionSize(i, counts[i]))
                 throw std::runtime_error("prepared shard header contains an invalid section size");
     }
 
@@ -354,6 +361,7 @@ void writePreparedShard(const std::filesystem::path &path,
                         const std::string           &fingerprint,
                         uint64_t                     shardOrdinal)
 {
+    // The header needs the section checksums before the payload can be streamed.
     auto metadata         = makeSectionMetadata(corpus);
     auto fingerprintBytes = decodeFingerprint(fingerprint);
     if (!path.parent_path().empty())
@@ -389,31 +397,8 @@ void writePreparedShard(const std::filesystem::path &path,
             writeLittleEndian(writer, section.crc32);
         }
 
-        for (uint8_t value : corpus.boardSizes())
-            writer.byte(value);
-        for (uint8_t value : corpus.results())
-            writer.byte(value);
-        for (int16_t value : corpus.staticEvals())
-            writeLittleEndian(writer, static_cast<uint16_t>(value));
-        for (uint16_t value : corpus.bestCandidates())
-            writeLittleEndian(writer, value);
-        for (uint32_t value : corpus.evalOffsets())
-            writeLittleEndian(writer, value);
-        for (const TuneCoeff &term : corpus.evalTerms()) {
-            writeLittleEndian(writer, static_cast<uint16_t>(term.coeff));
-            writeLittleEndian(writer, term.index);
-        }
-        for (uint32_t value : corpus.policyOffsets())
-            writeLittleEndian(writer, value);
-        for (const PolicyCandidate &candidate : corpus.policyCandidates())
-            for (ParameterId index : candidate.indices)
-                writeLittleEndian(writer, index);
-        for (uint32_t value : corpus.policyTargetOffsets())
-            writeLittleEndian(writer, value);
-        for (const PolicyTargetTerm &target : corpus.policyTargets()) {
-            writeLittleEndian(writer, target.candidate);
-            writeLittleEndian(writer, target.weight);
-        }
+        for (size_t i = 0; i < metadata.size(); i++)
+            encodeSection(writer, corpus, static_cast<Section>(i));
         writer.flush();
         out.flush();
         if (!out)
@@ -513,12 +498,12 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
     {
         CheckedSectionReader reader(in, metadata[BoardSizes], verifyChecksum);
         reader.raw(boardSizes.data(), boardSizes.size());
-        reader.finish("board size");
+        reader.finish(BoardSizes);
     }
     {
         CheckedSectionReader reader(in, metadata[Results], verifyChecksum);
         reader.raw(results.data(), results.size());
-        reader.finish("result");
+        reader.finish(Results);
     }
     {
         CheckedSectionReader reader(in, metadata[StaticEvals], verifyChecksum);
@@ -527,7 +512,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
         else
             for (int16_t &value : staticEvals)
                 value = signed16(reader.littleEndian<uint16_t>());
-        reader.finish("static eval");
+        reader.finish(StaticEvals);
     }
     {
         CheckedSectionReader reader(in, metadata[BestCandidates], verifyChecksum);
@@ -536,7 +521,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
         else
             for (uint16_t &value : bestCandidates)
                 value = reader.littleEndian<uint16_t>();
-        reader.finish("best candidate");
+        reader.finish(BestCandidates);
     }
     {
         CheckedSectionReader reader(in, metadata[EvalOffsets], verifyChecksum);
@@ -545,7 +530,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
         else
             for (uint32_t &value : evalOffsets)
                 value = reader.littleEndian<uint32_t>();
-        reader.finish("value offset");
+        reader.finish(EvalOffsets);
     }
     {
         CheckedSectionReader reader(in, metadata[EvalTerms], verifyChecksum);
@@ -556,7 +541,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
                 term.coeff = signed16(reader.littleEndian<uint16_t>());
                 term.index = reader.littleEndian<uint16_t>();
             }
-        reader.finish("value term");
+        reader.finish(EvalTerms);
     }
     {
         CheckedSectionReader reader(in, metadata[PolicyOffsets], verifyChecksum);
@@ -565,7 +550,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
         else
             for (uint32_t &value : policyOffsets)
                 value = reader.littleEndian<uint32_t>();
-        reader.finish("policy offset");
+        reader.finish(PolicyOffsets);
     }
     {
         CheckedSectionReader reader(in, metadata[PolicyCandidates], verifyChecksum);
@@ -576,7 +561,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
             for (PolicyCandidate &candidate : policyCandidates)
                 for (ParameterId &index : candidate.indices)
                     index = reader.littleEndian<uint16_t>();
-        reader.finish("policy candidate");
+        reader.finish(PolicyCandidates);
     }
     {
         CheckedSectionReader reader(in, metadata[PolicyTargetOffsets], verifyChecksum);
@@ -586,7 +571,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
         else
             for (uint32_t &value : policyTargetOffsets)
                 value = reader.littleEndian<uint32_t>();
-        reader.finish("policy target offset");
+        reader.finish(PolicyTargetOffsets);
     }
     {
         CheckedSectionReader reader(in, metadata[PolicyTargets], verifyChecksum);
@@ -597,7 +582,7 @@ PreparedCorpus readPreparedShard(const std::filesystem::path &path,
                 target.candidate = reader.littleEndian<uint16_t>();
                 target.weight    = reader.littleEndian<uint16_t>();
             }
-        reader.finish("policy target");
+        reader.finish(PolicyTargets);
     }
     if (in.peek() != std::ios::traits_type::eof())
         throw std::runtime_error("prepared shard contains trailing data");
