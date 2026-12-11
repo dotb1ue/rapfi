@@ -128,16 +128,17 @@ EvaluatorMakerFunc makeEvaluatorMaker(EvaluatorWeightsConfig cfg, PathResolver r
             },
             true);
     }
-    else if (cfg.type == "mix10") {
+    else if (cfg.type == "mix10" || cfg.type == "mix10vq") {
+        const bool vq = cfg.type == "mix10vq";
         return wrapEvaluatorMaker(
             std::move(cfg),
             std::move(resolvePath),
-            [](int              boardSize,
+            [vq](int              boardSize,
                  Rule             rule,
                  Numa::NumaNodeId numaId,
                  const path      &black,
                  const path      &white) {
-                return std::make_unique<mix10::Evaluator>(boardSize, rule, numaId, black, white);
+                return mix10::makeEvaluator(boardSize, rule, numaId, black, white, vq);
             },
             true);
     }

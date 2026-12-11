@@ -18,61 +18,118 @@
 
 #include "mix10nnue.h"
 
-#include "mixcommon.h"
-
 #include "../core/compressor.h"
 #include "../core/iohelper.h"
 #include "../core/platform.h"
 #include "../core/utils.h"
 #include "../game/board.h"
+#include "mixcommon.h"
 #include "simdops.h"
 #include "weightloader.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
-#include <typeinfo>
-
+#include <limits>
+#include <numeric>
+#include <type_traits>
 
 namespace Evaluation::mix10 {
 
 using namespace Evaluation;
 using namespace Evaluation::mixnet;
 
-constexpr uint32_t ArchHashBase  = 0xb53b0258;
-constexpr int      FeatureDim    = 64;
-constexpr int      FeatDWConvDim = 32;
-constexpr int      ValueDim      = 64;
+constexpr uint32_t ArchHashBase  = 0xb53b0258;  // crc32("Mix10Net") ^ crc32("basicns")
 constexpr int      NumHeadBucket = 1;
 
-static_assert(FeatDWConvDim <= FeatureDim);
-static_assert(ValueDim <= FeatureDim);
-
-constexpr int PolicySInDim  = std::max(FeatDWConvDim / 2, 16);
-constexpr int PolicySOutDim = std::max(FeatDWConvDim / 4, 16);
-constexpr int PolicyLInDim  = std::max(FeatDWConvDim, 16);
-constexpr int PolicyLMidDim = std::max(FeatDWConvDim / 2, 16);
-constexpr int PolicyLOutDim = std::max(FeatDWConvDim / 4, 16);
-
-struct alignas(64) Weight
+template <int ConvDim>
+struct PolicyDimensions
 {
-    // 1  mapping layer
-    int16_t mapping[2][ShapeNum][FeatureDim];
+    static constexpr int SmallIn  = std::max(ConvDim / 2, 16);
+    static constexpr int SmallOut = std::max(ConvDim / 4, 16);
+    static constexpr int LargeIn  = std::max(ConvDim, 16);
+    static constexpr int LargeMid = std::max(ConvDim / 2, 16);
+    static constexpr int LargeOut = std::max(ConvDim / 4, 16);
+
+    // Each dynamic convolution generates one weight per input and one bias per output.
+    static constexpr int SmallParams  = SmallOut * (SmallIn + 1);
+    static constexpr int LargeParams1 = LargeMid * (LargeIn + 1);
+    static constexpr int LargeParams2 = LargeOut * (LargeMid + 1);
+};
+
+// Consecutive byte rows are only 32-byte aligned at width 96 on AVX512.
+template <int Width>
+constexpr int ByteRowAlignment = std::gcd(Width, Alignment);
+template <int Width>
+constexpr auto ByteRowIT = simd::getInstTypeOfWidth(IT, ByteRowAlignment<Width> * 8);
+
+template <int FeatureDim, bool VQ>
+struct Mapping;
+
+template <int FeatureDim>
+struct Mapping<FeatureDim, false>
+{
+    int16_t table[2][ShapeNum][FeatureDim];
+
+    const int16_t *row(int family, uint32_t shape) const { return table[family][shape]; }
+
+    void read(std::istream &in)
+    {
+        for (auto &family : table)
+            readPackedMapping(in, family);
+    }
+};
+
+template <int FeatureDim>
+struct Mapping<FeatureDim, true>
+{
+    // The one-group format has a row for every possible serialized index.
+    using Code                               = uint16_t;
+    static constexpr uint32_t CodesPerFamily = uint32_t {1} << std::numeric_limits<Code>::digits;
+
+    int16_t codebook[2][CodesPerFamily][FeatureDim];
+    Code    index[2][ShapeNum];
+
+    const int16_t *row(int family, uint32_t shape) const
+    {
+        return codebook[family][index[family][shape]];
+    }
+
+    void read(std::istream &in)
+    {
+        for (auto &family : codebook)
+            readPackedMapping(in, family);
+        in.read(reinterpret_cast<char *>(index), sizeof(index));
+    }
+};
+
+template <int FeatureDim, int ConvDim = DefaultConvDim, int ValueDim = DefaultValueDim>
+struct alignas(64) Head
+{
+    static constexpr int Features      = FeatureDim;
+    static constexpr int ConvChannels  = ConvDim;
+    static constexpr int ValueChannels = ValueDim;
+    using Policy                       = PolicyDimensions<ConvDim>;
+    using RegionLayer                  = FCWeight<ValueDim, FeatureDim>;
+
+    static_assert(FeatureDim % 32 == 0 && ConvDim % 8 == 0 && ValueDim > 0 && ValueDim % 8 == 0);
+    static_assert(Policy::LargeIn <= ConvDim && ConvDim <= FeatureDim,
+                  "Policy inputs must fit the convolution and mapping rows");
 
     // 2  Depthwise conv
-    int16_t feature_dwconv_weight[9][FeatDWConvDim];
-    int16_t feature_dwconv_bias[FeatDWConvDim];
+    int16_t feature_dwconv_weight[9][ConvDim];
+    int16_t feature_dwconv_bias[ConvDim];
 
-    struct HeadBucket
+    // The serializer pads the value readouts and the end of each bucket to 64 bytes.
+    struct alignas(64) HeadBucket
     {
         // 3  Small Policy dynamic pointwise conv
         FCWeight<ValueDim, ValueDim>                          policy_small_pwconv_weight_1;
-        FCWeight<PolicySOutDim *(PolicySInDim + 1), ValueDim> policy_small_pwconv_weight_2;
+        FCWeight<Policy::SmallParams, ValueDim>               policy_small_pwconv_weight_2;
 
         // 4  Large Policy dynamic pointwise conv
         FCWeight<ValueDim, ValueDim>                           policy_large_pwconv_weight_0;
-        FCWeight<PolicyLMidDim *(PolicyLInDim + 1), ValueDim>  policy_large_pwconv_weight_1;
-        FCWeight<PolicyLOutDim *(PolicyLMidDim + 1), ValueDim> policy_large_pwconv_weight_2;
+        FCWeight<Policy::LargeParams1, ValueDim>               policy_large_pwconv_weight_1;
+        FCWeight<Policy::LargeParams2, ValueDim>               policy_large_pwconv_weight_2;
 
         // 5  Small Value Head MLP (layer 1,2,3)
         FCWeight<ValueDim, FeatureDim> value_small_l1;
@@ -80,12 +137,11 @@ struct alignas(64) Weight
         FCWeight<4, ValueDim>          value_small_l3;
 
         // 6  Large Value Gate & Group MLP
-        char                               __padding_to_64bytes_0[48];
-        FCWeight<FeatureDim * 2, ValueDim> value_gate;
-        FCWeight<ValueDim, FeatureDim>     value_corner;
-        FCWeight<ValueDim, FeatureDim>     value_edge;
-        FCWeight<ValueDim, FeatureDim>     value_center;
-        FCWeight<ValueDim, ValueDim>       value_quad;
+        alignas(64) FCWeight<FeatureDim * 2, ValueDim> value_gate;
+        RegionLayer                  value_corner;
+        RegionLayer                  value_edge;
+        RegionLayer                  value_center;
+        FCWeight<ValueDim, ValueDim> value_quad;
 
         // 7  Large Value Head MLP (layer 1,2,3)
         FCWeight<ValueDim, ValueDim * 5> value_l1;
@@ -93,25 +149,49 @@ struct alignas(64) Weight
         FCWeight<4, ValueDim>            value_l3;
 
         // 8  Policy output linear
-        char  __padding_to_64bytes_1[48];
-        float policy_small_output_weight[PolicySOutDim];
-        float policy_large_output_weight[PolicyLOutDim];
+        alignas(64) float policy_small_output_weight[Policy::SmallOut];
+        float policy_large_output_weight[Policy::LargeOut];
         float policy_small_output_bias;
         float policy_large_output_bias;
-
-        char __padding_to_64bytes_2[56];
     } buckets[NumHeadBucket];
+
+    void preprocess();
 };
 
-// Make sure we have proper alignment for SIMD operations
-static_assert(offsetof(Weight, feature_dwconv_weight) % 64 == 0);
-static_assert(offsetof(Weight, buckets) % 64 == 0);
-static_assert(offsetof(Weight::HeadBucket, value_gate) % 64 == 0);
-static_assert(offsetof(Weight::HeadBucket, policy_small_output_weight) % 64 == 0);
-static_assert(offsetof(Weight::HeadBucket, policy_large_output_weight) % 64 == 0);
-static_assert(sizeof(Weight::HeadBucket) % 64 == 0);
+using F96D32V64  = Head<96, 32, 64>;
+using F128D64V96 = Head<128, 64, 96>;
 
-struct alignas(64) ValueSumType
+// Compact hashes identify the input, dimensions, code count and group count as one layout.
+template <class ModelHead>
+constexpr uint32_t VQArchHash = 0;
+template <>
+constexpr uint32_t VQArchHash<F96D32V64> = 0x86c0c579;  // Mix10VQNet:v1:basicns:96:32:64:65536:1
+
+template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
+struct alignas(64) Weight
+{
+    using ModelHead = Head<FeatureDim, ConvDim, ValueDim>;
+    using Bucket    = typename ModelHead::HeadBucket;
+    static_assert(!VQ || VQArchHash<ModelHead> != 0, "Unregistered Mix10VQ layout");
+    static_assert(offsetof(ModelHead, buckets) == 10 * ConvDim * sizeof(int16_t));
+    static_assert(offsetof(Bucket, value_gate)
+                  == offsetof(Bucket, value_small_l3) + sizeof(Bucket::value_small_l3) + 48);
+    static_assert(offsetof(Bucket, policy_small_output_weight)
+                  == offsetof(Bucket, value_l3) + sizeof(Bucket::value_l3) + 48);
+    static_assert(offsetof(Bucket, policy_large_output_weight) % 64 == 0);
+    static_assert(sizeof(Bucket)
+                  == offsetof(Bucket, policy_large_output_bias) + sizeof(float) + 56);
+
+    static constexpr uint32_t ArchHash =
+        VQ ? VQArchHash<ModelHead>
+           : ArchHashBase ^ (((ValueDim / 8) << 16) | ((ConvDim / 8) << 8) | (FeatureDim / 8));
+
+    Mapping<FeatureDim, VQ> mapping;
+    ModelHead               head;  // The compact mapping's alignment gap is absent on disk.
+};
+
+template <int FeatureDim, int ValueDim>
+struct alignas(Alignment) ValueSumType
 {
     static constexpr int NGroup = 3;
 
@@ -123,40 +203,52 @@ struct alignas(64) ValueSumType
     bool                            large_value_feature_valid;
 };
 
-// Make sure we have proper alignment for SIMD operations
-static_assert(offsetof(ValueSumType, global) % 64 == 0);
-static_assert(offsetof(ValueSumType, group) % 64 == 0);
-static_assert(offsetof(ValueSumType, small_value_feature) % 64 == 0);
-static_assert(offsetof(ValueSumType, large_value_feature) % 64 == 0);
-
-class Accumulator : private MixAccumulatorState<Accumulator, ValueSumType, FeatureDim, FeatDWConvDim>
+template <int FeatureDim, int ConvDim, int ValueDim>
+class Accumulator
+    : private MixAccumulatorState<Accumulator<FeatureDim, ConvDim, ValueDim>,
+                                  ValueSumType<FeatureDim, ValueDim>,
+                                  FeatureDim,
+                                  ConvDim>
 {
+    using State =
+        MixAccumulatorState<Accumulator, ValueSumType<FeatureDim, ValueDim>, FeatureDim, ConvDim>;
+    using typename State::GroupDelta;
+    using ModelHead = Head<FeatureDim, ConvDim, ValueDim>;
+    using Policy    = PolicyDimensions<ConvDim>;
+    using Sum       = ValueSumType<FeatureDim, ValueDim>;
+
 public:
-    explicit Accumulator(int boardSize) : MixAccumulatorState(boardSize) {}
+    explicit Accumulator(int boardSize) : State(boardSize) {}
 
     /// Init accumulator state to empty board.
-    void clear(const Weight &w);
+    template <bool VQ>
+    void clear(const Weight<FeatureDim, VQ, ConvDim, ValueDim> &w);
     /// Incrementally update the network state for a stone of pieceColor placed at (x, y).
-    void move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode);
-    using MixAccumulatorState::finishDeferred;
-    using MixAccumulatorState::reuseForSibling;
-    using MixAccumulatorState::matchesRoot;
-    using MixAccumulatorState::undo;
+    template <bool VQ>
+    void move(const Weight<FeatureDim, VQ, ConvDim, ValueDim> &w,
+              Color                                            pieceColor,
+              int                                              x,
+              int                                              y,
+              PoolMode                                         mode);
+    using State::finishDeferred;
+    using State::matchesRoot;
+    using State::reuseForSibling;
+    using State::undo;
 
-    void updateSharedSmallHead(const Weight &w);
-    void updateSharedLargeHead(const Weight &w);
+    void updateSharedSmallHead(const ModelHead &w);
+    void updateSharedLargeHead(const ModelHead &w);
 
     /// Calculate value (win/loss/draw) and (relative) uncertainty of current network state.
-    std::tuple<float, float, float, float> evaluateValueSmall(const Weight &w);
+    std::tuple<float, float, float, float> evaluateValueSmall(const ModelHead &w);
     /// Calculate value (win/loss/draw) and (relative) uncertainty of current network state.
-    std::tuple<float, float, float, float> evaluateValueLarge(const Weight &w);
+    std::tuple<float, float, float, float> evaluateValueLarge(const ModelHead &w);
     /// Calculate policy value of current network state.
-    void evaluatePolicySmall(const Weight &w, PolicyBuffer &policyBuffer);
+    void evaluatePolicySmall(const ModelHead &w, PolicyBuffer &policyBuffer);
     /// Calculate policy value of current network state.
-    void evaluatePolicyLarge(const Weight &w, PolicyBuffer &policyBuffer);
+    void evaluatePolicyLarge(const ModelHead &w, PolicyBuffer &policyBuffer);
 
 private:
-    friend MixAccumulatorState;
+    friend State;
 
     template <bool FinishConv, bool Exclude = false>
     void poolBox(OutputBox   box,
@@ -168,82 +260,71 @@ private:
     int getBucketIndex() { return 0; }
 };
 
-}  // namespace Evaluation::mix10
-
-namespace {
-
-using namespace Evaluation::mix10;
-
-struct Mix10WeightLoader : WeightLoader<mix10::Weight>
+template <int FeatureDim, int ConvDim, int ValueDim>
+void Head<FeatureDim, ConvDim, ValueDim>::preprocess()
 {
-    LargePagePtr<Weight> load(std::istream &in, Evaluation::EmptyLoadArgs args)
-    {
-        auto w = make_unique_large_page<Weight>();
-
-        read_compressed_mapping(in, *w);
-        in.read(reinterpret_cast<char *>(&w->feature_dwconv_weight[0][0]),
-                sizeof(w->feature_dwconv_weight));
-        in.read(reinterpret_cast<char *>(&w->feature_dwconv_bias[0]),
-                sizeof(w->feature_dwconv_bias));
-        for (int headIdx = 0; headIdx < NumHeadBucket; headIdx++)
-            in.read(reinterpret_cast<char *>(&w->buckets[headIdx]), sizeof(w->buckets[headIdx]));
-
-        if (in && in.peek() == std::ios::traits_type::eof()) {
-            preprocess(*w);
-            return w;
-        }
-        else
-            return nullptr;
-    }
-
-    void read_compressed_mapping(std::istream &in, Weight &w)
-    {
-        // Rows end on a packing-word boundary within the continuous mapping stream.
-        for (auto &mapping : w.mapping)
-            readPackedMapping(in, mapping);
-    }
-
-    void preprocess(Weight &w)
-    {
-        for (int bucketIdx = 0; bucketIdx < NumHeadBucket; bucketIdx++) {
-            auto &b = w.buckets[bucketIdx];
-            simd::preprocessLinear<ValueDim, ValueDim>(b.policy_small_pwconv_weight_1.weight);
-            simd::preprocessDynamicWeightLinear<PolicySOutDim, PolicySInDim, int16_t, ValueDim, 0>(
+    for (auto &b : buckets) {
+        simd::preprocessLinear<ValueDim, ValueDim>(b.policy_small_pwconv_weight_1.weight);
+        simd::
+            preprocessDynamicWeightLinear<Policy::SmallOut, Policy::SmallIn, int16_t, ValueDim, 0>(
                 b.policy_small_pwconv_weight_2.weight,
                 b.policy_small_pwconv_weight_2.bias);
-            simd::preprocessLinear<PolicySOutDim *(PolicySInDim + 1), ValueDim>(
-                b.policy_small_pwconv_weight_2.weight);
+        simd::preprocessLinear<Policy::SmallParams, ValueDim>(
+            b.policy_small_pwconv_weight_2.weight);
 
-            simd::preprocessLinear<ValueDim, ValueDim>(b.policy_large_pwconv_weight_0.weight);
-            simd::preprocessDynamicWeightLinear<PolicyLMidDim, PolicyLInDim, int16_t, ValueDim, 0>(
+        simd::preprocessLinear<ValueDim, ValueDim>(b.policy_large_pwconv_weight_0.weight);
+        simd::
+            preprocessDynamicWeightLinear<Policy::LargeMid, Policy::LargeIn, int16_t, ValueDim, 0>(
                 b.policy_large_pwconv_weight_1.weight,
                 b.policy_large_pwconv_weight_1.bias);
-            simd::preprocessLinear<PolicyLMidDim *(PolicyLInDim + 1), ValueDim>(
-                b.policy_large_pwconv_weight_1.weight);
-            simd::preprocessDynamicWeightLinear<PolicyLOutDim, PolicyLMidDim, int16_t, ValueDim, 0>(
+        simd::preprocessLinear<Policy::LargeParams1, ValueDim>(
+            b.policy_large_pwconv_weight_1.weight);
+        simd::
+            preprocessDynamicWeightLinear<Policy::LargeOut, Policy::LargeMid, int16_t, ValueDim, 0>(
                 b.policy_large_pwconv_weight_2.weight,
                 b.policy_large_pwconv_weight_2.bias);
-            simd::preprocessLinear<PolicyLOutDim *(PolicyLMidDim + 1), ValueDim>(
-                b.policy_large_pwconv_weight_2.weight);
+        simd::preprocessLinear<Policy::LargeParams2, ValueDim>(
+            b.policy_large_pwconv_weight_2.weight);
 
-            simd::preprocessLinear<ValueDim, FeatureDim>(b.value_small_l1.weight);
-            simd::preprocessLinear<ValueDim, ValueDim>(b.value_small_l2.weight);
-            simd::preprocessLinear<4, ValueDim>(b.value_small_l3.weight);
+        simd::preprocessLinear<ValueDim, FeatureDim>(b.value_small_l1.weight);
+        simd::preprocessLinear<ValueDim, ValueDim>(b.value_small_l2.weight);
+        simd::preprocessLinear<4, ValueDim, ByteRowAlignment<ValueDim>, ByteRowIT<ValueDim>>(
+            b.value_small_l3.weight);
 
-            simd::preprocessLinear<FeatureDim * 2, ValueDim>(b.value_gate.weight);
-            simd::preprocessLinear<ValueDim, FeatureDim>(b.value_corner.weight);
-            simd::preprocessLinear<ValueDim, FeatureDim>(b.value_edge.weight);
-            simd::preprocessLinear<ValueDim, FeatureDim>(b.value_center.weight);
-            simd::preprocessLinear<ValueDim, ValueDim>(b.value_quad.weight);
+        simd::preprocessLinear<FeatureDim * 2, ValueDim>(b.value_gate.weight);
+        simd::preprocessLinear<ValueDim, FeatureDim>(b.value_corner.weight);
+        simd::preprocessLinear<ValueDim, FeatureDim>(b.value_edge.weight);
+        simd::preprocessLinear<ValueDim, FeatureDim>(b.value_center.weight);
+        simd::preprocessLinear<ValueDim, ValueDim>(b.value_quad.weight);
 
-            simd::preprocessLinear<ValueDim, ValueDim * 5>(b.value_l1.weight);
-            simd::preprocessLinear<ValueDim, ValueDim>(b.value_l2.weight);
-            simd::preprocessLinear<4, ValueDim>(b.value_l3.weight);
-        }
+        simd::preprocessLinear<ValueDim, ValueDim * 5>(b.value_l1.weight);
+        simd::preprocessLinear<ValueDim, ValueDim>(b.value_l2.weight);
+        simd::preprocessLinear<4, ValueDim, ByteRowAlignment<ValueDim>, ByteRowIT<ValueDim>>(
+            b.value_l3.weight);
+    }
+}
+
+template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
+struct Mix10WeightLoader : WeightLoader<Weight<FeatureDim, VQ, ConvDim, ValueDim>>
+{
+    using ModelWeight = Weight<FeatureDim, VQ, ConvDim, ValueDim>;
+
+    LargePagePtr<ModelWeight> load(std::istream &in, EmptyLoadArgs) override
+    {
+        auto w = make_unique_large_page<ModelWeight>();
+        w->mapping.read(in);
+        if (!in.read(reinterpret_cast<char *>(&w->head), sizeof(w->head))
+            || in.peek() != std::istream::traits_type::eof())
+            return nullptr;
+
+        w->head.preprocess();
+        return w;
     }
 };
 
-static Evaluation::WeightRegistry<StandardHeaderLoader<Mix10WeightLoader>> WeightReg;
+template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
+static WeightRegistry<StandardHeaderLoader<Mix10WeightLoader<FeatureDim, VQ, ConvDim, ValueDim>>>
+    WeightReg;
 
 template <bool SignedInput = false,
           bool NoReLU      = false,
@@ -254,61 +335,60 @@ inline void
 linearBlock(int8_t output[], const int8_t input[], const FCWeight<OutSize, InSize> &layerWeight)
 {
     alignas(Alignment) int32_t outputi32[OutSize];
-    simd::linear<OutSize, InSize, SignedInput>(outputi32,
-                                               input,
-                                               layerWeight.weight,
-                                               layerWeight.bias);
-
-    constexpr auto InstType = getInstTypeOfWidth(IT, 8 * OutSize);
-    static_assert(InstType != simd::InstructionType::SCALAR,
-                  "Failed to find a supported instruction set");
-    simd::crelu<OutSize, Divisor, NoReLU, Alignment, InstType>(output, outputi32);
+    simd::linear<OutSize, InSize, SignedInput, true, false, false, ByteRowAlignment<InSize>>(
+        outputi32,
+        input,
+        layerWeight.weight,
+        layerWeight.bias);
+    simd::crelu<OutSize, Divisor, NoReLU, ByteRowAlignment<OutSize>, ByteRowIT<OutSize>>(output,
+                                                                                         outputi32);
 }
 
-}  // namespace
-
-namespace Evaluation::mix10 {
-
-void Accumulator::clear(const Weight &w)
+template <int FeatureDim, int ConvDim, int ValueDim>
+template <bool VQ>
+void Accumulator<FeatureDim, ConvDim, ValueDim>::clear(
+    const Weight<FeatureDim, VQ, ConvDim, ValueDim> &w)
 {
-    if (currentVersion == -1) {
-        initializeEmptyMaps(w, [&](int mapping, uint32_t shape) {
-            return w.mapping[mapping][shape];
+    if (this->currentVersion == -1) {
+        this->initializeEmptyMaps(w.head, [&](int mapping, uint32_t shape) {
+            return w.mapping.row(mapping, shape);
         });
-        valueSumTable[0].small_value_feature_valid = false;
-        valueSumTable[0].large_value_feature_valid = false;
+        this->valueSumTable[0].small_value_feature_valid = false;
+        this->valueSumTable[0].large_value_feature_valid = false;
     }
-    currentVersion = 0;
+    this->currentVersion = 0;
 }
 
 // New rows form a dense rectangle. Only the ancestor row needs an index lookup.
+template <int FeatureDim, int ConvDim, int ValueDim>
 template <bool FinishConv, bool Exclude>
-void Accumulator::poolBox(OutputBox   box,
-                          int         firstRow,
-                          int         fromVersion,
-                          GroupDelta &delta,
-                          OutputBox   exclude)
+void Accumulator<FeatureDim, ConvDim, ValueDim>::poolBox(OutputBox   box,
+                                                         int         firstRow,
+                                                         int         fromVersion,
+                                                         GroupDelta &delta,
+                                                         OutputBox   exclude)
 {
-    using ConvB            = Batch<FeatDWConvDim, int16_t>;
-    const auto *oldIndices = versionOuterIndexTable + fromVersion * outerBoardSize * outerBoardSize;
-    auto        poolRect   = [&](int x0, int x1, int y0, int y1) {
+    using ConvB = Batch<ConvDim, int16_t>;
+    const auto *oldIndices =
+        this->versionOuterIndexTable + fromVersion * this->outerBoardSize * this->outerBoardSize;
+    auto poolRect = [&](int x0, int x1, int y0, int y1) {
         if (x0 >= x1)
             return;
         for (int y = y0; y < y1;) {
-            const int gy   = groupIndex[y - 1];
-            const int yEnd = std::min<int>(y1, groupEnd[gy]);
+            const int gy   = this->groupIndex[y - 1];
+            const int yEnd = std::min<int>(y1, this->groupEnd[gy]);
             for (int xStart = x0; xStart < x1;) {
-                const int gx    = groupIndex[xStart - 1];
-                const int xEnd  = std::min<int>(x1, groupEnd[gx]);
+                const int gx    = this->groupIndex[xStart - 1];
+                const int xEnd  = std::min<int>(x1, this->groupEnd[gx]);
                 auto     &group = delta[gy][gx];
-                I32Op::R  sum[ConvSumBatches];
-                std::copy_n(group, ConvSumBatches, sum);
+                I32Op::R  sum[State::ConvSumBatches];
+                std::copy_n(group, State::ConvSumBatches, sum);
                 for (int yy = y; yy < yEnd; ++yy) {
-                    const auto *indices = oldIndices + yy * outerBoardSize;
+                    const auto *indices = oldIndices + yy * this->outerBoardSize;
                     const int   row     = firstRow + (yy - box.y0) * (box.x1 - box.x0);
                     for (int x = xStart; x < xEnd; ++x) {
-                        const auto &oldRow = mapConv[indices[x]];
-                        auto       &newRow = mapConv[row + x - box.x0];
+                        const auto &oldRow = this->mapConv[indices[x]];
+                        auto       &newRow = this->mapConv[row + x - box.x0];
                         for (int b = 0; b < ConvB::NumBatch; ++b) {
                             const int offset = b * ConvB::RegWidth;
                             auto      oldF   = I16LS::load(oldRow.data() + offset);
@@ -325,7 +405,7 @@ void Accumulator::poolBox(OutputBox   box,
                         }
                     }
                 }
-                std::copy_n(sum, ConvSumBatches, group);
+                std::copy_n(sum, State::ConvSumBatches, group);
                 xStart = xEnd;
             }
             y = yEnd;
@@ -345,13 +425,20 @@ void Accumulator::poolBox(OutputBox   box,
     poolRect(box.x0, box.x1, box.y0, box.y1);
 }
 
-void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode mode)
+template <int FeatureDim, int ConvDim, int ValueDim>
+template <bool VQ>
+void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
+    const Weight<FeatureDim, VQ, ConvDim, ValueDim> &w,
+    Color                                            pieceColor,
+    int                                              x,
+    int                                              y,
+    PoolMode                                         mode)
 {
     assert(pieceColor == BLACK || pieceColor == WHITE);
 
-    using FeatB = Batch<FeatureDim, int16_t>;
-    using ConvB = Batch<FeatDWConvDim, int16_t>;
-    const auto maps = prepareMoveMaps(x, y, mode);
+    using FeatB     = Batch<FeatureDim, int16_t>;
+    using ConvB     = Batch<ConvDim, int16_t>;
+    const auto maps = this->prepareMoveMaps(x, y, mode);
 
     struct OnePointChange
     {
@@ -367,7 +454,7 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
     int dPower3     = pieceColor + 1;
 
     // Update shape table and record changes
-    const int boardSizeSub1 = boardSize - 1;
+    const int boardSizeSub1 = this->boardSize - 1;
     int       newMapIdx     = maps.start.inner;
     for (int dir = 0; dir < 4; dir++) {
         for (int dist = -5; dist <= 5; dist++) {
@@ -378,17 +465,17 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
             if ((xi | (boardSizeSub1 - xi) | yi | (boardSizeSub1 - yi)) < 0)
                 continue;
 
-            int             innerIdx   = boardSize * yi + xi;
-            OnePointChange &c          = changeTable[changeCount++];
-            c.x                        = xi;
-            c.y                        = yi;
-            c.mappingIdx               = dir / 2;  // 0,1 -> 0; 2,3 -> 1
-            c.oldMapIdx                = maps.inner[innerIdx];
-            c.newMapIdx                = newMapIdx;
-            c.oldShape                 = indexTable[c.oldMapIdx][dir];
-            c.newShape                 = c.oldShape + dPower3 * Power3[dist + 5];
-            indexTable[newMapIdx]      = indexTable[c.oldMapIdx];
-            indexTable[newMapIdx][dir] = c.newShape;
+            int             innerIdx         = this->boardSize * yi + xi;
+            OnePointChange &c                = changeTable[changeCount++];
+            c.x                              = xi;
+            c.y                              = yi;
+            c.mappingIdx                     = dir / 2;  // 0,1 -> 0; 2,3 -> 1
+            c.oldMapIdx                      = maps.inner[innerIdx];
+            c.newMapIdx                      = newMapIdx;
+            c.oldShape                       = this->indexTable[c.oldMapIdx][dir];
+            c.newShape                       = c.oldShape + dPower3 * Power3[dist + 5];
+            this->indexTable[newMapIdx]      = this->indexTable[c.oldMapIdx];
+            this->indexTable[newMapIdx][dir] = c.newShape;
             assert(c.newShape < ShapeNum);
 
             maps.inner[innerIdx] = newMapIdx++;
@@ -403,27 +490,28 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
         if (i + 1 < changeCount) {
             const OnePointChange &cnext = changeTable[i + 1];
             multiPrefetch<FeatureDim * sizeof(int16_t)>(
-                w.mapping[cnext.mappingIdx][cnext.oldShape]);
+                w.mapping.row(cnext.mappingIdx, cnext.oldShape));
             multiPrefetch<FeatureDim * sizeof(int16_t)>(
-                w.mapping[cnext.mappingIdx][cnext.newShape]);
+                w.mapping.row(cnext.mappingIdx, cnext.newShape));
         }
 
         // Update mapSum
-        I16Op::R oldFeats[FeatB::NumBatch];
-        I16Op::R newFeats[FeatB::NumBatch];
+        const int16_t *oldRow = w.mapping.row(c.mappingIdx, c.oldShape);
+        const int16_t *newRow = w.mapping.row(c.mappingIdx, c.newShape);
+        I16Op::R       oldFeats[FeatB::NumBatch];
+        I16Op::R       newFeats[FeatB::NumBatch];
         for (int b = 0; b < FeatB::NumBatch; b++) {
-            auto newMapFeat =
-                I16LS::load(w.mapping[c.mappingIdx][c.newShape] + b * FeatB::RegWidth);
-            auto oldMapFeat =
-                I16LS::load(w.mapping[c.mappingIdx][c.oldShape] + b * FeatB::RegWidth);
-            oldFeats[b] = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
-            newFeats[b] = I16Op::sub(oldFeats[b], oldMapFeat);
-            newFeats[b] = I16Op::add(newFeats[b], newMapFeat);
-            I16LS::store(mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
+            auto newMapFeat = I16LS::load(newRow + b * FeatB::RegWidth);
+            auto oldMapFeat = I16LS::load(oldRow + b * FeatB::RegWidth);
+            oldFeats[b]     = I16LS::load(this->mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
+            newFeats[b]     = I16Op::sub(oldFeats[b], oldMapFeat);
+            newFeats[b]     = I16Op::add(newFeats[b], newMapFeat);
+            I16LS::store(this->mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
             oldFeats[b] = I16Op::max(oldFeats[b], I16Op::setzero());
             newFeats[b] = I16Op::max(newFeats[b], I16Op::setzero());
         }
 
+        const int xi = c.x, yi = c.y;
         // Update mapConv
         for (int b = 0; b < ConvB::NumBatch; b++) {
             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
@@ -432,8 +520,8 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
         auto scatter = [&](auto index) {
             for (int dy = 0; dy <= 2; dy++) {
                 for (int dx = 0; dx <= 2; dx++) {
-                    auto *convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
-                    auto *convBase       = mapConv[index(dy, dx)].data();
+                    auto *convWeightBase = w.head.feature_dwconv_weight[8 - dy * 3 - dx];
+                    auto *convBase       = this->mapConv[index(dy, dx)].data();
                     for (int b = 0; b < ConvB::NumBatch; b++) {
                         auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
                         auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
@@ -444,16 +532,15 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
                 }
             }
         };
-        if (c.x > 0 && c.x < boardSizeSub1 && c.y > 0 && c.y < boardSizeSub1) {
+        if (xi > 0 && xi < boardSizeSub1 && yi > 0 && yi < boardSizeSub1) {
             // All nine outputs are in this move's dense rectangle.
             const int width = maps.box.x1 - maps.box.x0;
-            const int first = maps.start.outer + (c.y - maps.box.y0) * width + (c.x - maps.box.x0);
+            const int first = maps.start.outer + (yi - maps.box.y0) * width + (xi - maps.box.x0);
             scatter([&](int dy, int dx) { return first + dy * width + dx; });
         }
         else {
-            const auto *indices =
-                maps.outer + c.y * outerBoardSize + c.x;
-            scatter([&](int dy, int dx) { return indices[dy * outerBoardSize + dx]; });
+            const auto *indices = maps.outer + yi * this->outerBoardSize + xi;
+            scatter([&](int dy, int dx) { return indices[dy * this->outerBoardSize + dx]; });
         }
 
         // Update valueSum
@@ -461,24 +548,25 @@ void Accumulator::move(const Weight &w, Color pieceColor, int x, int y, PoolMode
             auto deltaF             = I16Op::sub(newFeats[b], oldFeats[b]);
             auto [deltaF0, deltaF1] = Convert<int16_t, int32_t>::convert(deltaF);
 
-            const int offset = 2 * b;
-            auto &vGroup = vSumGroup[groupIndex[c.y]][groupIndex[c.x]];
-            vGroup[offset + 0]     = I32Op::add(vGroup[offset + 0], deltaF0);
-            vGroup[offset + 1]     = I32Op::add(vGroup[offset + 1], deltaF1);
+            const int offset   = 2 * b;
+            auto     &vGroup   = vSumGroup[this->groupIndex[yi]][this->groupIndex[xi]];
+            vGroup[offset + 0] = I32Op::add(vGroup[offset + 0], deltaF0);
+            vGroup[offset + 1] = I32Op::add(vGroup[offset + 1], deltaF1);
         }
     }
 
-    ++currentVersion;
-    versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), maps.outerEnd};
+    ++this->currentVersion;
+    this->versionChangeNumTable[this->currentVersion] = {uint16_t(newMapIdx), maps.outerEnd};
     // A sibling reuses this version slot with new features.
-    valueSumTable[currentVersion].small_value_feature_valid = false;
-    valueSumTable[currentVersion].large_value_feature_valid = false;
-    poolMove(mode, maps.box, vSumGroup);
+    this->valueSumTable[this->currentVersion].small_value_feature_valid = false;
+    this->valueSumTable[this->currentVersion].large_value_feature_valid = false;
+    this->poolMove(mode, maps.box, vSumGroup);
 }
 
-void Accumulator::updateSharedSmallHead(const Weight &w)
+template <int FeatureDim, int ConvDim, int ValueDim>
+void Accumulator<FeatureDim, ConvDim, ValueDim>::updateSharedSmallHead(const ModelHead &w)
 {
-    auto       &valueSum = valueSumTable[currentVersion];
+    auto       &valueSum = this->valueSumTable[this->currentVersion];
     const auto &bucket   = w.buckets[getBucketIndex()];
 
     if (valueSum.small_value_feature_valid)
@@ -486,10 +574,12 @@ void Accumulator::updateSharedSmallHead(const Weight &w)
 
     // global feature sum
     alignas(Alignment) int8_t layer0[FeatureDim];
-    simd::crelu<FeatureDim, 256, true>(layer0, valueSum.global.data());
+    simd::crelu<FeatureDim, 256, true, ByteRowAlignment<FeatureDim>, ByteRowIT<FeatureDim>>(
+        layer0,
+        valueSum.global.data());
 
     // small value head layer 1
-    alignas(Alignment) int8_t layer1[FeatureDim];
+    alignas(Alignment) int8_t layer1[ValueDim];
     linearBlock(layer1, layer0, bucket.value_small_l1);
 
     // small value head layer 2
@@ -497,9 +587,10 @@ void Accumulator::updateSharedSmallHead(const Weight &w)
     valueSum.small_value_feature_valid = true;
 }
 
-void Accumulator::updateSharedLargeHead(const Weight &w)
+template <int FeatureDim, int ConvDim, int ValueDim>
+void Accumulator<FeatureDim, ConvDim, ValueDim>::updateSharedLargeHead(const ModelHead &w)
 {
-    auto       &valueSum = valueSumTable[currentVersion];
+    auto       &valueSum = this->valueSumTable[this->currentVersion];
     const auto &bucket   = w.buckets[getBucketIndex()];
 
     if (valueSum.large_value_feature_valid)
@@ -507,66 +598,68 @@ void Accumulator::updateSharedLargeHead(const Weight &w)
 
     updateSharedSmallHead(w);
 
-    // group feature sum
-    alignas(Alignment) int8_t group0_in[ValueSumType::NGroup][ValueSumType::NGroup][FeatureDim];
-    for (int i = 0; i < ValueSumType::NGroup; i++)
-        for (int j = 0; j < ValueSumType::NGroup; j++)
-            simd::crelu<FeatureDim, 32, true>(group0_in[i][j], valueSum.group[i][j].data());
-
-    // value gate
     alignas(Alignment) int8_t gate[FeatureDim * 2];
     linearBlock<false, true>(gate, valueSum.small_value_feature.data(), bucket.value_gate);
 
-    alignas(Alignment) int8_t group0[ValueSumType::NGroup][ValueSumType::NGroup][FeatureDim];
-    for (int i = 0; i < ValueSumType::NGroup; i++)
-        for (int j = 0; j < ValueSumType::NGroup; j++) {
-            simd::dot2<FeatureDim / 2, 128>(group0[i][j], group0_in[i][j], gate);
-            simd::dot2<FeatureDim / 2, 128>(group0[i][j] + FeatureDim / 2,
-                                            group0_in[i][j],
-                                            gate + FeatureDim);
-        }
+    alignas(Alignment) int8_t group1[Sum::NGroup][Sum::NGroup][ValueDim];
+    auto projectGroup = [&](int y, int x, const typename ModelHead::RegionLayer &projection) {
+        // Keep each affine input aligned even when a feature row occupies 96 bytes.
+        alignas(Alignment) int8_t pooled[FeatureDim];
+        alignas(Alignment) int8_t gated[FeatureDim];
+        simd::crelu<FeatureDim, 32, true, ByteRowAlignment<FeatureDim>, ByteRowIT<FeatureDim>>(
+            pooled,
+            valueSum.group[y][x].data());
 
-    // group linear layer
-    alignas(Alignment) int8_t group1[ValueSumType::NGroup][ValueSumType::NGroup][ValueDim];
-
-    linearBlock<true>(group1[0][0], group0[0][0], bucket.value_corner);
-    linearBlock<true>(group1[0][2], group0[0][2], bucket.value_corner);
-    linearBlock<true>(group1[2][0], group0[2][0], bucket.value_corner);
-    linearBlock<true>(group1[2][2], group0[2][2], bucket.value_corner);
-    linearBlock<true>(group1[0][1], group0[0][1], bucket.value_edge);
-    linearBlock<true>(group1[1][0], group0[1][0], bucket.value_edge);
-    linearBlock<true>(group1[1][2], group0[1][2], bucket.value_edge);
-    linearBlock<true>(group1[2][1], group0[2][1], bucket.value_edge);
-    linearBlock<true>(group1[1][1], group0[1][1], bucket.value_center);
+        // Both gate halves consume the same pooled row. The second F96 output starts at byte 48.
+        constexpr int Half          = FeatureDim / 2;
+        constexpr int HalfAlignment = std::gcd(Half, Alignment);
+        simd::dot2<Half, 128, HalfAlignment>(gated, pooled, gate);
+        simd::dot2<Half, 128, HalfAlignment>(gated + Half, pooled, gate + FeatureDim);
+        linearBlock<true>(group1[y][x], gated, projection);
+    };
+    projectGroup(0, 0, bucket.value_corner);
+    projectGroup(0, 2, bucket.value_corner);
+    projectGroup(2, 0, bucket.value_corner);
+    projectGroup(2, 2, bucket.value_corner);
+    projectGroup(0, 1, bucket.value_edge);
+    projectGroup(1, 0, bucket.value_edge);
+    projectGroup(1, 2, bucket.value_edge);
+    projectGroup(2, 1, bucket.value_edge);
+    projectGroup(1, 1, bucket.value_center);
 
     // average pooling
     alignas(Alignment) int8_t group2[2][2][ValueDim];
-    using I8B = Batch<ValueDim, int8_t>;
+    using I8B = simd::detail::VecBatch<ValueDim, int8_t, ByteRowIT<ValueDim>>;
+    using ValueLS =
+        simd::detail::VecLoadStore<int8_t, ByteRowAlignment<ValueDim>, ByteRowIT<ValueDim>>;
+    using ValueOp = simd::detail::VecOp<int8_t, ByteRowIT<ValueDim>>;
     for (int b = 0; b < I8B::NumBatch; b++) {
-        auto v00 = I8LS::load(group1[0][0] + b * I8B::RegWidth);
-        auto v01 = I8LS::load(group1[0][1] + b * I8B::RegWidth);
-        auto v02 = I8LS::load(group1[0][2] + b * I8B::RegWidth);
-        auto v10 = I8LS::load(group1[1][0] + b * I8B::RegWidth);
-        auto v11 = I8LS::load(group1[1][1] + b * I8B::RegWidth);
-        auto v12 = I8LS::load(group1[1][2] + b * I8B::RegWidth);
-        auto v20 = I8LS::load(group1[2][0] + b * I8B::RegWidth);
-        auto v21 = I8LS::load(group1[2][1] + b * I8B::RegWidth);
-        auto v22 = I8LS::load(group1[2][2] + b * I8B::RegWidth);
+        auto v00 = ValueLS::load(group1[0][0] + b * I8B::RegWidth);
+        auto v01 = ValueLS::load(group1[0][1] + b * I8B::RegWidth);
+        auto v02 = ValueLS::load(group1[0][2] + b * I8B::RegWidth);
+        auto v10 = ValueLS::load(group1[1][0] + b * I8B::RegWidth);
+        auto v11 = ValueLS::load(group1[1][1] + b * I8B::RegWidth);
+        auto v12 = ValueLS::load(group1[1][2] + b * I8B::RegWidth);
+        auto v20 = ValueLS::load(group1[2][0] + b * I8B::RegWidth);
+        auto v21 = ValueLS::load(group1[2][1] + b * I8B::RegWidth);
+        auto v22 = ValueLS::load(group1[2][2] + b * I8B::RegWidth);
 
-        auto q00 = I8Op::avg(I8Op::avg(v00, v01), I8Op::avg(v10, v11));
-        auto q01 = I8Op::avg(I8Op::avg(v01, v02), I8Op::avg(v11, v12));
-        auto q10 = I8Op::avg(I8Op::avg(v10, v11), I8Op::avg(v20, v21));
-        auto q11 = I8Op::avg(I8Op::avg(v11, v12), I8Op::avg(v21, v22));
+        auto q00 = ValueOp::avg(ValueOp::avg(v00, v01), ValueOp::avg(v10, v11));
+        auto q01 = ValueOp::avg(ValueOp::avg(v01, v02), ValueOp::avg(v11, v12));
+        auto q10 = ValueOp::avg(ValueOp::avg(v10, v11), ValueOp::avg(v20, v21));
+        auto q11 = ValueOp::avg(ValueOp::avg(v11, v12), ValueOp::avg(v21, v22));
 
-        I8LS::store(group2[0][0] + b * I8B::RegWidth, q00);
-        I8LS::store(group2[0][1] + b * I8B::RegWidth, q01);
-        I8LS::store(group2[1][0] + b * I8B::RegWidth, q10);
-        I8LS::store(group2[1][1] + b * I8B::RegWidth, q11);
+        ValueLS::store(group2[0][0] + b * I8B::RegWidth, q00);
+        ValueLS::store(group2[0][1] + b * I8B::RegWidth, q01);
+        ValueLS::store(group2[1][0] + b * I8B::RegWidth, q10);
+        ValueLS::store(group2[1][1] + b * I8B::RegWidth, q11);
     }
 
     // quadrant linear layer
     alignas(Alignment) int8_t layer0[ValueDim * 5];
-    simd::copy<ValueDim>(layer0, valueSum.small_value_feature.data());
+    simd::copy<ValueDim, int8_t, ByteRowAlignment<ValueDim>, ByteRowIT<ValueDim>>(
+        layer0,
+        valueSum.small_value_feature.data());
     linearBlock(layer0 + 1 * ValueDim, group2[0][0], bucket.value_quad);
     linearBlock(layer0 + 2 * ValueDim, group2[0][1], bucket.value_quad);
     linearBlock(layer0 + 3 * ValueDim, group2[1][0], bucket.value_quad);
@@ -579,101 +672,95 @@ void Accumulator::updateSharedLargeHead(const Weight &w)
     valueSum.large_value_feature_valid = true;
 }
 
-std::tuple<float, float, float, float> Accumulator::evaluateValueSmall(const Weight &w)
+template <int ValueDim>
+std::tuple<float, float, float, float> valueOutput(const int8_t                *input,
+                                                   const FCWeight<4, ValueDim> &layer)
 {
-    updateSharedSmallHead(w);
-
-    const auto &valueSum = valueSumTable[currentVersion];
-    const auto &bucket   = w.buckets[getBucketIndex()];
-
-    // small value head layer 3 final
-    alignas(Alignment) int32_t layer3i32[4];
-    simd::linear<4, ValueDim>(layer3i32,
-                              valueSum.small_value_feature.data(),
-                              bucket.value_small_l3.weight,
-                              bucket.value_small_l3.bias);
+    alignas(Alignment) int32_t logits[4];
+    simd::linear<4,
+                 ValueDim,
+                 false,
+                 true,
+                 false,
+                 false,
+                 ByteRowAlignment<ValueDim>,
+                 ByteRowIT<ValueDim>>(logits, input, layer.weight, layer.bias);
 
     constexpr float OutScale = 1.0f / (128 * 128);
-    return {
-        layer3i32[0] * OutScale,
-        layer3i32[1] * OutScale,
-        layer3i32[2] * OutScale,
-        layer3i32[3] * OutScale,
-    };
+    return {logits[0] * OutScale, logits[1] * OutScale, logits[2] * OutScale, logits[3] * OutScale};
 }
 
-std::tuple<float, float, float, float> Accumulator::evaluateValueLarge(const Weight &w)
+template <int FeatureDim, int ConvDim, int ValueDim>
+std::tuple<float, float, float, float>
+Accumulator<FeatureDim, ConvDim, ValueDim>::evaluateValueSmall(const ModelHead &w)
+{
+    updateSharedSmallHead(w);
+    const auto &sum = this->valueSumTable[this->currentVersion];
+    return valueOutput(sum.small_value_feature.data(), w.buckets[getBucketIndex()].value_small_l3);
+}
+
+template <int FeatureDim, int ConvDim, int ValueDim>
+std::tuple<float, float, float, float>
+Accumulator<FeatureDim, ConvDim, ValueDim>::evaluateValueLarge(const ModelHead &w)
 {
     updateSharedLargeHead(w);
-
-    const auto &valueSum = valueSumTable[currentVersion];
-    const auto &bucket   = w.buckets[getBucketIndex()];
-
-    // linear 3 final
-    alignas(Alignment) int32_t layer3i32[4];
-    simd::linear<4, ValueDim>(layer3i32,
-                              valueSum.large_value_feature.data(),
-                              bucket.value_l3.weight,
-                              bucket.value_l3.bias);
-
-    constexpr float OutScale = 1.0f / (128 * 128);
-    return {
-        layer3i32[0] * OutScale,
-        layer3i32[1] * OutScale,
-        layer3i32[2] * OutScale,
-        layer3i32[3] * OutScale,
-    };
+    const auto &sum = this->valueSumTable[this->currentVersion];
+    return valueOutput(sum.large_value_feature.data(), w.buckets[getBucketIndex()].value_l3);
 }
 
-void Accumulator::evaluatePolicySmall(const Weight &w, PolicyBuffer &policyBuffer)
+template <int FeatureDim, int ConvDim, int ValueDim>
+void Accumulator<FeatureDim, ConvDim, ValueDim>::evaluatePolicySmall(const ModelHead &w,
+                                                                     PolicyBuffer    &policyBuffer)
 {
     updateSharedSmallHead(w);
 
-    const auto &valueSum = valueSumTable[currentVersion];
+    const auto &valueSum = this->valueSumTable[this->currentVersion];
     const auto &bucket   = w.buckets[getBucketIndex()];
 
     // policy pwconv weight layer
     alignas(Alignment) int8_t layer1[ValueDim];
     linearBlock(layer1, valueSum.small_value_feature.data(), bucket.policy_small_pwconv_weight_1);
 
-    alignas(Alignment) int32_t layer2i32[PolicySOutDim * (PolicySInDim + 1)];
-    alignas(Alignment) int16_t pwconvWeighti16[PolicySOutDim * PolicySInDim];
-    alignas(Alignment) int32_t pwconvBiasi32[PolicySOutDim];
-    simd::linear<PolicySOutDim *(PolicySInDim + 1), ValueDim>(
-        layer2i32,
-        layer1,
-        bucket.policy_small_pwconv_weight_2.weight,
-        bucket.policy_small_pwconv_weight_2.bias);
-    simd::crelu<PolicySOutDim * PolicySInDim, 1, true>(pwconvWeighti16, layer2i32);
+    alignas(Alignment) int32_t layer2i32[Policy::SmallParams];
+    alignas(Alignment) int16_t pwconvWeighti16[Policy::SmallOut * Policy::SmallIn];
+    alignas(Alignment) int32_t pwconvBiasi32[Policy::SmallOut];
+    simd::linear<Policy::SmallParams, ValueDim>(layer2i32,
+                                                layer1,
+                                                bucket.policy_small_pwconv_weight_2.weight,
+                                                bucket.policy_small_pwconv_weight_2.bias);
+    simd::crelu<Policy::SmallOut * Policy::SmallIn, 1, true>(pwconvWeighti16, layer2i32);
     // To get pwconv bias, we need to scale the output of layer2 by 128
     {
-        typedef Batch<PolicySOutDim, int32_t> B;
+        typedef Batch<Policy::SmallOut, int32_t> B;
         for (int i = 0; i < B::NumBatch; i++) {
-            auto data = I32LS::load(layer2i32 + PolicySOutDim * PolicySInDim + i * B::RegWidth);
+            auto data =
+                I32LS::load(layer2i32 + Policy::SmallOut * Policy::SmallIn + i * B::RegWidth);
             data      = I32Op::slli<7>(data);  // scale by 128
             I32LS::store(pwconvBiasi32 + i * B::RegWidth, data);
         }
     }
 
-    const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
-    for (int y = 0, innerIdx = 0, outerIdx = outerBoardSize + 1; y < boardSize;
+    const int outerVersionIdxBase =
+        this->currentVersion * this->outerBoardSize * this->outerBoardSize;
+    for (int y = 0, innerIdx = 0, outerIdx = this->outerBoardSize + 1; y < this->boardSize;
          y++, outerIdx += 2) {
-        for (int x = 0; x < boardSize; x++, innerIdx++, outerIdx++) {
+        for (int x = 0; x < this->boardSize; x++, innerIdx++, outerIdx++) {
             if (!policyBuffer.getComputeFlag(innerIdx))
                 continue;
 
             // Get mapConv index of current version at this point
-            int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
+            int mapConvIdx = this->versionOuterIndexTable[outerVersionIdxBase + outerIdx];
 
             // Compute dynamic point-wise policy conv
-            alignas(Alignment) int32_t policyLayer1i32[PolicySOutDim];
-            simd::linear<PolicySOutDim, PolicySInDim, false, true, true>(policyLayer1i32,
-                                                                         mapConv[mapConvIdx].data(),
-                                                                         pwconvWeighti16,
-                                                                         pwconvBiasi32);
+            alignas(Alignment) int32_t policyLayer1i32[Policy::SmallOut];
+            simd::linear<Policy::SmallOut, Policy::SmallIn, false, true, true>(
+                policyLayer1i32,
+                this->mapConv[mapConvIdx].data(),
+                pwconvWeighti16,
+                pwconvBiasi32);
 
             // Apply relu, convert to float and accumulate all channels of pwconv feature
-            typedef Batch<PolicySOutDim, float> PWConvB;
+            typedef Batch<Policy::SmallOut, float> PWConvB;
             auto                                policyAccum = F32Op::setzero();
             for (int i = 0; i < PWConvB::NumBatch; i++) {
                 auto featI32 = I32LS::load(policyLayer1i32 + i * PWConvB::RegWidth);
@@ -690,87 +777,92 @@ void Accumulator::evaluatePolicySmall(const Weight &w, PolicyBuffer &policyBuffe
     }
 }
 
-void Accumulator::evaluatePolicyLarge(const Weight &w, PolicyBuffer &policyBuffer)
+template <int FeatureDim, int ConvDim, int ValueDim>
+void Accumulator<FeatureDim, ConvDim, ValueDim>::evaluatePolicyLarge(const ModelHead &w,
+                                                                     PolicyBuffer    &policyBuffer)
 {
     updateSharedLargeHead(w);
 
-    const auto &valueSum = valueSumTable[currentVersion];
+    const auto &valueSum = this->valueSumTable[this->currentVersion];
     const auto &bucket   = w.buckets[getBucketIndex()];
 
     // policy pwconv weight layer
     alignas(Alignment) int8_t layer1[ValueDim];
     linearBlock(layer1, valueSum.large_value_feature.data(), bucket.policy_large_pwconv_weight_0);
 
-    alignas(Alignment) int32_t layer2i32[PolicyLMidDim * (PolicyLInDim + 1)];
-    alignas(Alignment) int16_t pwconv1Weighti16[PolicyLMidDim * PolicyLInDim];
-    alignas(Alignment) int32_t pwconv1Biasi32[PolicyLMidDim];
-    simd::linear<PolicyLMidDim *(PolicyLInDim + 1), ValueDim>(
-        layer2i32,
-        layer1,
-        bucket.policy_large_pwconv_weight_1.weight,
-        bucket.policy_large_pwconv_weight_1.bias);
-    simd::crelu<PolicyLMidDim * PolicyLInDim, 1, true>(pwconv1Weighti16, layer2i32);
+    alignas(Alignment) int32_t layer2i32[Policy::LargeParams1];
+    alignas(Alignment) int16_t pwconv1Weighti16[Policy::LargeMid * Policy::LargeIn];
+    alignas(Alignment) int32_t pwconv1Biasi32[Policy::LargeMid];
+    simd::linear<Policy::LargeParams1, ValueDim>(layer2i32,
+                                                 layer1,
+                                                 bucket.policy_large_pwconv_weight_1.weight,
+                                                 bucket.policy_large_pwconv_weight_1.bias);
+    simd::crelu<Policy::LargeMid * Policy::LargeIn, 1, true>(pwconv1Weighti16, layer2i32);
     // To get pwconv bias, we need to scale the output of layer2 by 128
     {
-        typedef Batch<PolicyLMidDim, int32_t> B;
+        typedef Batch<Policy::LargeMid, int32_t> B;
         for (int i = 0; i < B::NumBatch; i++) {
-            auto data = I32LS::load(layer2i32 + PolicyLMidDim * PolicyLInDim + i * B::RegWidth);
+            auto data =
+                I32LS::load(layer2i32 + Policy::LargeMid * Policy::LargeIn + i * B::RegWidth);
             data      = I32Op::slli<7>(data);  // scale by 128
             I32LS::store(pwconv1Biasi32 + i * B::RegWidth, data);
         }
     }
 
-    alignas(Alignment) int32_t layer3i32[PolicyLOutDim * (PolicyLMidDim + 1)];
-    alignas(Alignment) int16_t pwconv2Weighti16[PolicyLOutDim * PolicyLMidDim];
-    alignas(Alignment) int32_t pwconv2Biasi32[PolicyLOutDim];
-    simd::linear<PolicyLOutDim *(PolicyLMidDim + 1), ValueDim>(
-        layer3i32,
-        layer1,
-        bucket.policy_large_pwconv_weight_2.weight,
-        bucket.policy_large_pwconv_weight_2.bias);
-    simd::crelu<PolicyLOutDim * PolicyLMidDim, 1, true>(pwconv2Weighti16, layer3i32);
+    alignas(Alignment) int32_t layer3i32[Policy::LargeParams2];
+    alignas(Alignment) int16_t pwconv2Weighti16[Policy::LargeOut * Policy::LargeMid];
+    alignas(Alignment) int32_t pwconv2Biasi32[Policy::LargeOut];
+    simd::linear<Policy::LargeParams2, ValueDim>(layer3i32,
+                                                 layer1,
+                                                 bucket.policy_large_pwconv_weight_2.weight,
+                                                 bucket.policy_large_pwconv_weight_2.bias);
+    simd::crelu<Policy::LargeOut * Policy::LargeMid, 1, true>(pwconv2Weighti16, layer3i32);
     // To get pwconv bias, we need to scale the output of layer3 by 128
     {
-        typedef Batch<PolicyLOutDim, int32_t> B;
+        typedef Batch<Policy::LargeOut, int32_t> B;
         for (int i = 0; i < B::NumBatch; i++) {
-            auto data = I32LS::load(layer3i32 + PolicyLOutDim * PolicyLMidDim + i * B::RegWidth);
+            auto data =
+                I32LS::load(layer3i32 + Policy::LargeOut * Policy::LargeMid + i * B::RegWidth);
             data      = I32Op::slli<7>(data);  // scale by 128
             I32LS::store(pwconv2Biasi32 + i * B::RegWidth, data);
         }
     }
 
-    const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
-    for (int y = 0, innerIdx = 0, outerIdx = outerBoardSize + 1; y < boardSize;
+    const int outerVersionIdxBase =
+        this->currentVersion * this->outerBoardSize * this->outerBoardSize;
+    for (int y = 0, innerIdx = 0, outerIdx = this->outerBoardSize + 1; y < this->boardSize;
          y++, outerIdx += 2) {
-        for (int x = 0; x < boardSize; x++, innerIdx++, outerIdx++) {
+        for (int x = 0; x < this->boardSize; x++, innerIdx++, outerIdx++) {
             if (!policyBuffer.getComputeFlag(innerIdx))
                 continue;
 
             // Get mapConv index of current version at this point
-            int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
+            int mapConvIdx = this->versionOuterIndexTable[outerVersionIdxBase + outerIdx];
 
             // Compute dynamic point-wise policy conv
-            alignas(Alignment) int32_t policyLayer1i32[PolicyLMidDim];
-            alignas(Alignment) int16_t policyLayer1i16[PolicyLMidDim];
-            simd::linear<PolicyLMidDim, PolicyLInDim, false, true, true>(policyLayer1i32,
-                                                                         mapConv[mapConvIdx].data(),
-                                                                         pwconv1Weighti16,
-                                                                         pwconv1Biasi32);
-            // Size of policyLayer1i16 may be less than 512bit width when PolicyLMidDim is only 16,
-            // so we choose the maximum available instruction here for AVX512 platforms.
+            alignas(Alignment) int32_t policyLayer1i32[Policy::LargeMid];
+            alignas(Alignment) int16_t policyLayer1i16[Policy::LargeMid];
+            simd::linear<Policy::LargeMid, Policy::LargeIn, false, true, true>(
+                policyLayer1i32,
+                this->mapConv[mapConvIdx].data(),
+                pwconv1Weighti16,
+                pwconv1Biasi32);
+            // Size of policyLayer1i16 may be less than 512bit width when Policy::LargeMid is only
+            // 16, so we choose the maximum available instruction here for AVX512 platforms.
             constexpr auto ITPolicyLMid =
-                simd::getInstTypeOfWidth(IT, PolicyLMidDim * sizeof(int16_t) * 8);
-            simd::crelu<PolicyLMidDim, 128 * 128, false, Alignment, ITPolicyLMid>(policyLayer1i16,
-                                                                                  policyLayer1i32);
+                simd::getInstTypeOfWidth(IT, Policy::LargeMid * sizeof(int16_t) * 8);
+            simd::crelu<Policy::LargeMid, 128 * 128, false, Alignment, ITPolicyLMid>(
+                policyLayer1i16,
+                policyLayer1i32);
 
-            alignas(Alignment) int32_t policyLayer2i32[PolicyLOutDim];
-            simd::linear<PolicyLOutDim, PolicyLMidDim>(policyLayer2i32,
-                                                       policyLayer1i16,
-                                                       pwconv2Weighti16,
-                                                       pwconv2Biasi32);
+            alignas(Alignment) int32_t policyLayer2i32[Policy::LargeOut];
+            simd::linear<Policy::LargeOut, Policy::LargeMid>(policyLayer2i32,
+                                                             policyLayer1i16,
+                                                             pwconv2Weighti16,
+                                                             pwconv2Biasi32);
 
             // Apply relu, convert to float and accumulate all channels of pwconv feature
-            typedef Batch<PolicyLOutDim, float> PWConvB;
+            typedef Batch<Policy::LargeOut, float> PWConvB;
             auto                                policyAccum = F32Op::setzero();
             for (int i = 0; i < PWConvB::NumBatch; i++) {
                 auto featI32 = I32LS::load(policyLayer2i32 + i * PWConvB::RegWidth);
@@ -787,50 +879,125 @@ void Accumulator::evaluatePolicyLarge(const Weight &w, PolicyBuffer &policyBuffe
     }
 }
 
-Evaluator::Evaluator(int                   boardSize,
-                     Rule                  rule,
-                     Numa::NumaNodeId      numaNodeId,
-                     std::filesystem::path blackWeightPath,
-                     std::filesystem::path whiteWeightPath)
-    : GroupedEvaluator(boardSize, rule, [](Weight *w) { WeightReg.unloadWeight(w); })
+template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
+TypedEvaluator<FeatureDim, VQ, ConvDim, ValueDim>::TypedEvaluator(
+    int                          boardSize,
+    Rule                         rule,
+    Numa::NumaNodeId             numaId,
+    const std::filesystem::path &black,
+    const std::filesystem::path &white)
+    : Base(boardSize, rule, [](Weight<FeatureDim, VQ, ConvDim, ValueDim> *w) {
+        WeightReg<FeatureDim, VQ, ConvDim, ValueDim>.unloadWeight(w);
+    })
 {
-    constexpr uint32_t ArchHash =
-        ArchHashBase ^ (((ValueDim / 8) << 16) | ((FeatDWConvDim / 8) << 8) | (FeatureDim / 8));
-    loadWeightPair<CompressedWrapper<StandardHeaderLoader<Mix10WeightLoader>>>(WeightReg,
-                                                                               weight,
-                                                                               "mix10 nnue",
-                                                                               ArchHash,
-                                                                               boardSize,
-                                                                               rule,
-                                                                               numaNodeId,
-                                                                               blackWeightPath,
-                                                                               whiteWeightPath);
-
-    initializeAccumulators();
+    using Loader = StandardHeaderLoader<Mix10WeightLoader<FeatureDim, VQ, ConvDim, ValueDim>>;
+    loadWeightPair<CompressedWrapper<Loader>>(WeightReg<FeatureDim, VQ, ConvDim, ValueDim>,
+                                              this->weight,
+                                              VQ ? "mix10vq nnue" : "mix10 nnue",
+                                              Weight<FeatureDim, VQ, ConvDim, ValueDim>::ArchHash,
+                                              boardSize,
+                                              rule,
+                                              numaId,
+                                              black,
+                                              white);
+    this->initializeAccumulators();
 }
 
-Evaluator::~Evaluator() = default;
+template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
+TypedEvaluator<FeatureDim, VQ, ConvDim, ValueDim>::~TypedEvaluator() = default;
 
-ValueType Evaluator::evaluateValue(const Board &board, AccLevel level)
+template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
+ValueType TypedEvaluator<FeatureDim, VQ, ConvDim, ValueDim>::evaluateValue(const Board &board,
+                                                                           AccLevel     level)
 {
     Color self = board.sideToMove();
-
-    // Flush the side-to-move perspective before reading its value head.
-    flushMoveCache(self);
-    auto [win, loss, draw, _] = accumulator[self]->evaluateValueLarge(*weight[self]);
-
+    this->flushMoveCache(self);
+    auto [win, loss, draw, _] =
+        this->accumulator[self]->evaluateValueLarge(this->weight[self]->head);
     return ValueType(win, loss, draw, true);
 }
 
-void Evaluator::evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level)
+template <int FeatureDim, bool VQ, int ConvDim, int ValueDim>
+void TypedEvaluator<FeatureDim, VQ, ConvDim, ValueDim>::evaluatePolicy(const Board  &board,
+                                                                       PolicyBuffer &policyBuffer,
+                                                                       AccLevel      level)
 {
     Color self = board.sideToMove();
-
-    flushMoveCache(self);
+    this->flushMoveCache(self);
+    auto       &acc  = *this->accumulator[self];
+    const auto &head = this->weight[self]->head;
     if (level == ACC_LEVEL_BEST)
-        accumulator[self]->evaluatePolicyLarge(*weight[self], policyBuffer);
+        acc.evaluatePolicyLarge(head, policyBuffer);
     else
-        accumulator[self]->evaluatePolicySmall(*weight[self], policyBuffer);
+        acc.evaluatePolicySmall(head, policyBuffer);
+}
+
+// A cached weight can supply its layout without reopening the file for each worker.
+struct Layout
+{
+    using Path    = std::filesystem::path;
+    using Factory = std::unique_ptr<Evaluation::Evaluator>(int,
+                                                           Rule,
+                                                           Numa::NumaNodeId,
+                                                           const Path &,
+                                                           const Path &);
+
+    uint32_t hash;
+    bool     compact;
+    bool (*loaded)(const Path &, int, Rule);
+    Factory *make;
+};
+
+template <class ModelHead, size_t SerializedHeadBytes, bool VQ = false>
+constexpr Layout modelLayout()
+{
+    static_assert(sizeof(ModelHead) == SerializedHeadBytes);
+    constexpr int F = ModelHead::Features;
+    constexpr int D = ModelHead::ConvChannels;
+    constexpr int V = ModelHead::ValueChannels;
+    return {
+        Weight<F, VQ, D, V>::ArchHash,
+        VQ,
+        [](const Layout::Path &path, int boardSize, Rule rule) {
+            return WeightReg<F, VQ, D, V>.hasLoadedWeight(path, {{}, boardSize, rule, path});
+        },
+        [](int                 boardSize,
+           Rule                rule,
+           Numa::NumaNodeId    numaId,
+           const Layout::Path &black,
+           const Layout::Path &white) -> std::unique_ptr<Evaluation::Evaluator> {
+            using Model = TypedEvaluator<F, VQ, D, V>;
+            return std::make_unique<Model>(boardSize, rule, numaId, black, white);
+        },
+    };
+}
+
+std::unique_ptr<Evaluation::Evaluator> makeEvaluator(int                          boardSize,
+                                                     Rule                         rule,
+                                                     Numa::NumaNodeId             numaId,
+                                                     const std::filesystem::path &black,
+                                                     const std::filesystem::path &white,
+                                                     bool                         vq)
+{
+    // Pin each supported trainer export to its serialized head size, including padding.
+    static constexpr Layout layouts[] = {
+        modelLayout<Head<64, 32, 64>, 142976>(),
+        modelLayout<F96D32V64, 155520>(),
+        modelLayout<Head<128, 32, 64>, 168064>(),
+        modelLayout<Head<96, 64, 96>, 468032>(),
+        modelLayout<Head<128, 64, 64>, 309056>(),
+        modelLayout<F128D64V96, 486720>(),
+        modelLayout<F96D32V64, 155520, true>(),
+    };
+    for (const auto &layout : layouts)
+        if (layout.compact == vq && layout.loaded(black, boardSize, rule))
+            return layout.make(boardSize, rule, numaId, black, white);
+
+    const uint32_t hash = mixnet::readMixArchHash(black);
+    for (const auto &layout : layouts)
+        if (layout.compact == vq && layout.hash == hash)
+            return layout.make(boardSize, rule, numaId, black, white);
+    throw IncompatibleWeightFileError("incompatible Mix10 architecture in weight file.");
 }
 
 }  // namespace Evaluation::mix10
