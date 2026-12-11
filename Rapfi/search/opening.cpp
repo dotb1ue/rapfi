@@ -103,14 +103,14 @@ std::vector<Pos> generateOpening(const Board &board, GameRule rule)
 class IndexDisjointSet
 {
 public:
-    explicit IndexDisjointSet(size_t size) noexcept : root(size), size(size, 1), numSets(size)
+    explicit IndexDisjointSet(size_t size) noexcept : root(size), size(size, 1)
     {
         std::iota(root.begin(), root.end(), 0);
     }
 
     size_t find(size_t x) noexcept
     {
-        assert(isValid(x));
+        assert(x < root.size());
 
         if (root[x] != x)
             return root[x] = find(root[x]);
@@ -118,40 +118,7 @@ public:
             return x;
     }
 
-    template <typename... Args>
-    void merge(size_t x, size_t y, Args... tail) noexcept
-    {
-        assert(isValid(x) && isValid(y));
-        unite(x, y);
-        if constexpr (sizeof...(tail) > 0) {
-            merge(y, tail...);
-        }
-    }
-
-    template <typename... Args>
-    bool areConnected(size_t x, size_t y, Args... tail) noexcept
-    {
-        assert(isValid(x) && isValid(y));
-
-        x              = find(x);
-        y              = find(y);
-        bool connected = x == y;
-        if constexpr (sizeof...(tail) == 0)
-            return connected;
-        else
-            return connected && areConnected(y, tail...);
-    }
-
-    size_t sizeOfSetContaining(size_t x) noexcept { return size[find(x)]; }
-    size_t setCount() const noexcept { return numSets; }
-    bool   isValid(size_t x) const noexcept { return x < root.size(); }
-
-private:
-    std::vector<size_t> root;
-    std::vector<size_t> size;
-    size_t              numSets;
-
-    void unite(size_t x, size_t y) noexcept
+    void merge(size_t x, size_t y) noexcept
     {
         x = find(x);
         y = find(y);
@@ -159,14 +126,16 @@ private:
         if (x == y)
             return;
 
-        numSets--;
-
         if (size[x] < size[y])
             std::swap(x, y);
 
         root[y] = x;
         size[x] += size[y];
     }
+
+private:
+    std::vector<size_t> root;
+    std::vector<size_t> size;
 };
 
 }  // namespace
@@ -250,17 +219,14 @@ bool isBoardSymmetry(const Board &board, TransformType symTrans)
 void filterSymmetryMoves(const Board &board, std::vector<Pos> &moveList)
 {
     std::unordered_map<Pos, size_t> posToIndexMap;
-    std::unordered_map<size_t, Pos> indexToPosMap;
     size_t                          index = 0;
     FOR_EVERY_EMPTY_POS(&board, pos)
     {
-        posToIndexMap[pos]   = index;
-        indexToPosMap[index] = pos;
-        index++;
+        posToIndexMap[pos] = index++;
     }
     IndexDisjointSet ds(index);
 
-    for (int i = 0; i < TRANS_NB; i++) {
+    for (int i = IDENTITY + 1; i < TRANS_NB; i++) {
         TransformType trans = (TransformType)i;
 
         if (!isBoardSymmetry(board, trans))
