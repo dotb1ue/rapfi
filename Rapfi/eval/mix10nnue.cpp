@@ -52,9 +52,12 @@ struct Mapping;
 template <int FeatureDim>
 struct Mapping<FeatureDim, false>
 {
+    using RowIndex = uint32_t;
     int16_t table[2][ShapeNum][FeatureDim];
 
     const int16_t *row(int family, uint32_t shape) const { return table[family][shape]; }
+    RowIndex resolve(int, uint32_t shape) const { return shape; }
+    const int16_t *resolvedRow(int family, RowIndex index) const { return table[family][index]; }
 
     void read(std::istream &in)
     {
@@ -66,12 +69,16 @@ struct Mapping<FeatureDim, false>
 template <>
 struct Mapping<96, true>
 {
+    using RowIndex = uint16_t;
     int16_t  codebook[2][65536][96];
     uint16_t index[2][ShapeNum];
 
+    RowIndex       resolve(int family, uint32_t shape) const { return index[family][shape]; }
+    const int16_t *resolvedRow(int family, RowIndex code) const { return codebook[family][code]; }
+
     const int16_t *row(int family, uint32_t shape) const
     {
-        return codebook[family][index[family][shape]];
+        return resolvedRow(family, resolve(family, shape));
     }
 
     void read(std::istream &in)
@@ -395,13 +402,15 @@ void Accumulator<FeatureDim>::move(const Weight<FeatureDim, VQ> &w,
 
     struct OnePointChange
     {
+        using RowIndex = typename Mapping<FeatureDim, VQ>::RowIndex;
+
         int8_t   x;
         int8_t   y;
         int16_t  mappingIdx;
         int16_t  oldMapIdx;
         int16_t  newMapIdx;
-        uint32_t oldShape;
-        uint32_t newShape;
+        RowIndex oldRow;
+        RowIndex newRow;
     } changeTable[4 * 11];
     int changeCount = 0;
     int dPower3     = pieceColor + 1;
@@ -443,11 +452,13 @@ void Accumulator<FeatureDim>::move(const Weight<FeatureDim, VQ> &w,
             c.mappingIdx                     = dir / 2;  // 0,1 -> 0; 2,3 -> 1
             c.oldMapIdx                      = maps.inner[innerIdx];
             c.newMapIdx                      = newMapIdx;
-            c.oldShape                       = this->indexTable[c.oldMapIdx][dir];
-            c.newShape                       = c.oldShape + dPower3 * Power3[dist + 5];
+            const auto oldShape              = this->indexTable[c.oldMapIdx][dir];
+            const auto newShape              = oldShape + dPower3 * Power3[dist + 5];
+            assert(newShape < ShapeNum);
+            c.oldRow                         = w.mapping.resolve(c.mappingIdx, oldShape);
+            c.newRow                         = w.mapping.resolve(c.mappingIdx, newShape);
             this->indexTable[newMapIdx]      = this->indexTable[c.oldMapIdx];
-            this->indexTable[newMapIdx][dir] = c.newShape;
-            assert(c.newShape < ShapeNum);
+            this->indexTable[newMapIdx][dir] = newShape;
 
             maps.inner[innerIdx] = newMapIdx++;
         }
@@ -460,9 +471,9 @@ void Accumulator<FeatureDim>::move(const Weight<FeatureDim, VQ> &w,
         if (i + 1 < changeCount) {
             const OnePointChange &cnext = changeTable[i + 1];
             multiPrefetch<FeatureDim * sizeof(int16_t)>(
-                w.mapping.row(cnext.mappingIdx, cnext.oldShape));
+                w.mapping.resolvedRow(cnext.mappingIdx, cnext.oldRow));
             multiPrefetch<FeatureDim * sizeof(int16_t)>(
-                w.mapping.row(cnext.mappingIdx, cnext.newShape));
+                w.mapping.resolvedRow(cnext.mappingIdx, cnext.newRow));
         }
 
         // Update mapSum
@@ -484,8 +495,8 @@ void Accumulator<FeatureDim>::move(const Weight<FeatureDim, VQ> &w,
         }
         else {
             const auto &c      = changeTable[i];
-            const auto *oldRow = w.mapping.row(c.mappingIdx, c.oldShape);
-            const auto *newRow = w.mapping.row(c.mappingIdx, c.newShape);
+            const auto *oldRow = w.mapping.resolvedRow(c.mappingIdx, c.oldRow);
+            const auto *newRow = w.mapping.resolvedRow(c.mappingIdx, c.newRow);
             xi                 = c.x;
             yi                 = c.y;
             for (int b = 0; b < FeatB::NumBatch; ++b) {
