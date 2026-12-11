@@ -134,6 +134,7 @@ struct alignas(64) Head
 // Both mapping formats use the same serialized head, including its internal padding.
 static_assert(sizeof(Head<64>) == 142976);
 static_assert(sizeof(Head<96>) == 155520);
+static_assert(sizeof(Head<128>) == 168064);
 
 template <int FeatureDim, bool VQ>
 struct alignas(64) Weight
@@ -902,6 +903,8 @@ std::unique_ptr<Evaluation::Evaluator> makeEvaluator(int                        
         hash = Weight<64, false>::ArchHash;
     else if (WeightReg<96, false>.hasLoadedWeight(black, {{}, boardSize, rule, black}))
         hash = Weight<96, false>::ArchHash;
+    else if (WeightReg<128, false>.hasLoadedWeight(black, {{}, boardSize, rule, black}))
+        hash = Weight<128, false>::ArchHash;
     else
         hash = mixnet::readMixArchHash(black);
 
@@ -909,6 +912,8 @@ std::unique_ptr<Evaluation::Evaluator> makeEvaluator(int                        
         return std::make_unique<Evaluator>(boardSize, rule, numaId, black, white);
     if (hash == Weight<96, false>::ArchHash)
         return std::make_unique<TypedEvaluator<96, false>>(boardSize, rule, numaId, black, white);
+    if (hash == Weight<128, false>::ArchHash)
+        return std::make_unique<TypedEvaluator<128, false>>(boardSize, rule, numaId, black, white);
     throw IncompatibleWeightFileError("incompatible Mix10 architecture in weight file.");
 }
 
