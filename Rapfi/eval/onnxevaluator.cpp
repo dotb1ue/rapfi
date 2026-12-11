@@ -89,6 +89,8 @@ std::string deviceString(OnnxDevice device)
 enum OnnxModelIOVersion : uint16_t {
     VERSION_START  = 1,
     RAPFI_MODEL_V1 = 1,
+    RAPFI_MODEL_V2 = 2,  // Logical board size input.
+    RAPFI_MODEL_V3 = 3,  // Canonical training rule index input.
     VERSION_END,
 };
 
@@ -274,15 +276,18 @@ private:
     OnnxModelIOVersion               modelIOVersion;
 };
 
-class OnnxRapfiModelV1 : public OnnxAccumulator
+class OnnxRapfiModel : public OnnxAccumulator
 {
 public:
-    OnnxRapfiModelV1(int boardSize, Color side)
+    OnnxRapfiModel(int boardSize, Rule rule, Color side)
         : boardWidth {boardSize}
         , boardHeight {boardSize}
         , sideToMove {side}
+        , logicalSize {boardSize, boardSize}
+        , ruleIndex {static_cast<int64_t>(rule)}
         , outputDirty {true}
     {
+        static_assert(FREESTYLE == 0 && STANDARD == 1 && RENJU == 2);  // Trainer Rule.index.
         if (boardSize > MAX_BOARD_SIZE)
             throw std::runtime_error("board size " + std::to_string(boardSize) + " is too large");
 
@@ -323,9 +328,20 @@ public:
                                                                        arraySize(stmInputShape)));
                 inputNames.push_back("global_input");
             }
+            else if (name == "board_size" && model.getIOVersion() == RAPFI_MODEL_V2) {
+                const int64_t sizeShape[] = {BatchSize, 2};
+                inputTensors.push_back(Ort::Value::CreateTensor<int64_t>(
+                    memoryInfo, logicalSize, 2, sizeShape, arraySize(sizeShape)));
+                inputNames.push_back("board_size");
+            }
+            else if (name == "rule_index" && model.getIOVersion() == RAPFI_MODEL_V3) {
+                const int64_t ruleShape[] = {BatchSize, 1};
+                inputTensors.push_back(Ort::Value::CreateTensor<int64_t>(
+                    memoryInfo, &ruleIndex, 1, ruleShape, arraySize(ruleShape)));
+                inputNames.push_back("rule_index");
+            }
             else {
-                throw std::runtime_error("unknown input name in onnx model (rapfi_model_v1): "
-                                         + name);
+                throw std::runtime_error("unknown input name for this Rapfi ONNX I/O version: " + name);
             }
         }
 
@@ -343,7 +359,7 @@ public:
             outputNames.push_back("value");
         }
         else {
-            throw std::runtime_error("no 'value' output in onnx model (rapfi_model_v1)");
+            throw std::runtime_error("no 'value' output in Rapfi ONNX model");
         }
         if (contains(modelOutputNames, "policy")) {
             const int64_t policyOutputShape[] = {BatchSize,
@@ -358,7 +374,7 @@ public:
             outputNames.push_back("policy");
         }
         else {
-            throw std::runtime_error("no 'policy' output in onnx model (rapfi_model_v1)");
+            throw std::runtime_error("no 'policy' output in Rapfi ONNX model");
         }
     }
 
@@ -420,6 +436,8 @@ private:
 
     const int           boardWidth, boardHeight;
     const Color         sideToMove;
+    int64_t             logicalSize[2];
+    int64_t             ruleIndex;
     bool                outputDirty;
     std::vector<int8_t> boardInput;
     std::vector<float>  globalInput;
@@ -472,7 +490,9 @@ makeOnnxAccumulator(OnnxModel &model, int boardSize, Rule rule, Color side)
 {
     std::unique_ptr<OnnxAccumulator> ptr;
     switch (model.getIOVersion()) {
-    case RAPFI_MODEL_V1: ptr = std::make_unique<OnnxRapfiModelV1>(boardSize, side); break;
+    case RAPFI_MODEL_V1:
+    case RAPFI_MODEL_V2:
+    case RAPFI_MODEL_V3: ptr = std::make_unique<OnnxRapfiModel>(boardSize, rule, side); break;
     default:
         throw std::runtime_error("unsupported onnx model IO version "
                                  + std::to_string(model.getIOVersion()));
