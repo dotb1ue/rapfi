@@ -53,6 +53,35 @@ namespace {
         return current + added;
     }
 
+    struct OffsetRange
+    {
+        uint32_t begin;
+        uint32_t end;
+
+        uint32_t size() const { return end - begin; }
+    };
+
+    struct SliceBounds
+    {
+        size_t      sampleEnd;
+        OffsetRange eval;
+        OffsetRange policy;
+        OffsetRange policyTarget;
+    };
+
+    SliceBounds checkedSlice(const PreparedCorpus &corpus, size_t begin, size_t count)
+    {
+        if (begin > corpus.size() || count > corpus.size() - begin)
+            throw std::out_of_range("prepared corpus sample range is out of bounds");
+        size_t end = begin + count;
+        if (count == 0)
+            return {end, {}, {}, {}};
+        return {end,
+                {corpus.evalOffsets()[begin], corpus.evalOffsets()[end]},
+                {corpus.policyOffsets()[begin], corpus.policyOffsets()[end]},
+                {corpus.policyTargetOffsets()[begin], corpus.policyTargetOffsets()[end]}};
+    }
+
 }  // namespace
 
 PreparedCorpus::PreparedCorpus() : evalOffsets_ {0}, policyOffsets_ {0}, policyTargetOffsets_ {0} {}
@@ -179,71 +208,53 @@ void PreparedCorpus::append(PreparedCorpus &&other)
 
 void PreparedCorpus::appendRange(const PreparedCorpus &other, size_t begin, size_t count)
 {
-    if (begin > other.size() || count > other.size() - begin)
-        throw std::out_of_range("prepared corpus sample range is out of bounds");
+    const SliceBounds slice = checkedSlice(other, begin, count);
     if (count == 0)
         return;
 
-    uint32_t sourceEvalBegin         = other.evalOffsets_[begin];
-    uint32_t sourceEvalEnd           = other.evalOffsets_[begin + count];
-    uint32_t sourcePolicyBegin       = other.policyOffsets_[begin];
-    uint32_t sourcePolicyEnd         = other.policyOffsets_[begin + count];
-    uint32_t sourcePolicyTargetBegin = other.policyTargetOffsets_[begin];
-    uint32_t sourcePolicyTargetEnd   = other.policyTargetOffsets_[begin + count];
-    checkedOffset(evalTerms_.size(), sourceEvalEnd - sourceEvalBegin, "value terms");
-    checkedOffset(policyCandidates_.size(),
-                  sourcePolicyEnd - sourcePolicyBegin,
-                  "policy candidates");
-    checkedOffset(policyTargets_.size(),
-                  sourcePolicyTargetEnd - sourcePolicyTargetBegin,
-                  "policy targets");
+    checkedOffset(evalTerms_.size(), slice.eval.size(), "value terms");
+    checkedOffset(policyCandidates_.size(), slice.policy.size(), "policy candidates");
+    checkedOffset(policyTargets_.size(), slice.policyTarget.size(), "policy targets");
     uint32_t evalBase         = static_cast<uint32_t>(evalTerms_.size());
     uint32_t policyBase       = static_cast<uint32_t>(policyCandidates_.size());
     uint32_t policyTargetBase = static_cast<uint32_t>(policyTargets_.size());
 
     boardSizes_.insert(boardSizes_.end(),
                        other.boardSizes_.begin() + begin,
-                       other.boardSizes_.begin() + begin + count);
+                       other.boardSizes_.begin() + slice.sampleEnd);
     results_.insert(results_.end(),
                     other.results_.begin() + begin,
-                    other.results_.begin() + begin + count);
+                    other.results_.begin() + slice.sampleEnd);
     staticEvals_.insert(staticEvals_.end(),
                         other.staticEvals_.begin() + begin,
-                        other.staticEvals_.begin() + begin + count);
+                        other.staticEvals_.begin() + slice.sampleEnd);
     bestCandidates_.insert(bestCandidates_.end(),
                            other.bestCandidates_.begin() + begin,
-                           other.bestCandidates_.begin() + begin + count);
+                           other.bestCandidates_.begin() + slice.sampleEnd);
     evalTerms_.insert(evalTerms_.end(),
-                      other.evalTerms_.begin() + sourceEvalBegin,
-                      other.evalTerms_.begin() + sourceEvalEnd);
+                      other.evalTerms_.begin() + slice.eval.begin,
+                      other.evalTerms_.begin() + slice.eval.end);
     policyCandidates_.insert(policyCandidates_.end(),
-                             other.policyCandidates_.begin() + sourcePolicyBegin,
-                             other.policyCandidates_.begin() + sourcePolicyEnd);
+                             other.policyCandidates_.begin() + slice.policy.begin,
+                             other.policyCandidates_.begin() + slice.policy.end);
     policyTargets_.insert(policyTargets_.end(),
-                          other.policyTargets_.begin() + sourcePolicyTargetBegin,
-                          other.policyTargets_.begin() + sourcePolicyTargetEnd);
+                          other.policyTargets_.begin() + slice.policyTarget.begin,
+                          other.policyTargets_.begin() + slice.policyTarget.end);
 
     for (size_t i = 1; i <= count; i++)
-        evalOffsets_.push_back(evalBase + other.evalOffsets_[begin + i] - sourceEvalBegin);
+        evalOffsets_.push_back(evalBase + other.evalOffsets_[begin + i] - slice.eval.begin);
     for (size_t i = 1; i <= count; i++)
-        policyOffsets_.push_back(policyBase + other.policyOffsets_[begin + i] - sourcePolicyBegin);
+        policyOffsets_.push_back(policyBase + other.policyOffsets_[begin + i] - slice.policy.begin);
     for (size_t i = 1; i <= count; i++)
         policyTargetOffsets_.push_back(policyTargetBase + other.policyTargetOffsets_[begin + i]
-                                       - sourcePolicyTargetBegin);
+                                       - slice.policyTarget.begin);
 }
 
 size_t PreparedCorpus::appendRangePeakCapacityBytes(const PreparedCorpus &other,
                                                     size_t                begin,
                                                     size_t                count) const
 {
-    if (begin > other.size() || count > other.size() - begin)
-        throw std::out_of_range("prepared corpus sample range is out of bounds");
-    uint32_t sourceEvalBegin         = other.evalOffsets_[begin];
-    uint32_t sourceEvalEnd           = other.evalOffsets_[begin + count];
-    uint32_t sourcePolicyBegin       = other.policyOffsets_[begin];
-    uint32_t sourcePolicyEnd         = other.policyOffsets_[begin + count];
-    uint32_t sourcePolicyTargetBegin = other.policyTargetOffsets_[begin];
-    uint32_t sourcePolicyTargetEnd   = other.policyTargetOffsets_[begin + count];
+    const SliceBounds slice = checkedSlice(other, begin, count);
 
     size_t total = capacityBytes();
     size_t peak  = total;
@@ -267,35 +278,25 @@ size_t PreparedCorpus::appendRangePeakCapacityBytes(const PreparedCorpus &other,
     plan(bestCandidates_.capacity(), samplesRequired, sizeof(bestCandidates_[0]));
     plan(evalOffsets_.capacity(), offsetsRequired, sizeof(evalOffsets_[0]));
     plan(evalTerms_.capacity(),
-         checkedSizeSum(evalTerms_.size(), sourceEvalEnd - sourceEvalBegin, "value term"),
+         checkedSizeSum(evalTerms_.size(), slice.eval.size(), "value term"),
          sizeof(evalTerms_[0]));
     plan(policyOffsets_.capacity(), offsetsRequired, sizeof(policyOffsets_[0]));
     plan(policyCandidates_.capacity(),
-         checkedSizeSum(policyCandidates_.size(),
-                        sourcePolicyEnd - sourcePolicyBegin,
-                        "policy candidate"),
+         checkedSizeSum(policyCandidates_.size(), slice.policy.size(), "policy candidate"),
          sizeof(policyCandidates_[0]));
     plan(policyTargetOffsets_.capacity(), offsetsRequired, sizeof(policyTargetOffsets_[0]));
     plan(policyTargets_.capacity(),
-         checkedSizeSum(policyTargets_.size(),
-                        sourcePolicyTargetEnd - sourcePolicyTargetBegin,
-                        "policy target"),
+         checkedSizeSum(policyTargets_.size(), slice.policyTarget.size(), "policy target"),
          sizeof(policyTargets_[0]));
     return peak;
 }
 
 void PreparedCorpus::reserveAppendRange(const PreparedCorpus &other, size_t begin, size_t count)
 {
-    if (begin > other.size() || count > other.size() - begin)
-        throw std::out_of_range("prepared corpus sample range is out of bounds");
-    uint32_t sourceEvalBegin         = other.evalOffsets_[begin];
-    uint32_t sourceEvalEnd           = other.evalOffsets_[begin + count];
-    uint32_t sourcePolicyBegin       = other.policyOffsets_[begin];
-    uint32_t sourcePolicyEnd         = other.policyOffsets_[begin + count];
-    uint32_t sourcePolicyTargetBegin = other.policyTargetOffsets_[begin];
-    uint32_t sourcePolicyTargetEnd   = other.policyTargetOffsets_[begin + count];
-    size_t   samplesRequired         = checkedSizeSum(size(), count, "sample");
-    size_t   offsetsRequired         = checkedSizeSum(samplesRequired, 1, "offset");
+    const SliceBounds slice = checkedSlice(other, begin, count);
+
+    size_t samplesRequired = checkedSizeSum(size(), count, "sample");
+    size_t offsetsRequired = checkedSizeSum(samplesRequired, 1, "offset");
 
     boardSizes_.reserve(growthCapacity(boardSizes_.capacity(), samplesRequired));
     results_.reserve(growthCapacity(results_.capacity(), samplesRequired));
@@ -304,18 +305,15 @@ void PreparedCorpus::reserveAppendRange(const PreparedCorpus &other, size_t begi
     evalOffsets_.reserve(growthCapacity(evalOffsets_.capacity(), offsetsRequired));
     evalTerms_.reserve(growthCapacity(
         evalTerms_.capacity(),
-        checkedSizeSum(evalTerms_.size(), sourceEvalEnd - sourceEvalBegin, "value term")));
+        checkedSizeSum(evalTerms_.size(), slice.eval.size(), "value term")));
     policyOffsets_.reserve(growthCapacity(policyOffsets_.capacity(), offsetsRequired));
-    policyCandidates_.reserve(growthCapacity(policyCandidates_.capacity(),
-                                             checkedSizeSum(policyCandidates_.size(),
-                                                            sourcePolicyEnd - sourcePolicyBegin,
-                                                            "policy candidate")));
+    policyCandidates_.reserve(growthCapacity(
+        policyCandidates_.capacity(),
+        checkedSizeSum(policyCandidates_.size(), slice.policy.size(), "policy candidate")));
     policyTargetOffsets_.reserve(growthCapacity(policyTargetOffsets_.capacity(), offsetsRequired));
-    policyTargets_.reserve(
-        growthCapacity(policyTargets_.capacity(),
-                       checkedSizeSum(policyTargets_.size(),
-                                      sourcePolicyTargetEnd - sourcePolicyTargetBegin,
-                                      "policy target")));
+    policyTargets_.reserve(growthCapacity(
+        policyTargets_.capacity(),
+        checkedSizeSum(policyTargets_.size(), slice.policyTarget.size(), "policy target")));
 }
 
 PreparedCorpus PreparedCorpus::fromSections(std::vector<uint8_t>          boardSizes,
