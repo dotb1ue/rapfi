@@ -509,7 +509,6 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
     assert(pieceColor == BLACK || pieceColor == WHITE);
 
     using FeatB     = Batch<FeatureDim, int16_t>;
-    using ConvB     = Batch<ConvDim, int16_t>;
     const auto maps = this->prepareMoveMaps(x, y, mode);
 
     struct OnePointChange
@@ -625,47 +624,13 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
             newFeats[b] = I16Op::max(newFeats[b], I16Op::setzero());
         }
 
-        // Update mapConv
-        for (int b = 0; b < ConvB::NumBatch; b++) {
-            oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
-            newFeats[b] = I16Op::slli<2>(newFeats[b]);  // mul 4
-        }
-        auto scatter = [&](auto index) {
-            for (int dy = 0; dy <= 2; dy++) {
-                for (int dx = 0; dx <= 2; dx++) {
-                    auto *convWeightBase = w.head.feature_dwconv_weight[8 - dy * 3 - dx];
-                    auto *convBase       = this->mapConv[index(dy, dx)].data();
-                    for (int b = 0; b < ConvB::NumBatch; b++) {
-                        auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
-                        auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
-                                                     I16Op::mulhi(convW, oldFeats[b]));
-                        auto convPtr    = convBase + b * ConvB::RegWidth;
-                        I16LS::store(convPtr, I16Op::add(I16LS::load(convPtr), deltaConvF));
-                    }
-                }
-            }
-        };
-        if (xi > 0 && xi < boardSizeSub1 && yi > 0 && yi < boardSizeSub1) {
-            // All nine outputs are in this move's dense rectangle.
-            const int width = maps.box.x1 - maps.box.x0;
-            const int first = maps.start.outer + (yi - maps.box.y0) * width + (xi - maps.box.x0);
-            scatter([&](int dy, int dx) { return first + dy * width + dx; });
-        }
-        else {
-            const auto *indices = maps.outer + yi * this->outerBoardSize + xi;
-            scatter([&](int dy, int dx) { return indices[dy * this->outerBoardSize + dx]; });
-        }
-
-        // Update valueSum
-        for (int b = ConvB::NumBatch; b < FeatB::NumBatch; b++) {
-            auto deltaF             = I16Op::sub(newFeats[b], oldFeats[b]);
-            auto [deltaF0, deltaF1] = Convert<int16_t, int32_t>::convert(deltaF);
-
-            const int offset   = 2 * b;
-            auto     &vGroup   = vSumGroup[this->groupIndex[yi]][this->groupIndex[xi]];
-            vGroup[offset + 0] = I32Op::add(vGroup[offset + 0], deltaF0);
-            vGroup[offset + 1] = I32Op::add(vGroup[offset + 1], deltaF1);
-        }
+        this->accumulatePoint(w.head.feature_dwconv_weight,
+                              maps,
+                              xi,
+                              yi,
+                              oldFeats,
+                              newFeats,
+                              vSumGroup);
     }
 
     ++this->currentVersion;

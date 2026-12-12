@@ -282,6 +282,67 @@ struct MixAccumulatorState
         uint16_t  outerEnd;
     };
 
+    using Kernel = int16_t[9][FeatDWConvDim];
+
+    template <class Index>
+    FORCE_INLINE void
+    scatter(const Kernel &kernel, const I16Op::R *before, const I16Op::R *after, Index index)
+    {
+        using ConvB = Batch<FeatDWConvDim, int16_t>;
+        for (int dy = 0; dy < 3; ++dy) {
+            for (int dx = 0; dx < 3; ++dx) {
+                const auto *weights = kernel[8 - dy * 3 - dx];
+                auto       *out     = mapConv[index(dy, dx)].data();
+                for (int b = 0; b < ConvB::NumBatch; ++b) {
+                    const int  offset = b * ConvB::RegWidth;
+                    const auto w      = I16LS::load(weights + offset);
+                    // Round the two products independently before subtracting.
+                    const auto change =
+                        I16Op::sub(I16Op::mulhi(w, after[b]), I16Op::mulhi(w, before[b]));
+                    I16LS::store(out + offset, I16Op::add(I16LS::load(out + offset), change));
+                }
+            }
+        }
+    }
+
+    FORCE_INLINE void accumulatePoint(const Kernel   &kernel,
+                                      const MoveMaps &maps,
+                                      int             x,
+                                      int             y,
+                                      I16Op::R       *before,
+                                      I16Op::R       *after,
+                                      GroupDelta     &groups)
+    {
+        using FeatB = Batch<FeatureDim, int16_t>;
+        using ConvB = Batch<FeatDWConvDim, int16_t>;
+        for (int b = 0; b < ConvB::NumBatch; ++b) {
+            before[b] = I16Op::slli<2>(before[b]);
+            after[b]  = I16Op::slli<2>(after[b]);
+        }
+
+        if (x > 0 && x < boardSize - 1 && y > 0 && y < boardSize - 1) {
+            // Each interior tap is a fixed stride from the first output in the rectangle.
+            const int width = maps.box.x1 - maps.box.x0;
+            const int first = maps.start.outer + (y - maps.box.y0) * width + (x - maps.box.x0);
+            scatter(kernel, before, after, [&](int dy, int dx) { return first + dy * width + dx; });
+        }
+        else {
+            const auto *indices = maps.outer + y * outerBoardSize + x;
+            scatter(kernel, before, after, [&](int dy, int dx) {
+                return indices[dy * outerBoardSize + dx];
+            });
+        }
+
+        // The remaining channels bypass the convolution and feed their group directly.
+        auto &group = groups[groupIndex[y]][groupIndex[x]];
+        for (int b = ConvB::NumBatch; b < FeatB::NumBatch; ++b) {
+            const auto delta    = I16Op::sub(after[b], before[b]);
+            const auto [lo, hi] = Convert<int16_t, int32_t>::convert(delta);
+            group[2 * b]        = I32Op::add(group[2 * b], lo);
+            group[2 * b + 1]    = I32Op::add(group[2 * b + 1], hi);
+        }
+    }
+
     MoveMaps prepareMoveMaps(int x, int y, PoolMode mode)
     {
         const int innerSize = boardSize * boardSize;
