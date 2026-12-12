@@ -669,11 +669,29 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
             // All nine outputs are in this move's dense rectangle.
             const int width = maps.box.x1 - maps.box.x0;
             const int first = maps.start.outer + (yi - maps.box.y0) * width + (xi - maps.box.x0);
-            scatter([&](int dy, int dx) { return first + dy * width + dx; });
+            const auto index = [&](int dy, int dx) { return first + dy * width + dx; };
+#if defined(__linux__) && defined(__clang__) && __clang_major__ >= 20 && defined(NDEBUG) \
+    && defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+            if constexpr (FeatureDim == 96 && ConvDim == 32 && ValueDim == 64) {
+                [[clang::always_inline]] scatter(index);
+            }
+            else
+#endif
+                scatter(index);
         }
         else {
             const auto *indices = maps.outer + yi * this->outerBoardSize + xi;
-            scatter([&](int dy, int dx) { return indices[dy * this->outerBoardSize + dx]; });
+            const auto index = [&](int dy, int dx) {
+                return indices[dy * this->outerBoardSize + dx];
+            };
+#if defined(__linux__) && defined(__clang__) && __clang_major__ >= 20 && defined(NDEBUG) \
+    && defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+            if constexpr (FeatureDim == 96 && ConvDim == 32 && ValueDim == 64) {
+                [[clang::always_inline]] scatter(index);
+            }
+            else
+#endif
+                scatter(index);
         }
 
         // Update valueSum
