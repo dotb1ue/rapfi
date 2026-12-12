@@ -650,7 +650,13 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::move(
             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
             newFeats[b] = I16Op::slli<2>(newFeats[b]);  // mul 4
         }
+#if defined(__linux__) && defined(__clang__) && __clang_major__ == 14 && defined(NDEBUG) \
+    && defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+        // Clang 14 supports the function attribute but not the statement form below.
+        auto scatter = [&](auto index) __attribute__((always_inline)) {
+#else
         auto scatter = [&](auto index) {
+#endif
             for (int dy = 0; dy <= 2; dy++) {
                 for (int dx = 0; dx <= 2; dx++) {
                     auto *convWeightBase = w.head.feature_dwconv_weight[8 - dy * 3 - dx];
