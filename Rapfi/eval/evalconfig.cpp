@@ -25,6 +25,9 @@
 #include "mix10nnue.h"
 #include "mix9svqnnue.h"
 
+#include <cstring>
+#include <type_traits>
+
 #ifdef USE_ORT_EVALUATOR
     #include "onnxevaluator.h"
 #endif
@@ -37,6 +40,81 @@ namespace {
 
 using std::filesystem::path;
 using std::filesystem::u8path;
+
+/// Paired-output experiment. Both inputs are complete, color-symmetric VQ networks.
+/// Keep call order, policy masks and accuracy identical across the four selectors.
+class CrossedVQ final : public Evaluator
+{
+public:
+    CrossedVQ(int              size,
+              Rule             rule,
+              Numa::NumaNodeId numaId,
+              const path      &ordinaryFile,
+              const path      &dictionaryFile,
+              bool             useDValue,
+              bool             useDPolicy)
+        : Evaluator(size, rule)
+        , ordinary(mix10::makeEvaluator(size, rule, numaId, ordinaryFile, ordinaryFile, true))
+        , dictionary(mix10::makeEvaluator(size, rule, numaId, dictionaryFile, dictionaryFile, true))
+        , useDValue(useDValue)
+        , useDPolicy(useDPolicy)
+        , shadow(size)
+    {}
+
+    void initEmptyBoard() override
+    {
+        ordinary->initEmptyBoard();
+        dictionary->initEmptyBoard();
+    }
+
+    void syncWithBoard(const Board &board) override
+    {
+        ordinary->syncWithBoard(board);
+        dictionary->syncWithBoard(board);
+    }
+
+    bool tryContinueRoot(const Board &previous, const Board &next) override
+    {
+        const bool o = ordinary->tryContinueRoot(previous, next);
+        const bool d = dictionary->tryContinueRoot(previous, next);
+        return o && d;
+    }
+
+    void beforeMove(const Board &board, Pos pos) override
+    {
+        ordinary->beforeMove(board, pos);
+        dictionary->beforeMove(board, pos);
+    }
+
+    void afterUndo(const Board &board, Pos pos) override
+    {
+        ordinary->afterUndo(board, pos);
+        dictionary->afterUndo(board, pos);
+    }
+
+    int getNumPolicyAccLevel() const override { return ordinary->getNumPolicyAccLevel(); }
+
+    ValueType evaluateValue(const Board &board, AccLevel level) override
+    {
+        const auto o = ordinary->evaluateValue(board, level);
+        const auto d = dictionary->evaluateValue(board, level);
+        return useDValue ? d : o;
+    }
+
+    void evaluatePolicy(const Board &board, PolicyBuffer &out, AccLevel level) override
+    {
+        // Preserve the input mask and bias without reading uninitialized policy entries.
+        static_assert(std::is_trivially_copyable_v<PolicyBuffer>);
+        std::memcpy(&shadow, &out, sizeof(out));
+        ordinary->evaluatePolicy(board, useDPolicy ? shadow : out, level);
+        dictionary->evaluatePolicy(board, useDPolicy ? out : shadow, level);
+    }
+
+private:
+    std::unique_ptr<Evaluator> ordinary, dictionary;
+    const bool                 useDValue, useDPolicy;
+    PolicyBuffer               shadow;
+};
 
 /// Wraps a per-arch construction lambda with the shared weight-entry
 /// iteration, lazy path resolution, and error policy (verbatim behavior of
@@ -125,6 +203,26 @@ EvaluatorMakerFunc makeEvaluatorMaker(EvaluatorWeightsConfig cfg, PathResolver r
                const path      &black,
                const path      &white) {
                 return std::make_unique<mix9svq::Evaluator>(boardSize, rule, numaId, black, white);
+            },
+            true);
+    }
+    else if (cfg.type == "mix10vq-oo" || cfg.type == "mix10vq-od" || cfg.type == "mix10vq-do"
+             || cfg.type == "mix10vq-dd") {
+        const bool useDValue  = cfg.type[cfg.type.size() - 2] == 'd';
+        const bool useDPolicy = cfg.type.back() == 'd';
+        // In paired configs the two path slots always hold ordinary then Dictionary.
+        return wrapEvaluatorMaker(
+            std::move(cfg),
+            std::move(resolvePath),
+            [useDValue, useDPolicy](int              size,
+                                    Rule             rule,
+                                    Numa::NumaNodeId numaId,
+                                    const path      &ordinary,
+                                    const path      &dictionary) {
+                if (ordinary == dictionary)
+                    throw std::runtime_error("paired VQ requires two distinct weight files");
+                return std::make_unique<CrossedVQ>(
+                    size, rule, numaId, ordinary, dictionary, useDValue, useDPolicy);
             },
             true);
     }
