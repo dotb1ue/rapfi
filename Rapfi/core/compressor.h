@@ -37,7 +37,10 @@ public:
     };
 
     /// Wrap an output byte stream for compressed writing.
-    Compressor(std::ostream &ostream, Type type);
+    /// @param lz4CompressionLevel LZ4 frame compression level (LZ4_DEFAULT only).
+    ///     Levels below LZ4HC_CLEVEL_MIN (3) select the fast compressor; the default 3 is
+    ///     the lowest LZ4HC level, trading compression time for smaller output.
+    Compressor(std::ostream &ostream, Type type, int lz4CompressionLevel = 3);
 
     /// Wrap an input byte stream for compressed reading.
     Compressor(std::istream &istream, Type type);

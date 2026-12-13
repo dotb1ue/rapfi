@@ -21,13 +21,12 @@
 #include "../game/board.h"
 #include "../game/scopedmove.h"
 #include "dbconfig.h"
-#include "parallelwalk.h"
+#include "dbsweep.h"
 
 #include <algorithm>
 #include <functional>
 #include <map>
-#include <mutex>
-#include <set>
+#include <stdexcept>
 
 namespace {
 
@@ -59,226 +58,6 @@ depthBoundRank(const DBRecord &record, int overwriteExactBias, int overwriteDept
 inline int mateRank(const DBRecord &record)
 {
     return std::abs((int)record.value) * 2 + (record.bound() == BOUND_EXACT);
-}
-
-/// @brief Iterate all parent keys of a DBKey.
-/// @tparam F the function to receive each parent key, the excluded stone pos and the
-///     child to parent transform. Returns true to terminate the iteration in advance.
-///     Signature is `bool(const DBKey&, const StonePos&, TransformType)`.
-template <typename F = void>
-void iterateParentKeys(DBStorage &storage, const DBKey &key, const F &f)
-{
-    DBKey parentKey;
-    parentKey.rule           = key.rule;
-    parentKey.boardWidth     = key.boardWidth;
-    parentKey.boardHeight    = key.boardHeight;
-    parentKey.sideToMove     = ~key.sideToMove;
-    parentKey.numBlackStones = key.numBlackStones;
-    parentKey.numWhiteStones = key.numWhiteStones;
-
-    const StonePos *excludesBegin, *excludesEnd;
-    if (parentKey.sideToMove == BLACK) {
-        excludesBegin = key.blackStonesBegin();
-        excludesEnd   = key.blackStonesEnd();
-        if (parentKey.numBlackStones == 0)
-            return;
-        parentKey.numBlackStones--;
-    }
-    else {
-        excludesBegin = key.whiteStonesBegin();
-        excludesEnd   = key.whiteStonesEnd();
-        if (parentKey.numWhiteStones == 0)
-            return;
-        parentKey.numWhiteStones--;
-    }
-
-    TransformType parentTransform;
-    for (const StonePos *excludePos = excludesBegin; excludePos < excludesEnd; excludePos++) {
-        auto it = std::copy(key.blackStonesBegin(), excludePos, parentKey.stones);
-        std::copy(excludePos + 1, key.whiteStonesEnd(), it);
-
-        // Make sure we get the smallest parent key
-        toSmallestDBKey(parentKey, &parentTransform);
-
-        if (f(parentKey, *excludePos, parentTransform))
-            return;
-    }
-}
-
-/// Check if this key is referenced by any other key.
-template <typename IsDeletedParentKeyPredicate>
-bool isKeyReferenced(DBStorage &storage, const DBKey &key, IsDeletedParentKeyPredicate pred)
-{
-    bool result = false;
-
-    iterateParentKeys(storage,
-                      key,
-                      [&](const DBKey &parentKey, const StonePos &, TransformType) -> bool {
-                          if (pred(parentKey))
-                              return false;
-
-                          DBRecord record;
-                          if (storage.get(parentKey, record, RECORD_MASK_NONE)) {
-                              result = true;
-                              return true;  // terminate iteration now
-                          }
-
-                          return false;
-                      });
-
-    return result;
-}
-
-/// Shared coordination state for one delChildren operation.
-///
-/// Concurrency model of delChildren: every worker thread walks the same game
-/// tree, each with its own board clone and a thread-specific permutation of the
-/// move order so threads spread over different subtrees. Work is claimed through
-/// the storage itself (a successful get on a not-yet-deleted key); the sets here
-/// only let threads cooperate on subtrees another thread has already claimed:
-///   - deletingKeys[ply] holds keys whose subtree deletion is in progress, so a
-///     thread finding its key already deleted can help delete the children
-///     instead of skipping them.
-///   - checkingKeys holds keys whose NoDeleteRecursive subtree check is in
-///     progress at the split boundary, so other threads skip the redundant walk.
-/// Both are cooperation hints, not correctness requirements: the claiming thread
-/// always finishes its own subtree. Tracking stops below MaxSplitPly since deep
-/// collisions are rare and set contention would outweigh the help.
-struct DeleteChildrenContext
-{
-    /// The deepest ply where deleting/checking subtrees are tracked for sharing.
-    static constexpr int MaxSplitPly = 4;
-
-    std::set<DBKey> deletingKeys[MaxSplitPly];
-    std::set<DBKey> checkingKeys;
-    std::mutex      mutex[MaxSplitPly + 1];  // [ply] guards deletingKeys[ply],
-                                             // [MaxSplitPly] guards checkingKeys
-};
-
-/// Delete all children of a board position from the database storage.
-template <bool ParentDeleted>
-void recursiveDeleteChildren(DeleteChildrenContext                              &ctx,
-                             DBStorage                                          &storage,
-                             Board                                              &board,
-                             Rule                                                rule,
-                             const std::function<DBClient::DelType(DBRecord &)> &deleteFilter,
-                             int                                                 threadId,
-                             int                                                 ply)
-{
-    if (board.movesLeft() == 0)
-        return;
-
-    constexpr int MaxSplitPly  = DeleteChildrenContext::MaxSplitPly;
-    auto &[deletingKeys, checkingKeys, mutex] = ctx;
-
-    DBKey thisKey;
-    if constexpr (ParentDeleted)
-        thisKey = constructDBKey(board, rule);
-
-    // Find all potential children of this board position, spread over subtrees
-    std::vector<Pos> toDeletePos;
-    toDeletePos.reserve(board.movesLeft());
-    FOR_EVERY_EMPTY_POS(&board, pos)
-    {
-        toDeletePos.push_back(pos);
-    }
-    permuteForThread(toDeletePos, threadId);
-
-    // Delete all children
-    DBKey    key;
-    DBRecord record;
-    for (auto pos : toDeletePos) {
-        board.move(rule, pos);
-
-        key = constructDBKey(board, rule);
-
-        if (storage.get(key, record, deleteFilter ? RECORD_MASK_LVDB : RECORD_MASK_NONE)) {
-            switch (deleteFilter ? deleteFilter(record) : DBClient::DelType::DeleteRecursive) {
-            default: break;
-            case Database::DBClient::DelType::NoDeleteRecursive: {
-                bool recursiveCheck = true;
-                if (ply == MaxSplitPly) {
-                    std::lock_guard lock(mutex[ply]);
-                    if (checkingKeys.find(key) != checkingKeys.end())
-                        recursiveCheck = false;
-                }
-
-                if (recursiveCheck) {
-                    std::pair<std::set<DBKey>::iterator, bool> insertedResult;
-                    if (ply == MaxSplitPly) {
-                        std::lock_guard lock(mutex[ply]);
-                        insertedResult = checkingKeys.insert(key);
-                    }
-
-                    // Recursive check all children of this key
-                    recursiveDeleteChildren<true>(ctx,
-                                                  storage,
-                                                  board,
-                                                  rule,
-                                                  deleteFilter,
-                                                  threadId,
-                                                  ply + 1);
-
-                    if (ply == MaxSplitPly && insertedResult.second) {
-                        std::lock_guard lock(mutex[ply]);
-                        checkingKeys.erase(insertedResult.first);
-                    }
-                }
-
-            } break;
-            case Database::DBClient::DelType::DeleteRecursive: {
-                bool shouldDelete;
-                if constexpr (ParentDeleted)
-                    shouldDelete = !isKeyReferenced(storage, key, [&thisKey](const DBKey &key) {
-                        return key == thisKey;
-                    });
-                else
-                    shouldDelete =
-                        !isKeyReferenced(storage, key, [](const DBKey &key) { return false; });
-
-                if (shouldDelete) {
-                    // Delete this key first so we can delete its children
-                    storage.del(key);
-
-                    std::pair<std::set<DBKey>::iterator, bool> insertedResult;
-                    if (ply < MaxSplitPly) {
-                        std::lock_guard lock(mutex[ply]);
-                        insertedResult = deletingKeys[ply].insert(key);
-                    }
-
-                    // Find all children of this key and delete them
-                    recursiveDeleteChildren<false>(ctx,
-                                                   storage,
-                                                   board,
-                                                   rule,
-                                                   nullptr,
-                                                   threadId,
-                                                   ply + 1);
-
-                    if (ply < MaxSplitPly && insertedResult.second) {
-                        std::lock_guard lock(mutex[ply]);
-                        deletingKeys[ply].erase(insertedResult.first);
-                    }
-                }
-            } break;
-            }
-        }
-        // Help other threads to delete current key if they are deleting it but not finished yet
-        else if (ply < MaxSplitPly) {
-            bool shouldDelete = false;
-            {
-                std::lock_guard lock(mutex[ply]);
-                if (deletingKeys[ply].find(key) != deletingKeys[ply].end())
-                    shouldDelete = true;
-            }
-
-            if (shouldDelete)
-                // Find all children of this key and delete them
-                recursiveDeleteChildren<false>(ctx, storage, board, rule, nullptr, threadId, ply + 1);
-        }
-
-        board.undo(rule);
-    }
 }
 
 /// Check if a DBKey is symmetry under the given transform.
@@ -422,6 +201,60 @@ void toSmallestDBKey(DBKey &key, TransformType *transType)
         *transType = static_cast<TransformType>(smallestIndex);
 }
 
+Detail::ParentKeyGenerator::ParentKeyGenerator(const DBKey &key) : key(key)
+{
+    assert(key.boardWidth == key.boardHeight);
+    // Sort each child symmetry once; removing one occurrence preserves its order.
+    for (int trans = IDENTITY + 1; trans < TRANS_NB; trans++) {
+        StonePos *stones   = transformedStones[trans - 1];
+        size_t    numStones = 0;
+        for (const StonePos *pos = key.blackStonesBegin(); pos < key.whiteStonesEnd(); pos++) {
+            Pos transformedPos =
+                applyTransform({pos->x, pos->y}, key.boardWidth, (TransformType)trans);
+            stones[numStones++] = {transformedPos.x(), transformedPos.y()};
+        }
+        std::sort(stones, stones + key.numBlackStones, std::less<StonePos>());
+        std::sort(stones + key.numBlackStones, stones + key.numStones(), std::less<StonePos>());
+    }
+}
+
+TransformType Detail::ParentKeyGenerator::makeParent(const StonePos *excludePos,
+                                                    DBKey          &parentKey) const
+{
+    auto it = std::copy(key.blackStonesBegin(), excludePos, parentKey.stones);
+    std::copy(excludePos + 1, key.whiteStonesEnd(), it);
+    TransformType smallestTransform = IDENTITY;
+
+    for (int trans = IDENTITY + 1; trans < TRANS_NB; trans++) {
+        const StonePos *stones = transformedStones[trans - 1];
+        Pos transformedPos =
+            applyTransform({excludePos->x, excludePos->y}, key.boardWidth, (TransformType)trans);
+        StonePos excluded {transformedPos.x(), transformedPos.y()};
+        const bool removeBlack = parentKey.sideToMove == BLACK;
+        const StonePos *begin = stones + (removeBlack ? 0 : key.numBlackStones);
+        const StonePos *end = stones + (removeBlack ? key.numBlackStones : key.numStones());
+        const StonePos *excludedIt = std::lower_bound(begin, end, excluded);
+        assert(excludedIt != end && *excludedIt == excluded);
+
+        // Removing any one equal occurrence preserves repeated-coordinate keys.
+        // Compare bytes, just as DBKey does, and retain the first transform on ties.
+        size_t prefixBytes = (excludedIt - stones) * sizeof(StonePos);
+        size_t suffixBytes = (stones + key.numStones() - excludedIt - 1) * sizeof(StonePos);
+        int comparison = std::memcmp(stones, parentKey.stones, prefixBytes);
+        if (comparison == 0)
+            comparison = std::memcmp(excludedIt + 1,
+                                     reinterpret_cast<const char *>(parentKey.stones)
+                                         + prefixBytes,
+                                     suffixBytes);
+        if (comparison < 0) {
+            auto next = std::copy(stones, excludedIt, parentKey.stones);
+            std::copy(excludedIt + 1, stones + key.numStones(), next);
+            smallestTransform = (TransformType)trans;
+        }
+    }
+    return smallestTransform;
+}
+
 bool checkOverwrite(const DBRecord &oldRecord,
                     const DBRecord &newRecord,
                     OverwriteRule   owRule,
@@ -518,7 +351,14 @@ bool DBClient::query(const Board &board, Rule rule, DBRecord &record)
     return false;
 }
 
-std::vector<std::pair<Pos, DBRecord>> DBClient::queryChildren(const Board &board, Rule rule)
+bool canPlayDatabasePass(const Board &board)
+{
+    return board.passMoveCount() < board.cellCount()
+           && (board.ply() == 0 || board.getLastMove() != Pos::PASS);
+}
+
+std::vector<std::pair<Pos, DBRecord>>
+DBClient::queryChildren(const Board &board, Rule rule, bool includePass)
 {
     DBRecord record;
 
@@ -531,6 +371,11 @@ std::vector<std::pair<Pos, DBRecord>> DBClient::queryChildren(const Board &board
         ScopedRuleMove probe(board, rule, pos);
         if (query(board, rule, record))
             childRecords.emplace_back(pos, record);
+    }
+    if (includePass && canPlayDatabasePass(board)) {
+        ScopedRuleMove probe(board, rule, Pos::PASS);
+        if (query(board, rule, record))
+            childRecords.emplace_back(Pos::PASS, record);
     }
     return childRecords;
 }
@@ -590,19 +435,11 @@ std::vector<std::pair<Pos, std::string>> DBClient::queryBoardTexts(const Board &
 
 void DBClient::setBoardText(const Board &board, Rule rule, Pos pos, std::string text)
 {
-    if (!board.isLegal(pos))
+    if (pos == Pos::PASS || !board.isLegal(pos))
         return;
 
-    DBRecord record, childRecord;
-    if (!query(board, rule, record))
-        record = DBRecord {LABEL_NONE};
-
-    {
-        ScopedRuleMove probe(board, rule, pos);
-        // Add new child record for board text
-        if (!text.empty() && !query(board, rule, childRecord))
-            save(board, rule, DBRecord {LABEL_NONE}, OverwriteRule::Always);
-    }
+    DBRecord record {};
+    bool     exists = query(board, rule, record);
 
     // Find the smallest canonical pos considering symmetries to set board text
     TransformType parentTrans;
@@ -610,6 +447,24 @@ void DBClient::setBoardText(const Board &board, Rule rule, Pos pos, std::string 
     Pos           canonicalPos = CanonicalPosMapper(parentKey, board.size(), parentTrans)(pos);
 
     record.setBoardText(canonicalPos, text);
+    if (record.text.size() > MaxRecordTextLength)
+        throw std::length_error("Board annotation not saved: the resulting record is "
+                                + std::to_string(record.text.size())
+                                + " bytes, over the 65,530-byte limit.");
+    bool hasText = !record.boardText(canonicalPos).empty();
+    if (!exists && !hasText)
+        return;
+
+    if (hasText) {
+        ScopedRuleMove probe(board, rule, pos);
+        DBRecord       childRecord;
+        // The annotation belongs to the parent; its missing child is a scaffold.
+        if (!query(board, rule, childRecord))
+            save(board, rule, DBRecord {}, OverwriteRule::Always);
+    }
+
+    if (record.isNull() && !record.text.empty())
+        record.label = LABEL_NONE;
     save(board, rule, record, OverwriteRule::Always);
 }
 
@@ -696,26 +551,27 @@ void DBClient::del(const Board &board, Rule rule)
     // Try find this database entry in dbCache
     if (auto entryCache = dbCache.get(hashKey); entryCache) {
         storage.del(entryCache->key);
-        iterateParentKeys(storage, entryCache->key, deleteParentBoardText);
+        iterateParentKeys(entryCache->key, deleteParentBoardText);
         dbCache.remove(hashKey);
     }
     else {
         DBKey dbKey = constructDBKey(board, rule);
         storage.del(dbKey);
-        iterateParentKeys(storage, dbKey, deleteParentBoardText);
+        iterateParentKeys(dbKey, deleteParentBoardText);
     }
 }
 
 void DBClient::delChildren(const Board                       &board,
                            Rule                               rule,
-                           std::function<DelType(DBRecord &)> deleteFilter)
+                           std::function<DelType(DBRecord &)> deleteFilter,
+                           BranchScope                        scope)
 {
     sync();  // clear all cached records first
 
-    DeleteChildrenContext ctx;
-    parallelWalkOnBoardClones(board, [this, rule, &deleteFilter, &ctx](Board &board, int id) {
-        recursiveDeleteChildren<true>(ctx, storage, board, rule, deleteFilter, id, 0);
-    });
+    // Filtered sweeps follow stored chains in the requested scope. IncludePass
+    // settles each twin pair before propagating retained gateways; see
+    // sweepDeleteChildren for the parent and callback rules.
+    sweepDeleteChildren(storage, constructDBKey(board, rule), deleteFilter, true, scope);
 
     DBRecord parentRecord;
     if (query(board, rule, parentRecord)) {

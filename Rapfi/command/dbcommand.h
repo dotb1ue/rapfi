@@ -19,17 +19,16 @@
 #pragma once
 
 #include "../core/pos.h"  // Pos (parseLegalCoord)
+#include "../database/dbclient.h"
 
 #include <filesystem>
+#include <functional>
 #include <iostream>  // std::cin default argument
 #include <optional>
 
 class Board;  // forward declaration
 namespace Search {
 struct SearchOptions;  // forward declaration (searchcommon.h)
-}
-namespace Database {
-class DBStorage;  // forward declaration
 }
 
 namespace Command {
@@ -42,15 +41,12 @@ namespace Command {
 /// a path argument).
 std::filesystem::path readPathFromInput(std::istream &in = std::cin);
 
-/// Detects an illegal consecutive pass: returns true (after ERRORL) if the
-/// last move was already a pass, false otherwise. (The name reads oddly - true
-/// means "reject"; parseLegalCoord treats a true result as failure. Moved
-/// verbatim; parseLegalCoord depends on it.)
+/// Returns true (after ERRORL) when the last move was already a pass.
+/// Call only before applying another pass, to reject consecutive passes.
 bool checkLastMoveIsNotPass(Board &board);
 
-/// Parses one coordinate from the stream and validates it against the board
-/// (moved verbatim; used by TURN/BOARD in gomocup.cpp and by the DB position
-/// handlers here).
+/// Parses one coordinate, allowing an empty cell or a non-consecutive pass.
+/// Shared by TURN/BOARD in gomocup.cpp and the database position handlers.
 std::optional<Pos> parseLegalCoord(std::istream &is, Board &board);
 
 /// Everything a gomocup database protocol handler needs from the protocol
@@ -84,9 +80,21 @@ void queryDatabaseText(DBCommandContext &ctx, bool getPosition);
 void editDatabaseTVD(DBCommandContext &ctx);
 void editDatabaseText(DBCommandContext &ctx);
 void editDatabaseBoardLabel(DBCommandContext &ctx);
-void deleteDatabaseAll(DBCommandContext &ctx, bool getPosition);
+void deleteDatabaseAll(DBCommandContext &ctx,
+                       bool getPosition,
+                       Database::BranchScope scope = Database::BranchScope::StrictAlternation);
 void deleteDatabaseOne(DBCommandContext &ctx, bool getPosition);
-void splitDatabase(DBCommandContext &ctx);
+
+/// Parses one delete-filter type token (W/L/WL/WLD/NONWL/NONWLD/WLNOSTEP/
+/// WLINSTEP <step>, each optionally suffixed with RECURSIVE) and builds the
+/// DelType filter for DBClient::delChildren: matching records are deleted
+/// with their branch, the rest are kept (RECURSIVE keeps filtering below
+/// them). Returns nullopt, after reporting, when the syntax is invalid.
+/// Shared between the protocol's YXDELETEDATABASEALL and the database tool.
+std::optional<std::function<::Database::DBClient::DelType(::Database::DBRecord &)>>
+parseDeleteFilter(std::istream &in);
+void splitDatabase(DBCommandContext &ctx,
+                   Database::BranchScope scope = Database::BranchScope::StrictAlternation);
 void mergeDatabase(DBCommandContext &ctx);
 
 }  // namespace Command

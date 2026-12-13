@@ -40,6 +40,81 @@ DBKey constructDBKey(const Board &board, Rule rule, TransformType *transType = n
 /// @param transType The pointer to acquire the applied transform type.
 void toSmallestDBKey(DBKey &key, TransformType *transType = nullptr);
 
+namespace Detail {
+
+/// Reuse each sorted square-board symmetry when removing last-mover stones.
+class ParentKeyGenerator
+{
+public:
+    explicit ParentKeyGenerator(const DBKey &key);
+    TransformType makeParent(const StonePos *excludePos, DBKey &parentKey) const;
+
+private:
+    const DBKey &key;
+    StonePos     transformedStones[TRANS_NB - 1][MAX_MOVES];
+};
+
+}  // namespace Detail
+
+/// @brief Iterate all game-tree parent keys of a DBKey: remove one stone of the
+///     last-mover color and canonicalize the remainder. Pass moves are not
+///     considered, matching the board-walk operations built on top of this.
+/// @tparam F the function to receive each parent key, the excluded stone pos and
+///     the child to parent transform. Returns true to terminate the iteration in
+///     advance. Signature is `bool(const DBKey&, const StonePos&, TransformType)`.
+template <typename F>
+void iterateParentKeys(const DBKey &key, const F &f)
+{
+    DBKey parentKey;
+    parentKey.rule           = key.rule;
+    parentKey.boardWidth     = key.boardWidth;
+    parentKey.boardHeight    = key.boardHeight;
+    parentKey.sideToMove     = ~key.sideToMove;
+    parentKey.numBlackStones = key.numBlackStones;
+    parentKey.numWhiteStones = key.numWhiteStones;
+
+    const StonePos *excludesBegin, *excludesEnd;
+    if (parentKey.sideToMove == BLACK) {
+        excludesBegin = key.blackStonesBegin();
+        excludesEnd   = key.blackStonesEnd();
+        if (parentKey.numBlackStones == 0)
+            return;
+        parentKey.numBlackStones--;
+    }
+    else {
+        excludesBegin = key.whiteStonesBegin();
+        excludesEnd   = key.whiteStonesEnd();
+        if (parentKey.numWhiteStones == 0)
+            return;
+        parentKey.numWhiteStones--;
+    }
+
+    // Preserve the existing per-parent transform behavior for rectangular keys.
+    // An excluded stone need not be transformable when its remaining parent is.
+    if (key.boardWidth != key.boardHeight) {
+        TransformType parentTransform;
+        for (const StonePos *excludePos = excludesBegin; excludePos < excludesEnd; excludePos++) {
+            auto it = std::copy(key.blackStonesBegin(), excludePos, parentKey.stones);
+            std::copy(excludePos + 1, key.whiteStonesEnd(), it);
+            toSmallestDBKey(parentKey, &parentTransform);
+            if (f(parentKey, *excludePos, parentTransform))
+                return;
+        }
+        return;
+    }
+
+    Detail::ParentKeyGenerator generator(key);
+    for (const StonePos *excludePos = excludesBegin; excludePos < excludesEnd; excludePos++) {
+        TransformType parentTransform = generator.makeParent(excludePos, parentKey);
+        if (f(parentKey, *excludePos, parentTransform))
+            return;
+    }
+}
+
+/// Whether the actual Board history permits a database PASS child: no consecutive
+/// PASS and fewer PASS moves than board cells. Board::isLegal has a broader contract.
+bool canPlayDatabasePass(const Board &board);
+
 /// Checks whether new record satisfy the overwrite condition
 /// Both oldRecord and newRecord should have valid label, value, depth, bound.
 bool checkOverwrite(const DBRecord &oldRecord,
@@ -80,10 +155,13 @@ public:
     /// @return Whether current position exists in the database.
     bool query(const Board &board, Rule rule, DBRecord &record);
 
-    /// Query all existing children of the current position.
-    /// @return The list of all children, in forms of (Pos, Record).
-    ///     The list is sorted by Pos's board traversal order (ascending order).
-    std::vector<std::pair<Pos, DBRecord>> queryChildren(const Board &board, Rule rule);
+    /// Query existing ordinary children, optionally including a legal PASS child.
+    /// @param includePass Append a PASS child allowed by the actual Board history.
+    ///     Defaults to ordinary moves only, including for search consumers.
+    /// @return Ordinary (Pos, Record) children in ascending board traversal order,
+    ///     followed by the optional PASS child when requested.
+    std::vector<std::pair<Pos, DBRecord>>
+    queryChildren(const Board &board, Rule rule, bool includePass = false);
 
     /// Query the utf-8 board text of every legal empty pos on board.
     /// @return The list of all children, in forms of (Pos, Text).
@@ -91,6 +169,8 @@ public:
     std::vector<std::pair<Pos, std::string>> queryBoardTexts(const Board &board, Rule rule);
 
     /// Update the utf-8 board text of an empty pos on board.
+    /// PASS and illegal positions are ignored because they have no board-text coordinate.
+    /// Throws std::length_error before changing either record if the combined text is too long.
     void setBoardText(const Board &board, Rule rule, Pos pos, std::string text);
 
     /// Save a new DBRecord of current position into the database.
@@ -111,9 +191,13 @@ public:
     };
     /// Delete all children DBRecords of current position from the database.
     /// @param deleteFilter If not null, only delete children that satisfy the filter.
+    /// @note IncludePass filters follow canonical stored ordinary/PASS chains.
+    ///     A retained recursive gateway may delete its PASS twin without a reverse
+    ///     cascade into itself. See sweepDeleteChildren for callback and parent rules.
     void delChildren(const Board                       &board,
                      Rule                               rule,
-                     std::function<DelType(DBRecord &)> deleteFilter = nullptr);
+                     std::function<DelType(DBRecord &)> deleteFilter = nullptr,
+                     BranchScope scope = BranchScope::StrictAlternation);
 
     /// Sync all recently added records to the database backend.
     /// @param clearCache If true, all old cache will be cleared so records will be refetched.

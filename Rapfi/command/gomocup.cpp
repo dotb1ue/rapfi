@@ -329,10 +329,12 @@ void getOption()
     }
     else if (token == "USEDATABASE") {
         std::cin >> val;
-        if (val == 1)
-            Search::Engine.setupDatabase(Database::createDBStorage(Database::DatabaseCfg));
-        else
+        if (val != 1)
             Search::Engine.setupDatabase(nullptr);
+        else if (!Search::Engine.dbStorage()) {
+            if (auto storage = Database::createDBStorage(Database::DatabaseCfg))
+                Search::Engine.setupDatabase(std::move(storage));
+        }
     }
     /////////////////////////////////////////////////
     // Other Extension
@@ -453,10 +455,11 @@ void setDatabase()
 {
     auto databasePath = readPathFromInput();
     if (!databasePath.empty() && !Database::DatabaseCfg.type.empty()) {
-        Database::DatabaseCfg.url     = databasePath.u8string();
-        auto newDatabaseStorage = Database::createDBStorage(Database::DatabaseCfg);
-        if (newDatabaseStorage)
+        auto url = databasePath.u8string();
+        if (auto newDatabaseStorage = Database::createDBStorage(Database::DatabaseCfg, url)) {
             Search::Engine.setupDatabase(std::move(newDatabaseStorage));
+            Database::DatabaseCfg.url = std::move(url);
+        }
     }
 }
 
@@ -926,8 +929,10 @@ bool runProtocol()
     else if (cmd == "YXEDITLABELDATABASE") CheckBoardOK([] { auto ctx = dbCommandContext(); editDatabaseBoardLabel(ctx); });
     else if (cmd == "YXDELETEDATABASEONE") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseOne(ctx, true); });
     else if (cmd == "YXDELETEDATABASEALL") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true); });
+    else if (cmd == "YXDELETEDATABASEALLPASS") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true, Database::BranchScope::IncludePass); });
     else if (cmd == "YXSEARCHDEFEND")      CheckBoardOK(searchDefend);
     else if (cmd == "YXDBSPLIT")           CheckBoardOK([] { auto ctx = dbCommandContext(); splitDatabase(ctx); });
+    else if (cmd == "YXDBSPLITPASS")       CheckBoardOK([] { auto ctx = dbCommandContext(); splitDatabase(ctx, Database::BranchScope::IncludePass); });
     else if (cmd == "YXDBMERGE")           CheckBoardOK([] { auto ctx = dbCommandContext(); mergeDatabase(ctx); });
     else if (cmd == "SWAP2BOARD")          CheckBoardOK(swap2board);
     else if (cmd == "TRACEBOARD")          CheckBoardOK(traceBoard);

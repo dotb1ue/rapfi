@@ -140,7 +140,7 @@ std::filesystem::path resolvedConfigPath;
 
 bool allowInternalConfig = true;
 
-bool loadConfig()
+bool loadConfig(bool attachDatabase)
 {
     // An empty config path (e.g. a bare RELOADCONFIG) means "no external
     // config": appending it to the binary directory would name the directory
@@ -176,13 +176,13 @@ bool loadConfig()
             return false;
         }
         MESSAGEL("Load config from " << pathToConsoleString(resolvedConfigPath));
-        success = Config::loadConfig(configFile);
+        success = Config::loadConfig(configFile, attachDatabase);
     }
     // Fallback to internal config if the external config failed to load.
     else if (allowInternalConfig) {
         if (!Config::InternalConfig.empty()) {
             std::istringstream internalConfig(Config::InternalConfig);
-            success = Config::loadConfig(internalConfig);
+            success = Config::loadConfig(internalConfig, attachDatabase);
         }
         else
             ERRORL("This version is not built with an internal config. "

@@ -209,8 +209,9 @@ void readValueModel(const cpptoml::table &t, SetterType setter);
 /// during parse. Binary model loads publish only after the whole file validates;
 /// an inline TOML model can still leave partial changes on a parse failure.
 /// @param configStream A input stream that contains a config file.
+/// @param attachDatabase Whether to attach the configured default database.
 /// @return Returns true if loading succeeded, otherwise returns false.
-bool Config::loadConfig(std::istream &configStream)
+bool Config::loadConfig(std::istream &configStream, bool attachDatabase)
 {
     if (!configStream || configStream.peek() == std::istream::traits_type::eof()) {
         ERRORL("Failed to load config: config stream is unreadable or empty");
@@ -267,11 +268,11 @@ bool Config::loadConfig(std::istream &configStream)
     if (pending.applyTTSize)
         Search::Engine.searcher()->setMemoryLimit(GeneralCfg.defaultTTSizeKB);
     // Detach (and thereby flush) any previous database before creating the
-    // new storage: YXDBStorage reads the file on construction, and dirty
+    // new storage: the backend reads its files on construction, and dirty
     // thread DBClients write back into the old storage only when it detaches,
     // so a same-path reload must not open the file ahead of that flush.
     Search::Engine.setupDatabase(nullptr);
-    if (pending.attachDatabase)
+    if (attachDatabase && pending.attachDatabase)
         Search::Engine.setupDatabase(Database::createDBStorage(Database::DatabaseCfg));
     Search::Engine.setupEvaluator(std::move(pending.evaluatorMaker));
     if (!pending.evaluatorName.empty())
@@ -647,6 +648,21 @@ void Config::readDatabase(const cpptoml::table &t, PendingConfig &pending)
         t.get_as<int>("legacy_file_code_page").value_or(cfg.legacyFileCodePage);
     cfg.factoryEnabled = false;
 
+    if (auto maintenance = t.get_table("maintenance")) {
+        auto readThreads = [&](const char *key, int &value) {
+            if (!maintenance->contains(key))
+                return;
+            auto parsed = maintenance->get_as<int64_t>(key);
+            if (!parsed || *parsed < 0 || *parsed > std::numeric_limits<int>::max())
+                throw std::runtime_error(std::string("database.maintenance.") + key
+                                         + " must be a nonnegative integer no greater than "
+                                         + std::to_string(std::numeric_limits<int>::max()));
+            value = static_cast<int>(*parsed);
+        };
+        readThreads("default_threads", cfg.maintenance.defaultThreads);
+        readThreads("max_threads", cfg.maintenance.maxThreads);
+    }
+
     if (cfg.type == "yixindb") {
         if (cfg.url.empty())
             cfg.url = "rapfi.db";
@@ -655,13 +671,42 @@ void Config::readDatabase(const cpptoml::table &t, PendingConfig &pending)
         if (auto args = t.get_table("yixindb")) {
             cfg.yixindb.compressedSave =
                 args->get_as<bool>("compressed_save").value_or(cfg.yixindb.compressedSave);
+            if (args->contains("compression_level")) {
+                auto level = args->get_as<int64_t>("compression_level");
+                if (!level || *level < 0 || *level > 12)
+                    throw std::runtime_error(
+                        "database.yixindb.compression_level must be an integer between 0 and 12");
+                cfg.yixindb.compressionLevel = static_cast<int>(*level);
+            }
             cfg.yixindb.saveOnClose =
                 args->get_as<bool>("save_on_close").value_or(cfg.yixindb.saveOnClose);
-            cfg.yixindb.numBackupsOnSave =
-                args->get_as<int>("num_backups_on_save").value_or(cfg.yixindb.numBackupsOnSave);
+            if (args->contains("num_backups_on_save")) {
+                auto count = args->get_as<int64_t>("num_backups_on_save");
+                if (!count || *count < 0 || *count > std::numeric_limits<int>::max())
+                    throw std::runtime_error(
+                        "database.yixindb.num_backups_on_save must be a nonnegative int");
+                cfg.yixindb.numBackupsOnSave = static_cast<int>(*count);
+            }
             cfg.yixindb.ignoreCorrupted =
                 args->get_as<bool>("ignore_corrupted").value_or(cfg.yixindb.ignoreCorrupted);
         }
+        cfg.factoryEnabled = true;
+    }
+    else if (cfg.type == "rapfidb") {
+        if (cfg.url.empty())
+            cfg.url = "rapfi.rdb";
+
+        cfg.rapfidb = {};
+        if (auto args = t.get_table("rapfidb")) {
+            if (args->contains("memory_mib")) {
+                auto memoryMiB = args->get_as<int64_t>("memory_mib");
+                if (!memoryMiB || *memoryMiB < 0)
+                    throw std::runtime_error(
+                        "database.rapfidb.memory_mib must be a nonnegative integer");
+                cfg.rapfidb.memoryMiB = static_cast<uint64_t>(*memoryMiB);
+            }
+        }
+        (void)::Database::rapfiDBMemoryBudgetBytes(cfg.rapfidb.memoryMiB);
         cfg.factoryEnabled = true;
     }
     else if (!cfg.type.empty()) {
@@ -673,10 +718,17 @@ void Config::readDatabase(const cpptoml::table &t, PendingConfig &pending)
         dbs.readonlyMode         = s->get_as<bool>("readonly_mode").value_or(false);
         dbs.mandatoryParentWrite = s->get_as<bool>("mandatory_parent_write").value_or(true);
         dbs.queryPly             = s->get_as<int>("query_ply").value_or(dbs.queryPly);
-        dbs.queryPVIterPerPlyIncrement =
-            s->get_as<int>("pv_iter_per_ply_increment").value_or(dbs.queryPVIterPerPlyIncrement);
-        dbs.queryNonPVIterPerPlyIncrement = s->get_as<int>("nonpv_iter_per_ply_increment")
-                                                .value_or(dbs.queryNonPVIterPerPlyIncrement);
+        auto readIncrement = [&](const char *key, int &value) {
+            if (!s->contains(key))
+                return;
+            auto parsed = s->get_as<int64_t>(key);
+            if (!parsed || *parsed <= 0 || *parsed > std::numeric_limits<int>::max())
+                throw std::runtime_error(std::string("database.search.") + key
+                                         + " must be a positive int");
+            value = static_cast<int>(*parsed);
+        };
+        readIncrement("pv_iter_per_ply_increment", dbs.queryPVIterPerPlyIncrement);
+        readIncrement("nonpv_iter_per_ply_increment", dbs.queryNonPVIterPerPlyIncrement);
 
         dbs.pvWritePly      = s->get_as<int>("pv_write_ply").value_or(dbs.pvWritePly);
         dbs.pvWriteMinDepth = s->get_as<int>("pv_write_min_depth").value_or(dbs.pvWriteMinDepth);

@@ -32,6 +32,7 @@
 #include <functional>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 
 using namespace Database;
@@ -67,8 +68,14 @@ std::optional<Pos> parseLegalCoord(std::istream &is, Board &board)
 
     Pos pos = inputCoordConvert(x, y, board.size(), Config::GeneralCfg.ioCoordMode);
     if (board.isLegal(pos)) {
-        if (checkLastMoveIsNotPass(board))
-            return std::nullopt;
+        if (pos == Pos::PASS) {
+            if (checkLastMoveIsNotPass(board))
+                return std::nullopt;
+            if (!canPlayDatabasePass(board)) {
+                ERRORL("PASS count exceeds board capacity.");
+                return std::nullopt;
+            }
+        }
         return pos;
     }
     else {
@@ -81,9 +88,10 @@ void saveDatabase(DBCommandContext &ctx)
 {
     if (ctx.storage) {
         auto startTime = now();
-        ctx.storage->flush();
-        auto endTime = now();
-        MESSAGEL("Saved database file using " << (endTime - startTime) << " ms.");
+        bool saved     = ctx.storage->flush();
+        auto endTime   = now();
+        if (saved)
+            MESSAGEL("Saved database file using " << (endTime - startTime) << " ms.");
     }
 }
 
@@ -91,22 +99,32 @@ void databaseToTxt(DBCommandContext &ctx, bool currentBoardSizeAndRule)
 {
     auto txtPath = readPathFromInput(ctx.in);
     // Dispatched without CheckBoardOK: the currentBoardSizeAndRule filter needs
-    // a board to define "current", so bail out quietly if none exists yet
-    // (previously a null-board crash if YXDBTOTXT arrived before the first
-    // board-allocating command).
+    // a board to define "current", so bail out quietly if none exists yet.
     if (currentBoardSizeAndRule && !ctx.board)
         return;
     if (ctx.storage) {
-        std::ofstream                                        txtout(txtPath);
         std::function<bool(const DBKey &, const DBRecord &)> filter = nullptr;
         if (currentBoardSizeAndRule)
             filter = [&](const DBKey &key, const DBRecord &record) -> bool {
                 return key.boardHeight == ctx.board->size() && key.boardWidth == ctx.board->size()
                        && key.rule == ctx.options.rule.rule;
             };
-        ::Database::databaseToCSVFile(*ctx.storage, txtout, filter);
-        MESSAGEL("Wrote " << (currentBoardSizeAndRule ? "(current boardsize and rule)" : "(all)")
-                          << " database to csv-format text file " << pathToConsoleString(txtPath));
+        try {
+            requireDatabaseExportPath(DatabaseCfg, txtPath);
+            std::ofstream txtout(txtPath);
+            if (!txtout) {
+                ERRORL("Unable to open file " << pathToConsoleString(txtPath) << " for writing.");
+                return;
+            }
+
+            ::Database::databaseToCSVFile(*ctx.storage, txtout, filter);
+            MESSAGEL("Wrote " << (currentBoardSizeAndRule ? "(current boardsize and rule)" : "(all)")
+                              << " database to csv-format text file "
+                              << pathToConsoleString(txtPath));
+        }
+        catch (const std::exception &e) {
+            ERRORL("Failed to export database to csv: " << e.what());
+        }
     }
 }
 
@@ -142,16 +160,17 @@ void databaseToLib(DBCommandContext &ctx)
 {
     auto libPath = readPathFromInput(ctx.in);
     if (ctx.storage) {
-        MESSAGEL("Exporting to lib file " << pathToConsoleString(libPath)
-                                          << ", this might take a while...");
-        auto          startTime = now();
-        std::ofstream libStream(libPath, std::ios::binary);
-        if (!libStream) {
-            ERRORL("Unable to open file " << pathToConsoleString(libPath) << " for writing.");
-            return;
-        }
-
         try {
+            requireDatabaseExportPath(DatabaseCfg, libPath);
+            std::ofstream libStream(libPath, std::ios::binary);
+            if (!libStream) {
+                ERRORL("Unable to open file " << pathToConsoleString(libPath) << " for writing.");
+                return;
+            }
+
+            MESSAGEL("Exporting to lib file " << pathToConsoleString(libPath)
+                                              << ", this might take a while...");
+            auto     startTime = now();
             DBClient dbClient(*ctx.storage, RECORD_MASK_ALL);
             size_t   nodeCount =
                 ::Database::exportDatabaseToLib(dbClient, libStream, *ctx.board, ctx.options.rule);
@@ -200,30 +219,38 @@ void queryDatabaseAll(DBCommandContext &ctx, bool getPosition)
         DBClient dbClient(*ctx.storage, RECORD_MASK_ALL);
 
         // Get all child records and child ctx.board texts
-        auto childRecords     = dbClient.queryChildren(*ctx.board, ctx.options.rule);
+        auto childRecords = dbClient.queryChildren(*ctx.board, ctx.options.rule, /*includePass=*/true);
         auto boardPosAndTexts = dbClient.queryBoardTexts(*ctx.board, ctx.options.rule);
 
-        // Iterate all empty positions
+        auto printRow = [&](Pos pos, const DBRecord &record, const std::string &boardTextUTF8) {
+            int         displayLabelValue = -1;
+            std::string displayLabel = record.displayLabel();
+            if (!displayLabel.empty()) {
+                // Encode the display label (maximum 4 chars) as an int32.
+                if (displayLabel.length() > 4)
+                    displayLabel = displayLabel.substr(0, 4);
+                displayLabelValue = 0;
+                for (char c : displayLabel)
+                    displayLabelValue = (displayLabelValue << 8) | c;
+            }
+            auto [cx, cy] = outputCoordConvert(pos, ctx.board->size(), Config::GeneralCfg.ioCoordMode);
+            MESSAGEL("DATABASE " << cx << ' ' << cy << ' ' << displayLabelValue << ' '
+                                 << record.value << ' ' << record.depth() << ' '
+                                 << int(record.bound()) << ' ' << int(!record.comment().empty())
+                                 << ' ' << UTF8ToConsoleCP(boardTextUTF8));
+        };
+
+        // Iterate ordinary empty positions before the optional PASS child.
         auto childRecordIt      = childRecords.begin();
         auto boardPosAndTextsIt = boardPosAndTexts.begin();
         FOR_EVERY_EMPTY_POS(ctx.board, pos)
         {
-            bool        printThisPos      = false;
-            int         displayLabelValue = -1;
+            bool        printThisPos = false;
             std::string boardTextUTF8;
             DBRecord    record {};  // init as null record
 
             if (childRecordIt != childRecords.end() && childRecordIt->first == pos) {
-                record                   = childRecordIt->second;
-                std::string displayLabel = record.displayLabel();
-                if (!displayLabel.empty()) {
-                    // Encode the display label (maximum 4 chars) as an int32
-                    if (displayLabel.length() > 4)
-                        displayLabel = displayLabel.substr(0, 4);
-                    displayLabelValue = 0;
-                    for (char c : displayLabel)
-                        displayLabelValue = (displayLabelValue << 8) | c;
-                }
+                record = childRecordIt->second;
                 childRecordIt++;
                 printThisPos = true;
             }
@@ -235,22 +262,19 @@ void queryDatabaseAll(DBCommandContext &ctx, bool getPosition)
             }
 
             // Print this position if it has DBRecord or ctx.board text
-            if (printThisPos) {
-                auto [cx, cy] = outputCoordConvert(pos, ctx.board->size(), Config::GeneralCfg.ioCoordMode);
-                MESSAGEL("DATABASE " << cx << ' ' << cy << ' ' << displayLabelValue << ' '
-                                     << record.value << ' ' << record.depth() << ' '
-                                     << int(record.bound()) << ' ' << int(!record.comment().empty())
-                                     << ' ' << UTF8ToConsoleCP(boardTextUTF8));
-            }
+            if (printThisPos)
+                printRow(pos, record, boardTextUTF8);
         }
+        if (childRecordIt != childRecords.end() && childRecordIt->first == Pos::PASS)
+            printRow(Pos::PASS, childRecordIt->second, {});
 
         MESSAGEL("DATABASE DONE");
 
-        // Insert a new none record if no record is found at this position
+        // Register the position with a structural placeholder if it is missing.
         if (!Database::DatabaseCfg.search.readonlyMode) {
             DBRecord record;
             if (ctx.board->ply() > 0 && !dbClient.query(*ctx.board, ctx.options.rule, record))
-                dbClient.save(*ctx.board, ctx.options.rule, DBRecord {LABEL_NONE}, OverwriteRule::Disabled);
+                dbClient.save(*ctx.board, ctx.options.rule, DBRecord {}, OverwriteRule::Disabled);
         }
     }
 }
@@ -306,8 +330,15 @@ void editDatabaseTVD(DBCommandContext &ctx)
         }
 
         DBClient dbClient(*ctx.storage, (DBRecordMask)updateMask);
-        DBRecord record {DBLabel(newLabel), DBValue(newValue)};
-        record.setDepthBound(newDepth, BOUND_EXACT);
+        DBRecord record {};
+        if (updateMask & RECORD_MASK_LABEL)
+            record.label = DBLabel(newLabel);
+        if (updateMask & RECORD_MASK_VALUE)
+            record.value = DBValue(newValue);
+        if (updateMask & RECORD_MASK_DEPTHBOUND)
+            record.setDepthBound(newDepth, BOUND_EXACT);
+        if (record.isNull() && (record.value || record.depthbound))
+            record.label = LABEL_NONE;
         dbClient.save(*ctx.board, ctx.options.rule, record, OverwriteRule::Always);
         dbClient.sync();
         queryDatabaseOne(ctx, false);
@@ -323,11 +354,19 @@ void editDatabaseText(DBCommandContext &ctx)
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
         DBClient dbClient(*ctx.storage, RECORD_MASK_TEXT);
-        DBRecord record;
-        if (!dbClient.query(*ctx.board, ctx.options.rule, record))
-            record = DBRecord {LABEL_NONE};
+        DBRecord record {};
+        bool     exists = dbClient.query(*ctx.board, ctx.options.rule, record);
 
         record.setComment(ConsoleCPToUTF8(newText));
+        if (!exists && record.text.empty())
+            return;
+        if (record.isNull() && !record.text.empty())
+            record.label = LABEL_NONE;
+        if (record.text.size() > MaxRecordTextLength) {
+            ERRORL("Comment not saved: it is " << record.text.size()
+                   << " bytes, over the 65,530-byte limit.");
+            return;
+        }
         dbClient.save(*ctx.board, ctx.options.rule, record, OverwriteRule::Always);
     }
 }
@@ -346,110 +385,211 @@ void editDatabaseBoardLabel(DBCommandContext &ctx)
     auto pos = parseLegalCoord(ss, *ctx.board);
     if (!pos.has_value())
         return;
+    if (*pos == Pos::PASS) {
+        ERRORL("PASS has no board-text coordinate.");
+        return;
+    }
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
         DBClient dbClient(*ctx.storage, RECORD_MASK_TEXT);
-        dbClient.setBoardText(*ctx.board, ctx.options.rule, *pos, ConsoleCPToUTF8(newText));
+        try {
+            dbClient.setBoardText(*ctx.board, ctx.options.rule, *pos, ConsoleCPToUTF8(newText));
+        }
+        catch (const std::length_error &e) {
+            ERRORL(e.what());
+        }
     }
 }
 
-void deleteDatabaseAll(DBCommandContext &ctx, bool getPosition)
+std::optional<std::function<::Database::DBClient::DelType(::Database::DBRecord &)>>
+parseDeleteFilter(std::istream &in)
+{
+    using namespace ::Database;
+
+    std::string deleteType;
+    in >> deleteType;
+    upperInplace(deleteType);
+
+    // Every delete type means "delete the records matching a label predicate,
+    // keep the rest"; the RECURSIVE suffix lets traversal continue through
+    // non-matching records (NoDeleteRecursive); otherwise they stop descent (NoDelete).
+    bool                       recursiveKeep   = false;
+    std::string                baseType        = deleteType;
+    constexpr std::string_view RecursiveSuffix = "RECURSIVE";
+    if (baseType.size() > RecursiveSuffix.size()
+        && baseType.compare(baseType.size() - RecursiveSuffix.size(),
+                            RecursiveSuffix.size(),
+                            RecursiveSuffix)
+               == 0) {
+        recursiveKeep = true;
+        baseType.resize(baseType.size() - RecursiveSuffix.size());
+    }
+
+    std::function<bool(DBRecord &)> match = nullptr;
+    if (baseType == "W")
+        match = [](DBRecord &record) { return record.label == LABEL_WIN; };
+    else if (baseType == "L")
+        match = [](DBRecord &record) { return record.label == LABEL_LOSE; };
+    else if (baseType == "WL")
+        match = [](DBRecord &record) {
+            return record.label == LABEL_WIN || record.label == LABEL_LOSE;
+        };
+    else if (baseType == "WLD")
+        match = [](DBRecord &record) { return isDeterminedLabel(record.label); };
+    else if (baseType == "NONWL")
+        match = [](DBRecord &record) {
+            return !(record.label == LABEL_WIN || record.label == LABEL_LOSE);
+        };
+    else if (baseType == "NONWLD")
+        match = [](DBRecord &record) { return !isDeterminedLabel(record.label); };
+    else if (baseType == "WLNOSTEP")
+        match = [](DBRecord &record) {
+            Value value = Value(-record.value);
+            return record.label == LABEL_WIN && value <= VALUE_MATE_IN_MAX_PLY
+                   || record.label == LABEL_LOSE && value >= VALUE_MATED_IN_MAX_PLY;
+        };
+    else if (baseType == "WLINSTEP") {
+        int step = 0;
+        if (!(in >> step)) {
+            ERRORL("Database delete type " << deleteType << " requires an integer step");
+            return std::nullopt;
+        }
+        match = [step](DBRecord &record) {
+            Value value = Value(-record.value);
+            return (record.label == LABEL_WIN && value > VALUE_MATE_IN_MAX_PLY
+                    || record.label == LABEL_LOSE && value < VALUE_MATED_IN_MAX_PLY)
+                   && mate_step(value, -1) <= step;
+        };
+    }
+    else
+        ERRORL("Unknown database delete type " << deleteType);
+
+    if (!match)
+        return std::nullopt;
+
+    DBClient::DelType keep =
+        recursiveKeep ? DBClient::DelType::NoDeleteRecursive : DBClient::DelType::NoDelete;
+    return std::function<DBClient::DelType(DBRecord &)> {
+        [match = std::move(match), keep](DBRecord &record) {
+            return match(record) ? DBClient::DelType::DeleteRecursive : keep;
+        }};
+}
+
+namespace {
+
+void discardDeletePosition(std::istream &in)
+{
+    in.clear();
+    for (std::string token; in >> token;) {
+        if (upperInplace(token) == "DONE")
+            break;
+    }
+}
+
+bool readDeletePosition(DBCommandContext &ctx)
+{
+    ctx.board->newGame(ctx.options.rule);
+    for (std::string token; ctx.in >> token;) {
+        if (upperInplace(token) == "DONE")
+            return true;
+
+        int                x, y;
+        char               comma;
+        std::istringstream grammar(token);
+        if (!(grammar >> x >> comma >> y) || comma != ',' || !grammar.eof()) {
+            ERRORL("Invalid database delete position token " << token);
+            discardDeletePosition(ctx.in);
+            return false;
+        }
+
+        std::istringstream coordStream(token);
+        auto               pos = parseLegalCoord(coordStream, *ctx.board);
+        if (!pos) {
+            discardDeletePosition(ctx.in);
+            return false;
+        }
+        ctx.board->move(ctx.options.rule, *pos);
+    }
+
+    ERRORL("Database delete position is missing DONE");
+    return false;
+}
+
+}  // namespace
+
+void deleteDatabaseAll(DBCommandContext &ctx, bool getPosition, BranchScope scope)
 {
     using namespace ::Database;
 
     ctx.in >> std::ws;
     std::function<DBClient::DelType(DBRecord &)> deleteFilter = nullptr;
-    if (auto firstChar = std::toupper(ctx.in.peek());
-        firstChar == 'W' || firstChar == 'L' || firstChar == 'N') {
-        std::string deleteType;
-        ctx.in >> deleteType;
-        upperInplace(deleteType);
+    int firstChar = ctx.in.peek();
+    if (firstChar != std::char_traits<char>::eof())
+        firstChar = std::toupper(static_cast<unsigned char>(firstChar));
 
-        // Every delete type means "delete the records matching a label predicate,
-        // keep the rest"; the RECURSIVE suffix only changes how non-matching records
-        // are kept (NoDeleteRecursive also prunes the tree walk below them).
-        bool               recursiveKeep = false;
-        std::string        baseType      = deleteType;
-        constexpr std::string_view RecursiveSuffix = "RECURSIVE";
-        if (baseType.size() > RecursiveSuffix.size()
-            && baseType.compare(baseType.size() - RecursiveSuffix.size(),
-                                RecursiveSuffix.size(),
-                                RecursiveSuffix)
-                   == 0) {
-            recursiveKeep = true;
-            baseType.resize(baseType.size() - RecursiveSuffix.size());
+    if (firstChar == 'W' || firstChar == 'L' || firstChar == 'N') {
+        auto parsedFilter = parseDeleteFilter(ctx.in);
+        if (!parsedFilter) {
+            discardDeletePosition(ctx.in);
+            return;
         }
-
-        std::function<bool(DBRecord &)> match = nullptr;
-        if (baseType == "W")
-            match = [](DBRecord &record) { return record.label == LABEL_WIN; };
-        else if (baseType == "L")
-            match = [](DBRecord &record) { return record.label == LABEL_LOSE; };
-        else if (baseType == "WL")
-            match = [](DBRecord &record) {
-                return record.label == LABEL_WIN || record.label == LABEL_LOSE;
-            };
-        else if (baseType == "WLD")
-            match = [](DBRecord &record) { return isDeterminedLabel(record.label); };
-        else if (baseType == "NONWL")
-            match = [](DBRecord &record) {
-                return !(record.label == LABEL_WIN || record.label == LABEL_LOSE);
-            };
-        else if (baseType == "NONWLD")
-            match = [](DBRecord &record) { return !isDeterminedLabel(record.label); };
-        else if (baseType == "WLNOSTEP")
-            match = [](DBRecord &record) {
-                Value value = Value(-record.value);
-                return record.label == LABEL_WIN && value <= VALUE_MATE_IN_MAX_PLY
-                       || record.label == LABEL_LOSE && value >= VALUE_MATED_IN_MAX_PLY;
-            };
-        else if (baseType == "WLINSTEP") {
-            int step;
-            ctx.in >> step;
-            match = [step](DBRecord &record) {
-                Value value = Value(-record.value);
-                return (record.label == LABEL_WIN && value > VALUE_MATE_IN_MAX_PLY
-                        || record.label == LABEL_LOSE && value < VALUE_MATED_IN_MAX_PLY)
-                       && mate_step(value, -1) <= step;
-            };
+        deleteFilter = std::move(*parsedFilter);
+    }
+    else if (getPosition && firstChar == 'D') {
+        // DONE is the only position token beginning with a letter. Consume it
+        // here so a typo such as BAD or DRAW cannot fall through to an
+        // unfiltered destructive delete after getDatabasePosition ignores it.
+        std::string token;
+        ctx.in >> token;
+        upperInplace(token);
+        if (token != "DONE") {
+            ERRORL("Invalid database delete filter or position token " << token);
+            discardDeletePosition(ctx.in);
+            return;
         }
-        else
-            ERRORL("Unknown database delete type " << deleteType);
-
-        if (match) {
-            DBClient::DelType keep =
-                recursiveKeep ? DBClient::DelType::NoDeleteRecursive : DBClient::DelType::NoDelete;
-            deleteFilter = [match = std::move(match), keep](DBRecord &record) {
-                return match(record) ? DBClient::DelType::DeleteRecursive : keep;
-            };
-        }
+        ctx.board->newGame(ctx.options.rule);
+        getPosition = false;
+    }
+    else if (getPosition && firstChar != std::char_traits<char>::eof()
+             && firstChar != '+' && firstChar != '-'
+             && !std::isdigit(static_cast<unsigned char>(firstChar))) {
+        std::string token;
+        ctx.in >> token;
+        ERRORL("Invalid database delete filter or position token " << token);
+        discardDeletePosition(ctx.in);
+        return;
     }
 
-    if (getPosition)
-        getDatabasePosition(ctx);
+    if (getPosition && !readDeletePosition(ctx))
+        return;
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
         MESSAGEL("Deleting child records, this might take a while...");
-        auto   startTime        = now();
-        size_t sizeBeforeDelete = ctx.storage->size();
-        {
-            DBClient dbClient(*ctx.storage, RECORD_MASK_ALL);
-            dbClient.delChildren(*ctx.board, ctx.options.rule, deleteFilter);
-        }
-        size_t sizeAfterDelete = ctx.storage->size();
-        auto   endTime         = now();
-        MESSAGEL("Done deleting " << (sizeBeforeDelete - sizeAfterDelete) << " records using "
-                                  << (endTime - startTime) << " ms.");
+        try {
+            auto   startTime        = now();
+            size_t sizeBeforeDelete = ctx.storage->size();
+            {
+                DBClient dbClient(*ctx.storage, RECORD_MASK_ALL);
+                dbClient.delChildren(*ctx.board, ctx.options.rule, deleteFilter, scope);
+            }
+            size_t sizeAfterDelete = ctx.storage->size();
+            auto   endTime         = now();
+            MESSAGEL("Done deleting " << (sizeBeforeDelete - sizeAfterDelete) << " records using "
+                                      << (endTime - startTime) << " ms.");
 
-        queryDatabaseAll(ctx, false);
+            queryDatabaseAll(ctx, false);
+        }
+        catch (const std::exception &e) {
+            ERRORL("Failed to delete child records: " << e.what());
+        }
     }
 }
 
 void deleteDatabaseOne(DBCommandContext &ctx, bool getPosition)
 {
     using namespace ::Database;
-    if (getPosition)
-        getDatabasePosition(ctx);
+    if (getPosition && !readDeletePosition(ctx))
+        return;
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
         DBClient dbClient(*ctx.storage, RECORD_MASK_ALL);
@@ -457,35 +597,58 @@ void deleteDatabaseOne(DBCommandContext &ctx, bool getPosition)
     }
 }
 
-void splitDatabase(DBCommandContext &ctx)
+void splitDatabase(DBCommandContext &ctx, BranchScope scope)
 {
     auto databasePath = readPathFromInput(ctx.in);
     if (ctx.storage) {
         std::string dbPathUTF8 = databasePath.u8string();
         if (auto dbToSplit = Database::createDBStorage(Database::DatabaseCfg, dbPathUTF8)) {
-            auto   startTime  = now();
-            size_t writeCount = ::Database::splitDatabase(*ctx.storage,
-                                                          *dbToSplit,
-                                                          *ctx.board,
-                                                          ctx.options.rule);
-            auto   endTime    = now();
-            MESSAGEL("Write " << writeCount << " records into the split database using "
-                              << (endTime - startTime) << " ms.");
+            try {
+                auto   startTime  = now();
+                size_t writeCount = ::Database::splitDatabase(*ctx.storage,
+                                                             *dbToSplit,
+                                                             *ctx.board,
+                                                             ctx.options.rule,
+                                                             scope);
+                if (!dbToSplit->flush())
+                    throw DBStorageError("could not save split destination");
+                auto   endTime    = now();
+                MESSAGEL("Write " << writeCount << " records into the split database using "
+                                  << (endTime - startTime) << " ms.");
+            }
+            catch (const std::exception &e) {
+                ERRORL("Failed to split database: " << e.what());
+            }
         }
     }
 }
 
 void mergeDatabase(DBCommandContext &ctx)
 {
-    auto databasePath = readPathFromInput(ctx.in);
+    std::string source;
+    std::getline(ctx.in, source);
     if (ctx.storage) {
-        std::string dbPathUTF8 = databasePath.u8string();
-        if (auto dbToMerge = Database::createDBStorage(Database::DatabaseCfg, dbPathUTF8)) {
-            size_t writeCount = ::Database::mergeDatabase(*ctx.storage,
-                                              *dbToMerge,
-                                              Database::DatabaseCfg.search.overwriteRule);
-            MESSAGEL("Merged " << writeCount << " out of " << dbToMerge->size()
-                               << " records into the database.");
+        source.erase(0, source.find_first_not_of(" \t\r\f\v"));
+        trimInplace(source);
+        if (source.empty()) {
+            ERRORL("merge source must not be empty");
+            return;
+        }
+        std::string dbPathUTF8 = pathFromConsoleString(source).u8string();
+        if (auto dbToMerge = Database::createDBStorage(
+                Database::DatabaseCfg, dbPathUTF8, DatabaseOpenMode::ExistingOnly)) {
+            try {
+                size_t writeCount = ::Database::mergeDatabase(
+                    *ctx.storage,
+                    *dbToMerge,
+                    Database::DatabaseCfg.search.overwriteRule,
+                    ::Database::DBStorage::SortedMergeSnapshot::BorrowedReadOnly);
+                MESSAGEL("Merged " << writeCount << " out of " << dbToMerge->size()
+                                   << " records into the database.");
+            }
+            catch (const std::exception &e) {
+                ERRORL("Failed to merge database: " << e.what());
+            }
         }
     }
 }

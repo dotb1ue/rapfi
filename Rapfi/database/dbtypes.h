@@ -23,11 +23,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace Database {
+
+/// Operation-local branch membership for structural database maintenance.
+enum class BranchScope {
+    StrictAlternation,  /// Require no-pass stone counts and side-to-move alternation.
+    IncludePass,        /// Include every per-color root superset, excluding the root key.
+};
 
 /// DBLabel represents a one-byte tag that attached to a node in the game DAG.
 enum DBLabel : int8_t {
@@ -68,6 +75,15 @@ typedef int16_t DBDepthBound;
 /// mate_step() function.
 typedef int16_t DBValue;
 
+/// Preserve a complete record's payload when a null label would omit it on save.
+inline DBLabel
+normalizedRecordLabel(DBLabel label, DBValue value, DBDepthBound depthbound, size_t textSize) noexcept
+{
+    if ((int8_t)label == (int8_t)LABEL_NULL && (value || depthbound || textSize))
+        return LABEL_NONE;
+    return label;
+}
+
 /// DBRecordMask specify what parts of a record are selected.
 enum DBRecordMask {
     RECORD_MASK_NONE       = 0x0,
@@ -79,6 +95,10 @@ enum DBRecordMask {
     RECORD_MASK_LVDB = RECORD_MASK_LABEL | RECORD_MASK_VALUE | RECORD_MASK_DEPTHBOUND,
     RECORD_MASK_ALL  = RECORD_MASK_LVDB | RECORD_MASK_TEXT
 };
+
+/// Longest record text every storage format accepts. YXDB stores a 16-bit
+/// record length that also covers its five-byte label/value/depth header.
+constexpr uint32_t MaxRecordTextLength = 65530;
 
 /// DBRecord contains all the information for one position.
 struct DBRecord
@@ -103,8 +123,8 @@ struct DBRecord
     }
     /// Checks if this record is a null record
     bool isNull() const { return label == LABEL_NULL; }
-    /// Update label, value, depth, bound of this record
-    void update(const DBRecord &rhs, DBRecordMask mask)
+    /// Copy selected fields without inspecting or changing unselected fields.
+    void copyFrom(const DBRecord &rhs, DBRecordMask mask)
     {
         if (mask & RECORD_MASK_LABEL)
             label = rhs.label;
@@ -112,12 +132,14 @@ struct DBRecord
             value = rhs.value;
         if (mask & RECORD_MASK_DEPTHBOUND)
             depthbound = rhs.depthbound;
-        if (mask & RECORD_MASK_TEXT) {
+        if (mask & RECORD_MASK_TEXT)
             text = rhs.text;
-            // Make sure text is not saved as null label
-            if (label == LABEL_NULL && !text.empty())
-                label = LABEL_NONE;
-        }
+    }
+    /// Update selected fields of a complete, initialized record.
+    void update(const DBRecord &rhs, DBRecordMask mask)
+    {
+        copyFrom(rhs, mask);
+        label = normalizedRecordLabel(label, value, depthbound, text.size());
     }
     /// Extract utf-8 comment text from dbRecord.
     std::string comment() const;

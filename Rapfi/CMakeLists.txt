@@ -172,11 +172,25 @@ set(CORE_SOURCES
     core/platform.cpp
     core/version.cpp
 
+    database/dbarena.cpp
     database/dbclient.cpp
     database/dbconfig.cpp
+    database/dbkeycodec.cpp
+    database/dbsweep.cpp
     database/dbutils.cpp
     database/dbtypes.cpp
+    database/dbwal.cpp
+    database/dbwriterlock.cpp
+    database/durablefile.cpp
+    database/nativeexchange.cpp
+    database/nativeformat.cpp
+    database/nativemanifest.cpp
+    database/nativerun.cpp
+    database/randomaccessfile.cpp
+    database/rapfidbstorage.cpp
     database/renlib.cpp
+    database/yxdbcompressor.cpp
+    database/yxdbformat.cpp
     database/yxdbstorage.cpp
 
     eval/classicalpolicy.cpp
@@ -254,14 +268,28 @@ set(HEADERS
     core/version.h
 
     database/cache.h
+    database/dbarena.h
     database/dbclient.h
     database/dbconfig.h
+    database/dbkeycodec.h
     database/dbstorage.h
+    database/dbsweep.h
     database/dbtypes.h
     database/dbutils.h
-    database/parallelwalk.h
+    database/dbwal.h
+    database/dbwriterlock.h
+    database/durablefile.h
+    database/nativeexchange.h
+    database/nativeformat.h
+    database/nativemanifest.h
+    database/nativerun.h
+    database/randomaccessfile.h
+    database/rapfidbstorage.h
     database/renlib.h
+    database/yxdbcompressor.h
+    database/yxdbformat.h
     database/yxdbstorage.h
+    database/yxdbwire.h
 
     eval/classicalpolicy.h
     eval/eval.h
