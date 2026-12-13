@@ -54,7 +54,7 @@ struct SearchConfig
     int timeToPrintMCTSRootmoves = 1000;
     /// Maximum number of non-pv root moves to print in MCTS search.
     int maxNonPVRootmovesToPrint = 10;
-    /// Maximum number of search nodes after we found that we are in singular root.
+    /// New visits before stopping at a single root move. Non-positive disables this limit.
     int numNodesAfterSingularRoot = 100;
     /// The power of two number of shards that the node table has.
     int numNodeTableShardsPowerOfTwo = 10;

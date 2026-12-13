@@ -33,10 +33,10 @@ namespace Search {
 /// Make a balanced value from original value and balance bias.
 /// @param value The original value.
 /// @param bias Value bias for balanced value.
-/// @return Comparable balanced value.
+/// @return Comparable utility in [-VALUE_MATE, abs(bias)] for a real score.
 inline Value balancedValue(Value value, int bias)
 {
-    return Value(-std::abs((int)value - bias) + bias);
+    return Value(std::abs(bias) - std::abs((int)value - bias));
 }
 
 /// Balance2Move struct stores a move pair in balance2 move mode.
@@ -80,7 +80,8 @@ struct RootMove
     float    utilityStdev   = std::numeric_limits<float>::quiet_NaN();
     float    lcbValue       = std::numeric_limits<float>::quiet_NaN();
     float    selectionValue = std::numeric_limits<float>::quiet_NaN();
-    uint64_t numNodes       = 0;
+    uint32_t nodeId         = 0;  ///< Stable AB publication index within one search.
+    uint64_t numNodes       = 0;  ///< AB PV-call nodes, or MCTS root-edge visits.
 
     std::vector<Pos> pv, previousPv;
 };

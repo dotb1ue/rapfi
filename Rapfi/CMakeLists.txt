@@ -381,6 +381,11 @@ if(EMSCRIPTEN)
         "-s STACK_SIZE=2MB "
     )
 
+    if(EMSCRIPTEN_VERSION VERSION_GREATER_EQUAL "6.0.2")
+        # Keep heap views fixed-length for TextDecoder; Wasm memory may still grow.
+        string(CONCAT EMCC_FLAGS ${EMCC_FLAGS} "-s GROWABLE_ARRAYBUFFERS=0 ")
+    endif()
+
     # get the list of files to preload
     file(READ ${NETWORKS_DIR}/wasm_preloads.txt PRELOADS)
     string(REGEX REPLACE "\n" ";" PRELOADS "${PRELOADS}")

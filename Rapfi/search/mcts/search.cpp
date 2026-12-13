@@ -1158,8 +1158,8 @@ void MCTSSearcher::search(SearchThread &th)
                                                       scratch.numSelectableRootMoves);
             }
 
-            if (th.rootMoves.size() == 1
-                && th.engine.nodesSearched() >= SearchCfg.numNodesAfterSingularRoot)
+            if (SearchCfg.numNodesAfterSingularRoot > 0 && th.rootMoves.size() == 1
+                && th.engine.nodesSearched() >= uint64_t(SearchCfg.numNodesAfterSingularRoot))
                 th.engine.stopThinking();
         }
     }

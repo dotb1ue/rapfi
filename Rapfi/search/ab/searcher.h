@@ -44,6 +44,14 @@ struct ABSearchData : SearchData
     MainHistory        mainHistory;         /// Heuristic history table
     CounterMoveHistory counterMoveHistory;  /// Counter move history table
 
+#ifdef MULTI_THREADING
+    struct alignas(64) PvNodeCounterBlock
+    {
+        std::atomic<uint64_t> values[8];
+    };
+    std::unique_ptr<PvNodeCounterBlock[]> pvNodeCounters;
+#endif
+
     ~ABSearchData() = default;
 
     /// Clear all search states between two search.
@@ -89,6 +97,9 @@ public:
     bool checkTimeupCondition(const TimeControl &timectl) override;
 
 private:
+    void     preparePvNodeCounters(SearchThread &th);
+    uint64_t pvNodesSearched(const SearchThread &th, const RootMove &move) const;
+
     /// Choose the next search depth by checking completed depth of all other
     /// threads and selecting the next depth with least working threads to
     /// avoid repeated searching.
