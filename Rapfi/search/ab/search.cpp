@@ -669,41 +669,92 @@ SearchThread *ABSearcher::pickBestThread(SearchEngine &threads) const
     if (bestThread->dbClient && !threads.ctx.dbParams.readonlyMode)
         return bestThread;
 
-    // Find minimum value of all threads
-    Value minValue = bestThread->rootMoves[0].value;
-    for (size_t i = 1; i < threads.size(); i++)
-        minValue = std::min(minValue, threads[i]->rootMoves[0].value);
+    auto isValidValue  = [](Value v) { return v > -VALUE_INFINITE && v < VALUE_INFINITE; };
+    auto isValidThread = [&](const std::unique_ptr<SearchThread> &th) {
+        return !th->rootMoves.empty() && !th->rootMoves[0].pv.empty()
+               && isValidValue(th->rootMoves[0].value);
+    };
 
-    // Vote moves according to value and depth
-    std::unordered_map<Pos, int64_t> votes;
-    constexpr int                    DepthBias = 15;
+    // Pass 1: classify winning-mate, losing-mate, and non-losing threads.
+    // Compute minNonLossVal strictly over valid non-losing threads so a single
+    // proven-mated or uninitialized (VALUE_NONE) thread does not distort voting.
+    SearchThread *bestWinThread  = nullptr;
+    SearchThread *bestLossThread = nullptr;
+    Value         minNonLossVal  = VALUE_INFINITE;
+
     for (const auto &th : threads) {
-        Pos   move  = th->rootMoves[0].pv[0];
+        if (!isValidThread(th))
+            continue;
+
         Value value = th->rootMoves[0].value;
+        int   depth = th->searchDataAs<ABSearchData>()->completedDepth;
 
-        votes[move] +=
-            (value - minValue + DepthBias) * th->searchDataAs<ABSearchData>()->completedDepth;
-
-        // If best thread has a winning move, other threads must have a shorter
-        // mate to replace it.
-        if (std::abs(bestThread->rootMoves[0].value) >= VALUE_MATE_IN_MAX_PLY) {
-            if (value > bestThread->rootMoves[0].value)
-                bestThread = th.get();
+        if (value >= VALUE_MATE_IN_MAX_PLY) {
+            if (!bestWinThread || value > bestWinThread->rootMoves[0].value
+                || (value == bestWinThread->rootMoves[0].value
+                    && depth > bestWinThread->searchDataAs<ABSearchData>()->completedDepth))
+                bestWinThread = th.get();
         }
-        // Else if current thread has a winning/lossing move while best thread
-        // has not, replace best thread with current thread.
-        else if (std::abs(value) >= VALUE_MATE_IN_MAX_PLY && value != VALUE_NONE) {
-            bestThread = th.get();
+        else if (value <= VALUE_MATED_IN_MAX_PLY) {
+            if (!bestLossThread || value > bestLossThread->rootMoves[0].value
+                || (value == bestLossThread->rootMoves[0].value
+                    && depth > bestLossThread->searchDataAs<ABSearchData>()->completedDepth))
+                bestLossThread = th.get();
         }
-        // Else if current thread has a non-lossing move, select best thread
-        // according to votes.
-        else if (value > VALUE_MATED_IN_MAX_PLY
-                 && votes[move] > votes[bestThread->rootMoves[0].pv[0]]) {
-            bestThread = th.get();
+        else {
+            minNonLossVal = std::min(minNonLossVal, value);
         }
     }
 
-    return bestThread;
+    // Tier 1: If any thread proved a winning mate, always pick the shortest mate.
+    if (bestWinThread)
+        return bestWinThread;
+
+    // Tier 3: If all valid threads are proven losses, pick the longest resistance.
+    if (minNonLossVal == VALUE_INFINITE)
+        return bestLossThread ? bestLossThread : bestThread;
+
+    // Tier 2: At least one thread is non-losing; vote strictly among non-losing threads
+    // in two passes so totals are complete before selection and order-independent.
+    std::unordered_map<Pos, int64_t> votes;
+    constexpr int                    DepthBias = 15;
+    for (const auto &th : threads) {
+        if (!isValidThread(th))
+            continue;
+        Value value = th->rootMoves[0].value;
+        if (value <= VALUE_MATED_IN_MAX_PLY)
+            continue;
+
+        Pos move  = th->rootMoves[0].pv[0];
+        int depth = std::max(th->searchDataAs<ABSearchData>()->completedDepth.load(), 0);
+        votes[move] += int64_t(value - minNonLossVal + DepthBias) * depth;
+    }
+
+    SearchThread *bestVoteThread = nullptr;
+    int64_t       bestVotes      = -1;
+    for (const auto &th : threads) {
+        if (!isValidThread(th))
+            continue;
+        Value value = th->rootMoves[0].value;
+        if (value <= VALUE_MATED_IN_MAX_PLY)
+            continue;
+
+        Pos     move  = th->rootMoves[0].pv[0];
+        int64_t v     = votes[move];
+        int     depth = th->searchDataAs<ABSearchData>()->completedDepth;
+
+        if (!bestVoteThread || v > bestVotes
+            || (v == bestVotes
+                && (value > bestVoteThread->rootMoves[0].value
+                    || (value == bestVoteThread->rootMoves[0].value
+                        && depth
+                               > bestVoteThread->searchDataAs<ABSearchData>()->completedDepth)))) {
+            bestVoteThread = th.get();
+            bestVotes      = v;
+        }
+    }
+
+    return bestVoteThread ? bestVoteThread : bestThread;
 }
 
 namespace {
