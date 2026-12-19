@@ -141,7 +141,7 @@ option(USE_VNNI "Enable AVX512_VNNI/AVX_VNNI instruction" ${DEFAULT_USE_VNNI})
 option(USE_NEON "Enable NEON instruction" ${DEFAULT_USE_NEON})
 option(USE_NEON_DOTPROD "Enable NEON DotProd instruction" ${DEFAULT_USE_NEON_DOTPROD})
 option(USE_WASM_SIMD "Enable WebAssembly SIMD instruction" ${DEFAULT_USE_WASM_SIMD})
-option(USE_WASM_SIMD_RELAXED "Enable WebAssembly Relaxed SIMD instruction" ${DEFAULT_USE_WASM_SIMD_RELAXED})
+option(USE_WASM_SIMD_RELAXED "Enable WebAssembly Relaxed SIMD integer dot products" ${DEFAULT_USE_WASM_SIMD_RELAXED})
 
 option(USE_ORT_EVALUATOR "Enable ONNX runtime evaluator" OFF)
 option(USE_ORT_GPU_EP "Enable ONNX GPU execution providers" OFF)

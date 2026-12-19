@@ -1695,11 +1695,8 @@ namespace detail {
         static FORCE_INLINE R max(R a, R b) { return wasm_f32x4_max(a, b); }
         static FORCE_INLINE R fmadd(R a, R b, R c)
         {
-    #ifdef USE_WASM_SIMD_RELAXED
-            return wasm_f32x4_relaxed_madd(a, b, c);
-    #else
+            // Keep the same rounding as standard SIMD128 when using relaxed integer dots.
             return wasm_f32x4_add(wasm_f32x4_mul(a, b), c);
-    #endif
         }
         static FORCE_INLINE T reduceadd(R a)
         {
