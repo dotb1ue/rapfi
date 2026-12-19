@@ -69,7 +69,7 @@ namespace detail {
             typedef detail::VecOp<int32_t, I>                   I32Op;
 
             using OutB = VecBatch<OutSize, int32_t, I>;
-            constexpr int MaxTile = I == AVX512 ? 16 : 8;
+            constexpr int MaxTile = I == AVX512 ? 16 : (I == WASM_SIMD && SignedInput ? 4 : 8);
             auto runTile = [&](int first, auto width) {
                 constexpr int Tile = decltype(width)::value;
                 typename I32Op::R acc[Tile];
