@@ -1129,24 +1129,18 @@ namespace detail {
     #ifdef USE_WASM_SIMD_RELAXED
             acc = wasm_i32x4_relaxed_dot_i8x16_i7x16_add(b, a, acc);
     #else
-            const R prod_low  = wasm_i16x8_extmul_low_i8x16(a, b);
-            const R prod_high = wasm_i16x8_extmul_high_i8x16(a, b);
-            const R psum_low  = wasm_i32x4_extadd_pairwise_i16x8(prod_low);
-            const R psum_high = wasm_i32x4_extadd_pairwise_i16x8(prod_high);
-            const R psum_even = wasm_i32x4_shuffle(psum_low, psum_high, 0, 2, 4, 6);
-            const R psum_odd  = wasm_i32x4_shuffle(psum_low, psum_high, 1, 3, 5, 7);
-            const R psum      = wasm_i32x4_add(psum_even, psum_odd);
-            acc               = wasm_i32x4_add(acc, psum);
+            dot4_i8i8_accum(acc, a, b);
     #endif
         }
 
         /// Compute 4-element dot product of [i8x16] and [i8x16] then accumulate into [i32x4].
         static FORCE_INLINE void dot4_i8i8_accum(R &acc, R a, R b)
         {
-            const R prod_low  = wasm_i16x8_extmul_low_i8x16(a, b);
-            const R prod_high = wasm_i16x8_extmul_high_i8x16(a, b);
-            const R psum_low  = wasm_i32x4_extadd_pairwise_i16x8(prod_low);
-            const R psum_high = wasm_i32x4_extadd_pairwise_i16x8(prod_high);
+            // Widen each pair sum to i32, since two (-128) * (-128) products reach 32768.
+            const R psum_low  = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(a),
+                                                    wasm_i16x8_extend_low_i8x16(b));
+            const R psum_high = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(a),
+                                                     wasm_i16x8_extend_high_i8x16(b));
             const R psum_even = wasm_i32x4_shuffle(psum_low, psum_high, 0, 2, 4, 6);
             const R psum_odd  = wasm_i32x4_shuffle(psum_low, psum_high, 1, 3, 5, 7);
             const R psum      = wasm_i32x4_add(psum_even, psum_odd);
