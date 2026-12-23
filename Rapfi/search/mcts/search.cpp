@@ -28,6 +28,7 @@
 #include "searcher.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 using namespace Search;
@@ -243,14 +244,37 @@ inline float cpuctExplorationFactor(uint32_t parentVisits)
     return cpuct * std::sqrt(parentVisits + 1e-2f);
 }
 
+// Revisiting the same expanded prefix repeats the power with the same policy sum.
+// Each worker keeps its own table and checks the full input before reusing a result.
+struct FpuBlends
+{
+    struct Entry
+    {
+        float sum = -1.0f;
+        float weight;
+    } entries[256] {};
+
+    float weight(float sum)
+    {
+        uint32_t bits;
+        std::memcpy(&bits, &sum, sizeof(bits));
+        // Edge policies discard the low 12 mantissa bits.
+        Entry &entry = entries[uint8_t(bits >> 12)];
+        if (entry.sum != sum)
+            entry = {sum, std::min(1.0f, std::pow(sum, FpuUtilityBlendPow))};
+        return entry.weight;
+    }
+};
+
 /// Compute the initial utility value for unexplored children, considering first play urgency.
 template <bool Root>
-inline float fpuValue(float parentAvgUtility, float parentRawUtility, float exploredPolicySum)
+inline float
+fpuValue(float parentAvgUtility, float parentRawUtility, float exploredPolicySum, FpuBlends &blends)
 {
     const float fpuReductionMax = Root ? RootFpuReductionMax : FpuReductionMax;
     const float fpuLossRatio    = Root ? RootFpuLossProp : FpuLossProp;
 
-    float blendWeight      = std::min(1.0f, std::pow(exploredPolicySum, FpuUtilityBlendPow));
+    float blendWeight      = blends.weight(exploredPolicySum);
     float parentUtilityFPU = blendWeight * parentAvgUtility + (1 - blendWeight) * parentRawUtility;
     float fpu              = parentUtilityFPU - fpuReductionMax * std::sqrt(exploredPolicySum);
     fpu -= (1 + fpu) * fpuLossRatio;
@@ -323,7 +347,8 @@ struct AdmittedRootEdges
 ///   The child node pointer is nullptr if the edge is unexplored (has zero visit).
 ///   At root, the edge pointer is nullptr if no edge is in the root move list.
 template <bool Root, bool Restricted>
-std::pair<Edge *, Node *> selectChild(Node &node, const AdmittedRootEdges *rootEdges)
+std::pair<Edge *, Node *>
+selectChild(Node &node, const AdmittedRootEdges *rootEdges, FpuBlends &blends)
 {
     assert(!node.isLeaf());
 
@@ -390,7 +415,8 @@ std::pair<Edge *, Node *> selectChild(Node &node, const AdmittedRootEdges *rootE
     // Compute selection value of the first unexplored child (which will have the highest
     // policy among the rest unexplored children)
     if (edgeIndex < numEdges) {
-        float fpuUtility = fpuValue<Root>(node.getQ(), node.getEvalUtility(), exploredPolicySum);
+        float fpuUtility =
+            fpuValue<Root>(node.getQ(), node.getEvalUtility(), exploredPolicySum, blends);
 
         Edge    &childEdge          = edgeAt(edgeIndex);
         float    childPolicy        = childEdge.getP();
@@ -517,10 +543,11 @@ void evaluateNode(Node &node, const SearchOptions &options, Board &board, int pl
 // ordered prefix of the selected history that is already on the worker board.
 struct BoardPath
 {
-    Board &board;
-    Rule   rule;
-    int    rootPly;
-    Pos    moves[MAX_MOVES];
+    Board    &board;
+    Rule      rule;
+    int       rootPly;
+    Pos       moves[MAX_MOVES];
+    FpuBlends blends;
 
     Board &materialize(int ply)
     {
@@ -581,7 +608,7 @@ uint32_t searchNode(Node                    &node,
     uint32_t actualNewVisits = 0;
     while (!stopThisPlayout && newVisits > 0) {
         // Select the best edge to explore
-        auto [childEdge, childNode] = selectChild<Root, Restricted>(node, rootEdges);
+        auto [childEdge, childNode] = selectChild<Root, Restricted>(node, rootEdges, path.blends);
 
         // When no root edge is in the root move list, no playout can make
         // any progress, so stop the search gracefully and let the bestmove
@@ -1094,7 +1121,7 @@ void MCTSSearcher::search(SearchThread &th)
     const bool        restricted = admitted.count < edges.numEdges;
 
     // Main search loop
-    BoardPath path {board, options.rule, board.ply(), {}};
+    BoardPath path {board, options.rule, board.ply(), {}, {}};
     while (!th.engine.isTerminating()) {
         // Stop when the graph memory budget is exhausted
         if (memoryLimitKB
