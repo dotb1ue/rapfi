@@ -151,23 +151,22 @@ void SearchThread::clear()
 
 void SearchThread::setBoardAndEvaluator(const Board &board, bool allowContinuation)
 {
-    const int boardSize = board.size();
+    const int  boardSize  = board.size();
+    const Rule rule       = engine.ctx.options.rule;
+    const bool compatible = evaluator ? engine.evaluatorMaker && evaluator->boardSize == boardSize
+                                            && evaluator->rule == rule
+                                      : !engine.evaluatorMaker;
 
-    // A classical worker can overwrite its live position in the existing same-size storage.
-    if (!engine.evaluatorMaker && this->board && !this->board->evaluator()
-        && this->board->size() == boardSize) {
-        evaluator.reset();
-        this->board->copyPositionFrom(board);
+    // Publish the worker board only after its evaluator has synchronized successfully.
+    auto previous = std::move(this->board);
+    if (compatible && previous && previous->size() == boardSize
+        && previous->evaluator() == evaluator.get()) {
+        previous->copyPositionFrom(board, allowContinuation);
+        this->board = std::move(previous);
         return;
     }
 
-    const Rule rule       = engine.ctx.options.rule;
-    const bool compatible = engine.evaluatorMaker && evaluator && evaluator->boardSize == boardSize
-                            && evaluator->rule == rule;
-
-    // Only the same live evaluator can continue from its worker's previous board.
-    auto previous = std::move(this->board);
-    if (!allowContinuation || !compatible)
+    if (previous.get() != &board)
         previous.reset();
 
     if (!compatible) {
@@ -176,8 +175,7 @@ void SearchThread::setBoardAndEvaluator(const Board &board, bool allowContinuati
             evaluator = engine.evaluatorMaker(boardSize, rule, numaId);
     }
 
-    // Clone the board (this will also sync the evaluator to the board state)
-    this->board = std::make_unique<Board>(board, this, previous.get());
+    this->board = std::make_unique<Board>(board, this);
 }
 
 }  // namespace Search

@@ -28,7 +28,7 @@
 #include "scopedmove.h"
 
 #include <algorithm>
-#include <cstring>  // for std::memset
+#include <cstring>
 #include <iomanip>
 #include <simde/x86/avx2.h>
 #include <sstream>
@@ -125,7 +125,7 @@ Board::Board(int boardSize, CandidateRange candRange)
     candStencil.build(candidateRange, candidateRangeSize);
 }
 
-Board::Board(const Board &other, Search::SearchThread *thread, const Board *previous)
+Board::Board(const Board &other, Search::SearchThread *thread)
     : boardSize(other.boardSize)
     , boardCellCount(other.boardCellCount)
     , stateInfos(std::make_unique<StateInfo[]>(1 + boardCellCount * 2))
@@ -134,19 +134,18 @@ Board::Board(const Board &other, Search::SearchThread *thread, const Board *prev
     , evaluator_(thread ? thread->evaluator.get() : nullptr)
     , thisThread_(thread)
 {
-    copyPositionData(other);
-    if (evaluator_
-        && !(previous && previous->evaluator() == evaluator_
-             && evaluator_->tryContinueRoot(*previous, *this)))
-        evaluator_->syncWithBoard(*this);
+    copyPositionFrom(other);
 }
 
-void Board::copyPositionFrom(const Board &other)
+void Board::copyPositionFrom(const Board &other, bool allowContinuation)
 {
-    if (this == &other)
-        return;
-    copyPositionData(other);
-    if (evaluator_)
+    assert(boardSize == other.boardSize);
+    // Check the old root before overwriting its ordered history with the incoming position.
+    const bool continued =
+        allowContinuation && evaluator_ && evaluator_->tryContinueRoot(*this, other);
+    if (this != &other)
+        copyPositionData(other);
+    if (evaluator_ && !continued)
         evaluator_->syncWithBoard(*this);
 }
 
@@ -163,7 +162,7 @@ void Board::copyPositionData(const Board &other)
     candidateRangeSize = other.candidateRangeSize;
     candAreaExpandDist = other.candAreaExpandDist;
     candStencil        = other.candStencil;
-    std::copy_n(&other.pattern2xs[0][0], FULL_BOARD_CELL_COUNT * 4, &pattern2xs[0][0]);
+    std::memcpy(pattern2xs, other.pattern2xs, sizeof(pattern2xs));
     std::copy_n(other.pattern4x2, FULL_BOARD_CELL_COUNT, pattern4x2);
     std::copy_n(other.bitKey0, arraySize(bitKey0), bitKey0);
     std::copy_n(other.bitKey1, arraySize(bitKey1), bitKey1);
@@ -172,9 +171,9 @@ void Board::copyPositionData(const Board &other)
     onBoardBB = other.onBoardBB;
     emptyBB   = other.emptyBB;
 
-    // Only copy stateinfo in [0, moveCount]
+    // State includes ply zero. Each move owns the restore record at its parent ply.
     std::copy_n(other.stateInfos.get(), 1 + moveCount, stateInfos.get());
-    std::copy_n(other.moveRestores.get(), 1 + moveCount, moveRestores.get());
+    std::copy_n(other.moveRestores.get(), moveCount, moveRestores.get());
 
     candidatesBB = other.candidatesBB;
     journalTop   = other.journalTop;
