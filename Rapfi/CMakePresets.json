@@ -254,6 +254,14 @@
       }
     },
     {
+      "name": "x64-clang-Universal",
+      "inherits": ["base-x64-clang"],
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "USE_UNIVERSAL": "ON"
+      }
+    },
+    {
       "name": "x64-clang-Native",
       "inherits": [
         "base-x64-clang"
@@ -571,6 +579,10 @@
     {
       "name": "x64-clang-Native-RelWithDebInfo",
       "configurePreset": "x64-clang-Native-RelWithDebInfo"
+    },
+    {
+      "name": "x64-clang-Universal",
+      "configurePreset": "x64-clang-Universal"
     },
     {
       "name": "x64-clang-Native",
