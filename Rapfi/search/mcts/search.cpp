@@ -524,15 +524,7 @@ struct BoardPath
 
     Board &materialize(int ply)
     {
-        int current = board.ply() - rootPly;
-        int common  = 0;
-        while (common < std::min(current, ply)
-               && board.getHistoryMove(rootPly + common) == moves[common])
-            ++common;
-        for (int i = current; i > common; --i)
-            board.undo(rule);
-        for (int i = common; i < ply; ++i)
-            board.move(rule, moves[i]);
+        board.setMoveSuffix(rule, rootPly, moves, ply);
         return board;
     }
 };

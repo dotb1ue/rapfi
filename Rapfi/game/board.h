@@ -172,6 +172,22 @@ public:
     /// A dynamic dispatch version of undo().
     void undo(Rule rule);
 
+    /// Replace the normal moves after rootPly, keeping the common ordered prefix.
+    /// The caller owns the root and must use the same rule throughout the suffix.
+    void setMoveSuffix(Rule rule, int rootPly, const Pos *moves, int count)
+    {
+        assert(0 <= rootPly && rootPly <= ply() && count >= 0);
+        const int current = ply() - rootPly;
+        int       common  = 0;
+        while (common < current && common < count
+               && getHistoryMove(rootPly + common) == moves[common])
+            ++common;
+        for (int i = current; i > common; --i)
+            undo(rule);
+        for (int i = common; i < count; ++i)
+            move(rule, moves[i]);
+    }
+
     // ------------------------------------------------------------------------
     // special helper function
 
