@@ -307,15 +307,20 @@ bool readPackedGame(std::istream        &is,
     return true;
 }
 
-void writePackedGame(std::ostream &os, const GameEntry &game)
+void validatePackedOpening(const std::vector<Pos> &opening)
 {
     // The wire has no pass flag for initial-position moves (only move records
     // carry isPass), so a pass in the opening is unrepresentable. Reject loudly
     // instead of encoding it as a bogus on-board stone.
-    for (Pos p : game.initPosition)
+    for (Pos p : opening)
         if (p == Pos::PASS)
             throw DatasetError(
                 "packed binary format cannot store a pass move in the initial position");
+}
+
+void writePackedGame(std::ostream &os, const GameEntry &game)
+{
+    validatePackedOpening(game.initPosition);
 
     PackedEntryHead ehead;
     uint16_t        position[MAX_MOVES];

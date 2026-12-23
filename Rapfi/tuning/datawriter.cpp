@@ -170,8 +170,8 @@ public:
             // Flush previous game entry if any
             flushGameEntry(getStream());
 
-            // Setup temp state. Position parity gives the side to move even when the
-            // position contains passes, since a pass yields the turn like any move.
+            // Report an unrepresentable opening here, before the destructor can flush it.
+            validatePackedOpening(dataEntry.position);
             curResult     = dataEntry.result;
             curSideToMove = dataEntry.sideToMove();
 
@@ -199,18 +199,11 @@ public:
         // Flush previous game entry if any
         flushGameEntry(getStream());
 
-        // Write game entry
-        this->gameEntry.boardsize    = gameEntry.boardsize;
-        this->gameEntry.rule         = gameEntry.rule;
-        this->gameEntry.result       = gameEntry.result;
-        this->gameEntry.initPosition = gameEntry.initPosition;
-        for (auto &m : gameEntry.moveSequence) {
+        if (gameEntry.moveSequence.empty())
+            return;
+        for (const auto &m : gameEntry.moveSequence)
             warnIfPolicyDropped(m.payload);
-            this->gameEntry.moveSequence.push_back({m.move, m.eval, m.payload});
-        }
-
-        // Flush current game entry as it is completed
-        flushGameEntry(getStream());
+        writePackedGame(getStream(), gameEntry);
     }
 
 private:

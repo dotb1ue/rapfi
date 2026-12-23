@@ -109,6 +109,9 @@ bool readPackedGame(std::istream        &is,
                     size_t               maxRecordBytes = std::numeric_limits<size_t>::max(),
                     bool                 retainExtraPVs = true);
 
+/// Check before buffering an opening for deferred serialization.
+void validatePackedOpening(const std::vector<Pos> &opening);
+
 /// Encode and write one .binpack game record. Only extra-PV payloads are
 /// representable on the wire; dense policy payloads are silently dropped
 /// (callers that care should warn - see PackedBinaryDataWriter).

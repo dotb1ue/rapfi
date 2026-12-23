@@ -61,32 +61,32 @@ void unpackBytesToBits(const uint8_t *bytes, size_t numBits, uint8_t *bits)
     }
 }
 
-/// Converting a board array to a pos sequence (in arbitrary order).
+/// Reconstruct a history in row-major order within each color, filling missing turns with passes.
 void boardArrayToPosSequence(const std::vector<Color> &boardArray,
                              int                       boardSize,
-                             std::vector<Pos>         &posSequence)
+                             Color                     sideToMove,
+                             Tuning::DataEntry        &entry)
 {
-    std::vector<Pos> blackPos, whitePos;
-    for (size_t i = 0; i < boardArray.size(); i++) {
-        Pos pos(i % boardSize, i / boardSize);
-        switch (boardArray[i]) {
-        case BLACK: blackPos.push_back(pos); break;
-        case WHITE: whitePos.push_back(pos); break;
-        default: break;
-        }
+    size_t nextPly[SIDE_NB] = {0, 1};
+    size_t numStones        = 0;
+    entry.position.clear();
+    for (size_t i = 0; i < boardArray.size(); ++i) {
+        Color color = boardArray[i];
+        if (color == EMPTY)
+            continue;
+        size_t ply = nextPly[color];
+        nextPly[color] += 2;
+        if (ply >= entry.position.size())
+            entry.position.resize(ply + 1, Pos::PASS);
+        entry.position[ply] = Pos(i % boardSize, i / boardSize);
+        ++numStones;
     }
+    if (entry.sideToMove() != sideToMove)
+        entry.position.push_back(Pos::PASS);
 
-    assert((int)blackPos.size() - (int)whitePos.size() <= 1);
-    posSequence.clear();
-    size_t numCommonPos = std::min(blackPos.size(), whitePos.size());
-    for (size_t i = 0; i < numCommonPos; i++) {
-        posSequence.push_back(blackPos[i]);
-        posSequence.push_back(whitePos[i]);
-    }
-
-    // Black might have one more move than white
-    if (blackPos.size() > numCommonPos)
-        posSequence.push_back(blackPos[numCommonPos]);
+    // The writer plays the target too. Board limits total passes to the number of cells.
+    if (entry.position.size() - numStones + (entry.move == Pos::PASS) > boardArray.size())
+        throw Tuning::DatasetError("too many passes to replay KataGo position and target");
 }
 
 }  // namespace
@@ -358,7 +358,7 @@ private:
     std::vector<Color>                sideToMove;    // [N]
     std::vector<std::vector<Color>>   boardInput;    // [N, HW]
     std::vector<std::array<float, 3>> valueTarget;   // [N, 3] win, loss, draw
-    std::vector<std::vector<int16_t>> policyTarget;  // [N, HW]
+    std::vector<std::vector<int16_t>> policyTarget;  // [N, HW+1], PASS last
 
     // Read globalInputNC into (sideToMove)
     bool readSideToMove(std::istream &is)
@@ -367,11 +367,11 @@ private:
         std::vector<unsigned long> shape;
         std::vector<float>         data;
         npy::LoadArrayFromNumpy(is, shape, data);
-        if (shape.size() != 2)
+        if (shape.size() != 2 || shape[1] < 6 || data.size() / shape[1] != shape[0])
             return false;
 
         size_t length      = shape[0];
-        int    numChannels = shape[1];
+        size_t numChannels = shape[1];
 
         sideToMove.resize(length);
         for (std::size_t i = 0; i < length; i++) {
@@ -390,11 +390,13 @@ private:
         std::vector<unsigned long> shape;
         std::vector<uint8_t>       data;
         npy::LoadArrayFromNumpy(is, shape, data);
-        if (shape.size() != 3)
+        if (shape.size() != 3 || shape[0] != sideToMove.size() || shape[1] < 3 || !shape[2]
+            || shape[2] > (MAX_BOARD_SIZE * MAX_BOARD_SIZE + 7) / 8
+            || data.size() / shape[2] / shape[1] != shape[0])
             return false;
 
         size_t length      = shape[0];
-        int    numChannels = shape[1];
+        size_t numChannels = shape[1];
         int    numBytes    = shape[2];
         int    boardSize   = (int)std::sqrt(numBytes * 8);
         int    numCells    = boardSize * boardSize;
@@ -402,22 +404,17 @@ private:
         boardInput.resize(length);
         std::vector<uint8_t> boardSelfBits(numCells);
         std::vector<uint8_t> boardOppoBits(numCells);
-        uint8_t             *boardSelfBytes = &data[1 * numBytes];  // Channel 1: next player stones
-        uint8_t             *boardOppoBytes = &data[2 * numBytes];  // Channel 2: opponent stones
-        size_t               stride         = numChannels * numBytes;
+        size_t               stride = numChannels * numBytes;
         for (std::size_t i = 0; i < length; i++) {
-            unpackBytesToBits(boardSelfBytes, numCells, boardSelfBits.data());
-            unpackBytesToBits(boardOppoBytes, numCells, boardOppoBits.data());
+            const uint8_t *row = data.data() + i * stride;
+            unpackBytesToBits(row + numBytes, numCells, boardSelfBits.data());
+            unpackBytesToBits(row + 2 * numBytes, numCells, boardOppoBits.data());
 
             // Fill board input according to unpacked bits
             boardInput[i].resize(numCells);
             Color stm = sideToMove[i];
             for (std::size_t j = 0; j < numCells; j++)
                 boardInput[i][j] = boardSelfBits[j] ? stm : boardOppoBits[j] ? ~stm : EMPTY;
-
-            // Goto next entry
-            boardSelfBytes += stride;
-            boardOppoBytes += stride;
         }
 
         return true;
@@ -430,11 +427,12 @@ private:
         std::vector<unsigned long> shape;
         std::vector<float>         data;
         npy::LoadArrayFromNumpy(is, shape, data);
-        if (shape.size() != 2)
+        if (shape.size() != 2 || shape[0] != sideToMove.size() || shape[1] < 3
+            || data.size() / shape[1] != shape[0])
             return false;
 
         size_t length      = shape[0];
-        int    numChannels = shape[1];
+        size_t numChannels = shape[1];
 
         valueTarget.resize(length);
         for (std::size_t i = 0; i < length; i++) {
@@ -453,19 +451,17 @@ private:
         std::vector<unsigned long> shape;
         std::vector<int16_t>       data;
         npy::LoadArrayFromNumpy(is, shape, data);
-        if (shape.size() != 3)
+        if (shape.size() != 3 || shape[0] != boardInput.size() || !shape[1] || !shape[2]
+            || (!boardInput.empty() && shape[2] != boardInput.front().size() + 1)
+            || data.size() / shape[2] / shape[1] != shape[0])
             return false;
 
-        size_t length      = shape[0];
-        int    numChannels = shape[1];
-        int    numCells    = shape[2] - 1;
-
-        // Read policy target without normalize (do that when actually needed)
-        policyTarget.resize(length);
-        size_t stride = numChannels * (numCells + 1);
-        for (std::size_t i = 0; i < length; i++) {
-            policyTarget[i].resize(numCells);
-            std::copy_n(&data[i * stride], numCells, policyTarget[i].data());
+        size_t numMoves = shape[2];
+        size_t stride   = shape[1] * numMoves;
+        policyTarget.resize(shape[0]);
+        for (size_t i = 0; i < policyTarget.size(); ++i) {
+            const int16_t *row = data.data() + i * stride;
+            policyTarget[i].assign(row, row + numMoves);
         }
 
         return true;
@@ -504,7 +500,6 @@ bool KatagoNumpyDataset::next(DataEntry *entry)
     if (entry) {
         int numCells  = rawDataEntry.boardInput.size();
         int boardSize = (int)std::sqrt(numCells);  // square board
-        boardArrayToPosSequence(rawDataEntry.boardInput, boardSize, entry->position);
 
         // Create and normalize policy target (in place, reusing the entry's buffer)
         PolicyArrayF32 &policy = payloadAs<PolicyArrayF32>(entry->payload);
@@ -520,14 +515,16 @@ bool KatagoNumpyDataset::next(DataEntry *entry)
                 maxPolicyIndex = i;
             }
         }
-        for (size_t i = rawDataEntry.policyTarget.size(); i < numCells + 1; i++) {
-            policy[i] = 0.0f;
-        }
         float invPolicySum = 1.0f / (policySum + 1e-7);
         for (int i = 0; i < numCells + 1; i++)
             policy[i] *= invPolicySum;
 
-        entry->move = Pos(maxPolicyIndex % boardSize, maxPolicyIndex / boardSize);
+        if (maxPolicyIndex != numCells && rawDataEntry.boardInput[maxPolicyIndex] != EMPTY)
+            throw DatasetError("KataGo policy selects an occupied cell");
+        entry->move =
+            maxPolicyIndex == numCells ? Pos::PASS
+                                       : Pos(maxPolicyIndex % boardSize, maxPolicyIndex / boardSize);
+        boardArrayToPosSequence(rawDataEntry.boardInput, boardSize, rawDataEntry.sideToMove, *entry);
 
         // Create value target from already normalized probailities
         Evaluation::ValueType value {rawDataEntry.valueTarget[0],
