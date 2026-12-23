@@ -23,6 +23,7 @@
 #include "../eval/scoretables.h"
 #include "../game/board.h"
 #include "dataset.h"
+#include "positionreplay.h"
 #include "tunedigest.h"
 #include "tuner.h"
 #include "tunerdetail.h"
@@ -494,15 +495,13 @@ void Tuner::initTuneEntries(PreparedCorpus   &tuneEntries,
                     [this, games = std::move(sharedGames), chunkEntries]() -> PreparedCorpus {
                         PreparedCorpus entries;
                         CompileScratch scratch;
+                        PositionReplay replay;
                         entries.reserveSamples(chunkEntries);
 
                         for (const auto &work : *games) {
                             const GameEntry &game      = work.first;
                             size_t           moveLimit = work.second;
-                            Board            board(game.boardsize);
-                            board.newGame(game.rule);
-                            for (Pos pos : game.initPosition)
-                                board.move(game.rule, pos);
+                            Board &board = replay.set(game.boardsize, game.rule, game.initPosition);
 
                             for (size_t moveIndex = 0; moveIndex < moveLimit; moveIndex++) {
                                 size_t ply = game.initPosition.size() + moveIndex;
@@ -526,7 +525,8 @@ void Tuner::initTuneEntries(PreparedCorpus   &tuneEntries,
                                                      game.moveSequence[moveIndex].payload,
                                                      scratch);
                                 }
-                                board.move(game.rule, game.moveSequence[moveIndex].move);
+                                if (moveIndex + 1 < moveLimit)
+                                    board.move(game.rule, game.moveSequence[moveIndex].move);
                             }
                         }
                         return entries;
@@ -612,9 +612,9 @@ void Tuner::initTuneEntries(PreparedCorpus   &tuneEntries,
 
             jobs.push_back(PreparedJob {
                 threadPool.submit_task([this, data = std::move(dataEntries)]() -> PreparedCorpus {
-                    std::unordered_map<int, Board> boardObjectCache;
-                    PreparedCorpus                 entries;
-                    CompileScratch                 scratch;
+                    std::unordered_map<int, PositionReplay> replay;
+                    PreparedCorpus                          entries;
+                    CompileScratch                          scratch;
                     entries.reserveSamples(data.size());
 
                     for (const DataEntry &dataEntry : data) {
@@ -626,19 +626,9 @@ void Tuner::initTuneEntries(PreparedCorpus   &tuneEntries,
                                    > int(dataEntry.boardsize) * int(dataEntry.boardsize))
                             continue;
 
-                        auto boardIt = boardObjectCache.find(dataEntry.boardsize);
-                        if (boardIt == boardObjectCache.end()) {
-                            boardIt = boardObjectCache
-                                          .emplace(std::piecewise_construct,
-                                                   std::forward_as_tuple(dataEntry.boardsize),
-                                                   std::forward_as_tuple(dataEntry.boardsize))
-                                          .first;
-                        }
-
-                        Board &board = boardIt->second;
-                        board.newGame(dataEntry.rule);
-                        for (Pos pos : dataEntry.position)
-                            board.move(dataEntry.rule, pos);
+                        const Board &board = replay[dataEntry.boardsize].set(dataEntry.boardsize,
+                                                                             dataEntry.rule,
+                                                                             dataEntry.position);
 
                         uint8_t resultTimesTwo = dataEntry.result == RESULT_WIN    ? 2
                                                  : dataEntry.result == RESULT_DRAW ? 1

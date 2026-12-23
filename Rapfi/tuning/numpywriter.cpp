@@ -26,6 +26,7 @@
 #include "../game/board.h"
 #include "datawriter.h"
 #include "featureencoder.h"
+#include "positionreplay.h"
 
 #include <cassert>
 #include <chrono>
@@ -35,6 +36,7 @@
 #include <future>
 #include <iomanip>
 #include <npy.hpp>
+#include <optional>
 #include <sstream>
 
 namespace {
@@ -289,13 +291,10 @@ private:
         // extracted from the board state, then the entry's move is played to reach
         // entry i+1's position (instead of replaying every position from scratch).
         FeatureEncodeScratch scratch;
+        PositionReplay       replay;
         size_t               i = 0;
         for (const BufferedGame &g : localGameBuffer) {
-            Board board(g.boardsize);
-            board.newGame(g.rule);
-            for (Pos pos : g.initPosition)
-                board.move(g.rule, pos);
-
+            Board &board = replay.set(g.boardsize, g.rule, g.initPosition);
             for (const BufferedMove &bm : g.moves) {
                 // BufferedGame::result is white pov; the entry wants its side to move
                 Result result =
@@ -321,9 +320,9 @@ private:
                                     dst,
                                     scratch);
 
-                // Advance the board to the next entry's position
-                i++;
-                board.move(g.rule, bm.move);
+                ++i;
+                if (&bm != &g.moves.back())
+                    board.move(g.rule, bm.move);
             }
         }
         assert(i == numEntries);
