@@ -202,6 +202,12 @@ namespace {
 
 using namespace Evaluation::mix9svq;
 
+#ifdef USE_VNNI
+constexpr bool PrebiasStarDown = IT == simd::SSE || IT == simd::AVX2 || IT == simd::AVX512;
+#else
+constexpr bool PrebiasStarDown = false;
+#endif
+
 template <class Mapping>
 struct MixWeightLoader : WeightLoader<Weight<Mapping>>
 {
@@ -275,7 +281,19 @@ struct MixWeightLoader : WeightLoader<Weight<Mapping>>
             simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up1.weight);
             simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up2.weight);
         }
-        simd::preprocessLinear<OutSize, OutSize>(b.value_corner_down.weight);
+        auto &down = b.value_corner_down;
+        if constexpr (PrebiasStarDown) {
+            // VPDPBUSD consumes x + 128. Cancel 128 * sum(weights) in each
+            // bias modulo 2^32 before interleaving the rows.
+            for (int row = 0; row < OutSize; ++row) {
+                int32_t sum = 0;
+                for (int col = 0; col < OutSize; ++col)
+                    sum += down.weight[row * OutSize + col];
+                const uint32_t bias = static_cast<uint32_t>(down.bias[row]) - 128u * sum;
+                std::memcpy(&down.bias[row], &bias, sizeof(bias));
+            }
+        }
+        simd::preprocessLinear<OutSize, OutSize>(down.weight);
     }
 };
 
@@ -429,10 +447,16 @@ starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<Ou
     for (int j = 0; j < B::NumBatch; ++j)
         I32LS::store(outputi32 + j * B::RegWidth, acc[j]);
 #else
-    simd::linear<OutSize, OutSize, true>(outputi32,
-                                         dotsum,
-                                         w.value_corner_down.weight,
-                                         w.value_corner_down.bias);
+    if constexpr (PrebiasStarDown) {
+        // Flip the sign bit to map [-128, 127] to the full unsigned byte range.
+        auto *bytes = reinterpret_cast<uint8_t *>(dotsum);
+        for (int i = 0; i < OutSize; ++i)
+            bytes[i] ^= 0x80;
+    }
+    simd::linear<OutSize, OutSize, !PrebiasStarDown>(outputi32,
+                                                     dotsum,
+                                                     w.value_corner_down.weight,
+                                                     w.value_corner_down.bias);
 #endif
     simd::crelu<OutSize, 128>(output, outputi32);
 }
