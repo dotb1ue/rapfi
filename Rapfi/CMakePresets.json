@@ -437,6 +437,14 @@
       }
     },
     {
+      "name": "arm64-clang-Universal",
+      "inherits": ["base-arm64-clang"],
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "USE_UNIVERSAL": "ON"
+      }
+    },
+    {
       "name": "arm64-clang-Native-Debug",
       "inherits": [
         "base-arm64-clang"
@@ -648,6 +656,10 @@
       "name": "arm64-msvc-NEON-DOTPROD",
       "configurePreset": "arm64-msvc-NEON-DOTPROD",
       "configuration": "Release"
+    },
+    {
+      "name": "arm64-clang-Universal",
+      "configurePreset": "arm64-clang-Universal"
     },
     {
       "name": "arm64-clang-Native-Debug",
