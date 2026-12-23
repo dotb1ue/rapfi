@@ -17,7 +17,9 @@ foreach(lang C CXX)
 endforeach()
 
 string(REGEX MATCH "^[0-9]+" llvm_major "${CMAKE_CXX_COMPILER_VERSION}")
-find_program(LLVM_CONFIG NAMES llvm-config-${llvm_major} llvm-config NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+# Cross toolchains can put an incomplete target llvm-config ahead of the host tools.
+find_program(LLVM_CONFIG NAMES llvm-config-${llvm_major} llvm-config
+             PATHS ENV PATH NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 execute_process(COMMAND "${LLVM_CONFIG}" --version OUTPUT_VARIABLE llvm_version)
 if(NOT llvm_version MATCHES "^${llvm_major}[.]")
     message(FATAL_ERROR "Set LLVM_CONFIG to llvm-config for LLVM ${llvm_major}")
@@ -29,7 +31,8 @@ if(result)
 endif()
 string(REPLACE "\n" " " llvm_flags "${llvm_flags}")
 separate_arguments(llvm_flags NATIVE_COMMAND "${llvm_flags}")
-find_program(HOST_CLANGXX NAMES clang++-${llvm_major} clang++ NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+find_program(HOST_CLANGXX NAMES clang++-${llvm_major} clang++
+             PATHS ENV PATH NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 set(isolate "${CMAKE_CURRENT_BINARY_DIR}/rapfi-isolate")
 if(CMAKE_HOST_WIN32)
     string(APPEND isolate ".exe")
@@ -46,6 +49,10 @@ function(rapfi_engine name)
     add_library(${engine}_ir OBJECT ${engine_sources})
     target_link_libraries(${engine}_ir PRIVATE rapfi_options)
     target_compile_options(${engine}_ir PRIVATE -emit-llvm)
+    if(ANDROID)
+        # The NDK enables debug info in Release. Its debug records can differ from host LLVM.
+        target_compile_options(${engine}_ir PRIVATE $<$<CONFIG:Release>:-g0>)
+    endif()
     rapfi_target_isa(${engine}_ir ${ARGN})
 
     file(GENERATE OUTPUT "${path}.list" CONTENT "$<JOIN:$<TARGET_OBJECTS:${engine}_ir>,\n>\n")
