@@ -392,6 +392,38 @@ cmake --build .
 
 It is recommended to use the Clang compiler, which is tested to provide the best speed across different compilers. When compiling for Windows, consider using one of **LLVM/Clang for Windows** / **Clang-CL for Visual Studio** / **MinGW-w64-Clang**, which compiles the engine binary with significantly higher speed than the builtin MSVC compiler in Visual Studio.
 
+### Build a Universal executable
+
+Use the following commands from `Rapfi/` with Ninja and an upstream Clang toolchain. Choose `arm64-clang-Universal` for ARM64.
+
+```sh
+cmake --preset x64-clang-Universal
+cmake --build --preset x64-clang-Universal
+build/x64-clang-Universal/pbrain-rapfi --cpu-info
+```
+
+Each native executable contains two complete engines. A baseline entry point checks CPU and OS support once before initializing the selected engine. Search uses the same calls as a fixed build. Keep configuration and weight files alongside the executable as usual.
+
+| Target | Baseline | Faster tier | Selection |
+| --- | --- | --- | --- |
+| x86-64 | `base` | `avx2` | AVX2, FMA, SSE4.2 and POPCNT, with OS vector support |
+| ARM64 | `neon` | `dotprod` | OS-reported integer dot product support |
+
+Set `RAPFI_MAX_ISA` to the baseline name to test fallback. A cap can never enable an unsupported tier. Leave it unset for automatic selection. WebAssembly uses separate complete modules selected by the host before instantiation.
+
+Universal builds need the GNU-style Clang driver and matching LLVM development files on the build host. The build uses LLVM's C++ API to keep template definitions and startup code private to each engine. Put the matching tools on `PATH` or set `LLVM_CONFIG` and `HOST_CLANGXX` explicitly. Fixed and Native presets do not require this extra build tool. Use a fresh, single-configuration build directory without global ISA flags, LTO, sanitizers or ONNX.
+
+- On Windows use MinGW Clang. For cross-builds set the target toolchain and processor in CMake and keep host LLVM separate.
+- On macOS put Homebrew LLVM first on `PATH`. To ship both architectures build each separately with `CMAKE_OSX_ARCHITECTURES=arm64` or `x86_64`, then combine the executables with `lipo -create`.
+- For Android use the NDK toolchain with the matching host LLVM major version. For example, use NDK r29 with LLVM 21. Android Release builds omit engine debug records because NDK and upstream LLVM encodings can differ.
+
+```sh
+cmake -G Ninja -S . -B build/android -DUSE_UNIVERSAL=ON -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static
+cmake --build build/android
+```
+
 ### Build for WebAssembly
 
 To build Rapfi for WebAssembly, you need to have the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html) installed. After that, activate the Emscripten environment, and use the following commands to build Rapfi:

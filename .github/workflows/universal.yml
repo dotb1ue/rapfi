@@ -1,0 +1,74 @@
+name: Universal
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/universal.yml
+      - Rapfi/CMakeLists.txt
+      - Rapfi/CMakePresets.json
+      - Rapfi/cmake/**
+      - Rapfi/universal/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: Rapfi
+        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Get test weights
+        shell: bash
+        run: git -C .. submodule update --init --depth 1 Networks
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            mingw-w64-x86_64-clang mingw-w64-x86_64-llvm
+            mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18-dev ninja-build
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - if: runner.os == 'macOS'
+        run: echo "$(brew --prefix llvm@18)/bin" >> "$GITHUB_PATH"
+      - name: Compare automatic and baseline engines
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64|aarch64) preset=arm64-clang-Universal; base=neon; fast=dotprod ;;
+            *)             preset=x64-clang-Universal; base=base; fast=avx2 ;;
+          esac
+          cmake --preset "$preset"
+          cmake --build --preset "$preset" --parallel 3
+          cd "build/$preset"
+          cp ../../../Networks/{mix9svq/*.lz4,classical/model210901.bin} .
+          cp ../../../Networks/config-example/gomocalc-mix9svq.toml config.toml
+          # The hosted runners must exercise both tiers.
+          for tier in "$fast" "$base"; do
+            if [[ "$tier" == "$base" ]]; then export RAPFI_MAX_ISA=$base; fi
+            ./pbrain-rapfi --cpu-info | tr -d '\r' | grep -Fx "Selected: $tier"
+            printf 'START 15\nINFO THREAD_NUM 1\nBEGIN\nEND\n' | ./pbrain-rapfi > start.log
+            grep -F 'mix9svq nnue: weight loaded' start.log
+            ./pbrain-rapfi bench > "$tier.log"
+            grep -E '^MESSAGE (Nodes|Hash):' "$tier.log" > "$tier.sig"
+          done
+          diff -u "$fast.sig" "$base.sig"
+      - name: Cross-compile Android ARM64
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          cmake -G Ninja -S . -B build/android -DUSE_UNIVERSAL=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static
+          cmake --build build/android --parallel 3
