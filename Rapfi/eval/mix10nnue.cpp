@@ -87,17 +87,17 @@ struct Mapping<FeatureDim, true>
 {
     // The one-group format has a row for every possible serialized index.
     using Code                               = uint16_t;
-    using RowIndex                           = Code;
+    using RowIndex                           = uint32_t;
     static constexpr uint32_t CodesPerFamily = uint32_t {1} << std::numeric_limits<Code>::digits;
 
-    int16_t codebook[2][CodesPerFamily][FeatureDim];
+    int16_t codebook[2 * CodesPerFamily][FeatureDim];
     Code    index[2][ShapeNum];
 
     RowIndex resolve(int family, uint32_t shape) const
     {
-        return index[family][shape];
+        return family * CodesPerFamily + index[family][shape];
     }
-    const int16_t *resolvedRow(int family, RowIndex code) const { return codebook[family][code]; }
+    const int16_t *resolvedRow(int, RowIndex code) const { return codebook[code]; }
 
     const int16_t *row(int family, uint32_t shape) const
     {
@@ -106,8 +106,7 @@ struct Mapping<FeatureDim, true>
 
     void read(std::istream &in)
     {
-        for (auto &family : codebook)
-            readPackedMapping(in, family);
+        readPackedMapping(in, codebook);
         in.read(reinterpret_cast<char *>(index), sizeof(index));
     }
 };
