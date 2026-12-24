@@ -50,7 +50,8 @@ public:
     MovePicker &operator=(const MovePicker &) = delete;
 
     /// Gets the next move in the sorted move list.
-    [[nodiscard]] Pos operator()();
+    /// Allow deferred sorting when the caller can skip a count-pruned tail.
+    [[nodiscard]] Pos operator()(bool allowPrefix = false);
 
     /// Skip to the last eligible move once the picker has prepared its final list.
     void skipToLast(Pos excluded);

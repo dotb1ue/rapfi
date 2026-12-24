@@ -1623,7 +1623,7 @@ moves_loop:
 
     // Step 11. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
-    while (Pos move = mp()) {
+    while (Pos move = mp(/*allowPrefix=*/!RootNode)) {
 #ifdef POLICY_TRAINING
         initializePolicyTraceEvent<NT>(mp,
                                        ss,

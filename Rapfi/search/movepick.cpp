@@ -45,6 +45,7 @@ enum Stages {
     QVCF_TT,
     QVCF_MOVES,
     MAIN_REMAINDER,
+    MAIN_PREFIX,
     ALLMOVES,
 };
 
@@ -67,15 +68,14 @@ ScoredMove *generateDefendB4F3Moves(Rule rule, const Board &board, ScoredMove *m
 }
 
 constexpr size_t InsertionSortLimit = MAX_MOVES / 4;
+constexpr size_t SortLimit          = MAX_MOVES * 2 / 3;
+constexpr size_t MainPrefix         = 4;
 
 /// Partial sort the move list up to the score limit. It dynamiclly decides
 /// which sorting algorithm to use based on how many moves are in the list.
 template <typename Comparator>
 void fastPartialSort(ScoredMove *begin, ScoredMove *end, Score limit, Comparator comp)
 {
-    // heuristic values
-    constexpr size_t SortLimit = MAX_MOVES * 2 / 3;
-
     size_t nMoves = end - begin;
     if (nMoves <= InsertionSortLimit) {
         // Sorts moves in descending order up to and including a given limit.
@@ -462,14 +462,29 @@ void MovePicker::scoreAndSortMoves()
 
 void MovePicker::skipToLast(Pos excluded)
 {
-    if (stage != ALLMOVES)
+    if (stage != ALLMOVES && stage != MAIN_PREFIX)
         return;
 
     const bool forbidden = rule == Rule::RENJU && board.sideToMove() == BLACK;
+    auto eligible = [&](Pos move) {
+        return move != ttMove && move != excluded
+               && !(forbidden && board.checkForbiddenPoint(move));
+    };
+
+    if (stage == MAIN_PREFIX) {
+        // The tail is unordered. Its worst move is usually eligible.
+        stage       = ALLMOVES;
+        auto *worst = std::max_element(curMove, endMove, ScoredMove::ScoreComparator {});
+        if (eligible(worst->pos)) {
+            curMove = worst;
+            endMove = worst + 1;
+            return;
+        }
+        std::sort(curMove, endMove, ScoredMove::ScoreComparator {});
+    }
+
     while (curMove != endMove) {
-        Pos move = endMove[-1].pos;
-        if (move != ttMove && move != excluded
-            && !(forbidden && board.checkForbiddenPoint(move))) {
+        if (eligible(endMove[-1].pos)) {
             curMove = endMove - 1;
             return;
         }
@@ -479,7 +494,7 @@ void MovePicker::skipToLast(Pos excluded)
 
 /// Pick the next legal move until there is no legal move left.
 /// @return Next legal move, or Pos::NONE if there is no legal move left.
-Pos MovePicker::operator()()
+Pos MovePicker::operator()(bool allowPrefix)
 {
 top:
     switch (stage) {
@@ -512,15 +527,39 @@ top:
             goto top;
         }
         endMove = generate<ALL>(board, curMove);
-        scoreAndSortMoves<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>();
+        if (useNormalizedPolicy) {
+            scoreAndSortMoves<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>();
+            stage = ALLMOVES;
+            goto top;
+        }
+        scoreAllMoves<ScoreType(POLICY | MAIN_HISTORY | COUNTER_MOVE)>();
+        [[fallthrough]];
 
+    case MAIN_REMAINDER:
+        // Classical generation has already inspected the best move.
+        curMove = moves + (stage == MAIN_REMAINDER);
+#ifndef POLICY_TRAINING
+        // Only the full-sort range orders every move by the same comparator.
+        if (allowPrefix && size_t(endMove - moves) > InsertionSortLimit
+            && size_t(endMove - moves) <= SortLimit) {
+            std::partial_sort(moves, moves + MainPrefix, endMove, ScoredMove::ScoreComparator {});
+            stage = MAIN_PREFIX;
+            goto top;
+        }
+#endif
+        fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
+#ifdef POLICY_TRAINING
+        if (stage == MAIN_MOVES)
+            capturePolicyTraceOrder();
+#endif
         stage = ALLMOVES;
         goto top;
 
-    case MAIN_REMAINDER:
-        fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
-        curMove = moves + 1;
-        stage   = ALLMOVES;
+    case MAIN_PREFIX:
+        if (Pos move = pickNextMove<Next>(moves + MainPrefix, []() { return true; }))
+            return move;
+        std::sort(curMove, endMove, ScoredMove::ScoreComparator {});
+        stage = ALLMOVES;
         goto top;
 
     case DEFENDFIVE_MOVES:
