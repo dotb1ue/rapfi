@@ -1,213 +1,179 @@
 name: Rapfi
 
 on:
+  workflow_call:
+  workflow_dispatch:
   push:
-    branches:
-      - master
+    branches: [master]
   pull_request:
-    branches:
-      - master
+    branches: [master]
+
+permissions:
+  contents: read
 
 jobs:
-  Rapfi-x86-64:
-    name: ${{ matrix.target.name }}-${{ matrix.arch.name }}
-    runs-on: ${{ matrix.target.os }}
-    env:
-      CC: ${{ matrix.target.c_compiler }}
-      CXX: ${{ matrix.target.cxx_compiler }}
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        target:
-          - {
-              name: linux-gcc,
-              os: ubuntu-22.04,
-              c_compiler: gcc,
-              cxx_compiler: g++,
-              cmake_command: "",
-              shell: "bash {0}"
-            }
-          - {
-              name: linux-clang,
-              os: ubuntu-22.04,
-              c_compiler: clang-19,
-              cxx_compiler: clang++-19,
-              cmake_command: "",
-              shell: "bash {0}"
-            }
-          - {
-              name: windows-gcc,
-              os: windows-latest,
-              c_compiler: gcc,
-              cxx_compiler: g++,
-              cmake_command: "",
-              msys_sys: 'mingw64',
-              msys_env: 'x86_64',
-              shell: "msys2 {0}"
-            }
-          - {
-              name: windows-clang,
-              os: windows-latest,
-              c_compiler: clang,
-              cxx_compiler: clang++,
-              cmake_command: "",
-              msys_sys: 'mingw64',
-              msys_env: 'x86_64',
-              shell: "msys2 {0}"
-            }
-        arch:
-          - { name: sse, cmake_command: "-DUSE_SSE=ON -DUSE_AVX2=OFF -DUSE_AVX512=OFF -DUSE_BMI2=OFF -DUSE_VNNI=OFF" }
-          - { name: avx2, cmake_command: "-DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=OFF -DUSE_BMI2=OFF -DUSE_VNNI=OFF" }
-          - { name: avxvnni, cmake_command: "-DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=OFF -DUSE_BMI2=OFF -DUSE_VNNI=ON" }
-          - { name: avx512, cmake_command: "-DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=ON -DUSE_BMI2=OFF -DUSE_VNNI=OFF" }
-          - { name: avx512vnni, cmake_command: "-DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=ON -DUSE_BMI2=OFF -DUSE_VNNI=ON" }
+        include:
+          - {name: linux-x64,     os: ubuntu-22.04,     arch: x64}
+          - {name: linux-arm64,   os: ubuntu-22.04-arm, arch: arm64}
+          - {name: windows-x64,   os: windows-latest,   arch: x64}
+          - {name: macos,         os: macos-15,         arch: arm64}
+          - {name: linux-gcc-avx2, os: ubuntu-22.04}
     defaults:
       run:
         working-directory: Rapfi
-        shell: ${{ matrix.target.shell }}
+        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      ENGINE: pbrain-rapfi${{ matrix.os == 'windows-latest' && '.exe' || '' }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          submodules: ${{ matrix.arch.name == 'avx2' }}
 
-      - name: Download latest clang compiler on linux
-        if: matrix.target.name == 'linux-clang'
+      - name: Get pinned bench weights and reference
+        shell: bash
         run: |
-          wget https://apt.llvm.org/llvm.sh
-          chmod u+x llvm.sh
-          echo | sudo ./llvm.sh 19
-          rm llvm.sh
+          set -euo pipefail
+          git -C .. submodule update --init --depth 1 Networks
+          # A release can also carry a separate Classical bench line.
+          tag='^(NNUE[[:space:]]+)?[Bb]ench[[:space:]]*'
+          mac='\([Mm]ac[Oo][Ss]\)[[:space:]]*'
+          hash='([a-f0-9]{8})'
+          marker=$tag
+          if [[ $RUNNER_OS == macOS ]]; then marker="$tag($mac)?"; fi
+          msg=$(git log -1 -E --grep="$marker$hash" --format=%B HEAD)
+          first_hash() { sed -En "s/$tag$1$hash.*/\\2/p" <<< "$msg" | sed -n '1p'; }
+          expected=$(first_hash '')
+          # A macOS override applies only within the latest matching commit.
+          if [[ $RUNNER_OS == macOS ]]; then
+            override=$(first_hash "$mac")
+            expected=${override:-$expected}
+          fi
+          [[ -n $expected ]] || { echo 'Missing reference bench signature'; exit 1; }
+          echo "Reference bench: $expected"
+          echo "REFERENCE=$expected" >> "$GITHUB_ENV"
 
-      - name: Setup msys and install required packages
-        if: runner.os == 'Windows'
+      - if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: ${{matrix.target.msys_sys}}
-          install: mingw-w64-${{matrix.target.msys_env}}-${{matrix.target.c_compiler}} mingw-w64-${{matrix.target.msys_env}}-cmake make git
+          msystem: MINGW64
+          install: >-
+            mingw-w64-x86_64-clang mingw-w64-x86_64-llvm
+            mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja diffutils
 
-      - name: Extract the bench hash from the commit history
+      - if: runner.os == 'Linux' && matrix.arch
+        name: Install Jammy LLVM
         run: |
-          git log HEAD | grep "\b[Bb]ench\s*[a-f0-9]\{8\}" | head -n 1 | sed "s/.*[Bb]ench\s*\([a-f0-9]\{8\}\).*/\1/g" > git_sig
-          [ -s git_sig ] && echo "commit_bench=$(cat git_sig)" >> $GITHUB_ENV && echo "Reference bench:" $(cat git_sig) || echo "No bench found"
+          sudo apt-get update
+          sudo apt-get install -y clang-14 llvm-14-dev ninja-build
+          echo /usr/lib/llvm-14/bin >> "$GITHUB_PATH"
 
-      - name: Build
+      - if: runner.os == 'macOS'
+        name: Select upstream LLVM
         run: |
-          rm -rf build && mkdir build && cd build
-          cmake .. -DCMAKE_BUILD_TYPE=Release ${{ matrix.target.cmake_command }} ${{ matrix.arch.cmake_command }}
-          cmake --build . -j && strip pbrain-rapfi*
-          mv -v pbrain-rapfi pbrain-rapfi-${{ matrix.target.name }}-${{ matrix.arch.name }}
+          brew list --versions llvm >/dev/null || brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
 
-      - name: Check bench signature
-        if: matrix.arch.name == 'avx2'
+      - name: Build and strip
         run: |
-          cd build && find ../../Networks -mindepth 2 -type f -exec cp {} . \;
-          ./pbrain-rapfi* bench > bench.txt
-          cat bench.txt
-          actual_bench=$(grep "Hash" bench.txt | sed "s/[^H]*\sHash:\?\s\([a-f0-9]\{8\}\).*/\1/g")
-          if [[ "$actual_bench" != "$commit_bench" ]]; then echo "Incorrect bench, got '$actual_bench' expected '$commit_bench'" && exit 1; fi
+          set -euo pipefail
+          build() {
+            local dir=$1
+            shift
+            cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release "$@"
+            cmake --build "$dir" --parallel 3
+            strip "$dir/$ENGINE"
+          }
+          if [[ -n $ARCH ]]; then
+            export CC=clang CXX=clang++
+            build build/ci -DUSE_UNIVERSAL=ON
+          else
+            CC=gcc CXX=g++ build build/ci \
+              -DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=OFF -DUSE_BMI2=OFF -DUSE_VNNI=OFF
+          fi
+          if [[ $RUNNER_OS == macOS ]]; then
+            build build/intel -DUSE_UNIVERSAL=ON -DCMAKE_OSX_ARCHITECTURES=x86_64
+            lipo -create "build/ci/$ENGINE" "build/intel/$ENGINE" -output build/universal
+            archs=$(lipo -archs build/universal)
+            [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              printf 'ABOUT\nEND\n' | arch -x86_64 build/universal | grep -F 'name="Rapfi"'
+            fi
+            mv build/universal "build/ci/$ENGINE"
+          fi
 
-      - name: Upload
-        uses: actions/upload-artifact@v4
+      - name: Check the shipped ELF in a clean Ubuntu 22.04 runtime
+        if: runner.os == 'Linux' && matrix.arch
+        run: |
+          docker run --rm -v "$PWD/build/ci/$ENGINE:/rapfi:ro" ubuntu:22.04 sh -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends libstdc++6 libatomic1
+            ldd /rapfi
+            LD_BIND_NOW=1 /rapfi --cpu-info'
+
+      - name: Check engine startup, bench and ISA selection
+        run: |
+          set -euo pipefail
+          cd build/ci
+          cp ../../../Networks/{config-example/config.toml,classical/model210901.bin,mix9svq/*.lz4} .
+          bench() {
+            "./$ENGINE" bench | tr -d '\r' | tee bench.log
+            grep -Fxq "MESSAGE Hash: $REFERENCE" bench.log
+            grep -E '^MESSAGE Nodes: [0-9]+$' bench.log > "$1"
+          }
+          printf 'START 15\nINFO THREAD_NUM 1\nINFO MAX_DEPTH 1\nBEGIN\nEND\n' | "./$ENGINE" > start.log
+          grep -F 'mix9svq nnue: weight loaded' start.log
+          bench auto.nodes
+          if [[ -z $ARCH ]]; then exit 0; fi
+
+          info() { "./$ENGINE" --cpu-info | tr -d '\r'; }
+          report=$(info)
+          echo "$report"
+          case "$ARCH" in
+            x64)   tiers='base sse avx2 avxvnni avx512 avx512vnni'; required=avx2 ;;
+            arm64) tiers='neon dotprod'; required=dotprod ;;
+          esac
+          grep -Fx "Built: $tiers" <<< "$report"
+          available=$(sed -n 's/^Available: //p' <<< "$report")
+          auto=$(sed -n 's/^Selected: //p' <<< "$report")
+          has() { [[ " $available " == *" $1 "* ]]; }
+          has "$required"
+          has "${tiers%% *}"
+          [[ $auto == "${available##* }" ]]
+          if RAPFI_MAX_ISA=invalid info; then echo 'Accepted invalid ISA cap'; exit 1; fi
+
+          expected=${tiers%% *}
+          for tier in $tiers; do
+            if has "$tier"; then expected=$tier; fi
+            export RAPFI_MAX_ISA=$tier
+            info | grep -Fx "Selected: $expected"
+            if [[ $expected == "$tier" && $tier != "$auto" ]]; then
+              bench forced.nodes
+              diff -u auto.nodes forced.nodes
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch
         with:
-          name: Rapfi-${{ matrix.target.name }}-${{ matrix.arch.name }}
-          path: Rapfi/build/pbrain-rapfi*
-
-  Rapfi-MacOS:
-    name: MacOS-apple-silicon
-    runs-on: macos-latest
-    env:
-      CC: clang
-      CXX: clang++
-    defaults:
-      run:
-        working-directory: Rapfi
-        shell: bash
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          submodules: true
-
-      - name: Extract the bench hash from the commit history
-        run: |
-          # Use the latest commit that records a bench signature; prefer a macOS-specific
-          # "bench (macos) <hash>" override when present, otherwise fall back to the shared
-          # "bench <hash>". Scoping to a single commit keeps a stale override from lingering
-          # once macOS converges back to the shared hash. POSIX classes keep this BSD-grep safe.
-          # The runner shell is `bash -e -o pipefail`, so a grep that finds no match (exit 1)
-          # in a command substitution would abort the step. The trailing `|| true` keeps a
-          # missing override (or a head-induced SIGPIPE) non-fatal so we fall through cleanly.
-          msg=$(git log HEAD -E --grep='[Bb]ench[[:space:]]*(\([Mm]ac[Oo][Ss]\)[[:space:]]*)?[a-f0-9]{8}' -n 1 --format=%B)
-          macos_sig=$(printf '%s\n' "$msg" | grep -E '[Bb]ench[[:space:]]*\([Mm]ac[Oo][Ss]\)[[:space:]]*[a-f0-9]{8}' | head -n 1 | sed -E 's/.*[Bb]ench[[:space:]]*\([Mm]ac[Oo][Ss]\)[[:space:]]*([a-f0-9]{8}).*/\1/' || true)
-          shared_sig=$(printf '%s\n' "$msg" | grep -E '[Bb]ench[[:space:]]*[a-f0-9]{8}' | head -n 1 | sed -E 's/.*[Bb]ench[[:space:]]*([a-f0-9]{8}).*/\1/' || true)
-          commit_bench="${macos_sig:-$shared_sig}"
-          [ -n "$commit_bench" ] && echo "commit_bench=$commit_bench" >> $GITHUB_ENV && echo "Reference bench (macos override: ${macos_sig:-none}, shared: ${shared_sig:-none}):" "$commit_bench" || echo "No bench found"
-
-      - name: Build
-        run: |
-          mkdir build && cd build
-          cmake .. -DUSE_NEON=ON -DUSE_NEON_DOTPROD=ON
-          cmake --build . -j && strip pbrain-rapfi
-          mv -v pbrain-rapfi pbrain-rapfi-macos-apple-silicon
-
-      - name: Check bench signature
-        run: |
-          cd build && find ../../Networks -mindepth 2 -type f -exec cp {} . \;
-          ./pbrain-rapfi-macos-apple-silicon bench > bench.txt
-          cat bench.txt
-          actual_bench=$(grep "Hash" bench.txt | sed "s/.*Hash: *\([a-f0-9]\{8\}\).*/\1/")
-          if [[ "$actual_bench" != "$commit_bench" ]]; then echo "Incorrect bench, got '$actual_bench' expected '$commit_bench'" && exit 1; fi
-
-      - name: Upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: Rapfi-MacOS-apple-silicon
-          path: Rapfi/build/pbrain-rapfi-macos-apple-silicon
+          name: Rapfi-${{ matrix.name }}-Universal
+          path: Rapfi/build/ci/${{ env.ENGINE }}
+          if-no-files-found: error
 
   Fishtest:
-    name: linux-avx2
-    runs-on: ubuntu-22.04
-    env:
-      CC: clang
-      CXX: clang++
-    defaults:
-      run:
-        working-directory: Rapfi
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Build
-        run: |
-          rm -rf build && mkdir build && cd build
-          cmake .. -DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=OFF -DUSE_BMI2=OFF -DUSE_VNNI=OFF -DNO_COMMAND_MODULES=ON
-          cmake --build . -j2 && strip pbrain-rapfi*
-          mv -v pbrain-rapfi rapfi-linux-avx2
-
-      - name: Upload to fishtest
-        if: ${{ github.event_name == 'push' && !contains(github.event.head_commit.message, 'Passed') && !contains(github.event.head_commit.message, 'skip_fishtest') }}
-        env:
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-        run: |
-          COMMIT_TITLE=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)
-          curl http://test.pikafish.org/api/add_task -F engine=@build/rapfi-linux-avx2 -F variant=gomoku_freestyle20 -F "task_name=[f20] $COMMIT_TITLE" -F "password=${{secrets.NOTHING}}" -F "game_time=10" -F "inc_time=0.1" -F "depth=-1" -F "nodes=-1" -F "elo0=0" -F "elo1=5" -F "alpha=0.05" -F "beta=0.05"
-          sleep 15
-          curl http://test.pikafish.org/api/add_task -F engine=@build/rapfi-linux-avx2 -F variant=gomoku_standard15 -F "task_name=[s15] $COMMIT_TITLE" -F "password=${{secrets.NOTHING}}" -F "game_time=10" -F "inc_time=0.1" -F "depth=-1" -F "nodes=-1" -F "elo0=0" -F "elo1=5" -F "alpha=0.05" -F "beta=0.05"
-          sleep 15
-          curl http://test.pikafish.org/api/add_task -F engine=@build/rapfi-linux-avx2 -F variant=gomoku_renju15 -F "task_name=[r15] $COMMIT_TITLE" -F "password=${{secrets.NOTHING}}" -F "game_time=10" -F "inc_time=0.1" -F "depth=-1" -F "nodes=-1" -F "elo0=0" -F "elo1=5" -F "alpha=0.05" -F "beta=0.05"
-
-      - name: Upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: Fishtest
-          path: Rapfi/build/rapfi-linux-avx2
-
-
-
+    needs: build
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      !contains(github.event.head_commit.message, '[skip fishtest]') &&
+      (contains(github.event.head_commit.message, '[fishtest]') ||
+       contains(github.event.head_commit.message, '[fishtest '))
+    uses: ./.github/workflows/testing.yml
+    secrets:
+      NOTHING: ${{ secrets.NOTHING }}

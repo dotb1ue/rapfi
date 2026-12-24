@@ -1,4 +1,4 @@
-name: Universal
+name: Universal checks
 
 on:
   workflow_dispatch:
@@ -14,61 +14,37 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
+  # PRs to master already run the native matrix directly.
+  native:
+    if: github.base_ref != 'master'
+    uses: ./.github/workflows/rapfi.yml
+
+  android:
+    name: Android ARM64 (API 26)
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: Rapfi
-        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
-    steps:
-      - uses: actions/checkout@v6
-      - name: Get test weights
         shell: bash
-        run: git -C .. submodule update --init --depth 1 Networks
-      - if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          install: >-
-            mingw-w64-x86_64-clang mingw-w64-x86_64-llvm
-            mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
-      - if: runner.os == 'Linux'
+    env:
+      NDK_VERSION: 27.3.13750724
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install NDK r27d and matching host LLVM
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18 llvm-18-dev ninja-build
-          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
-      - if: runner.os == 'macOS'
-        run: echo "$(brew --prefix llvm@18)/bin" >> "$GITHUB_PATH"
-      - name: Compare accelerated and baseline engines
+          if [[ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          fi
+
+      - name: Cross-compile and inspect the ARM64 executable
         run: |
-          set -euo pipefail
-          case "$(uname -m)" in
-            arm64|aarch64) preset=arm64-clang-Universal; base=neon; fast=dotprod ;;
-            *)             preset=x64-clang-Universal; base=base; fast=avx2 ;;
-          esac
-          cmake --preset "$preset"
-          cmake --build --preset "$preset" --parallel 3
-          cd "build/$preset"
-          cp ../../../Networks/{mix9svq/*.lz4,classical/model210901.bin} .
-          cp ../../../Networks/config-example/gomocalc-mix9svq.toml config.toml
-          # The hosted runners must exercise both tiers.
-          for tier in "$fast" "$base"; do
-            export RAPFI_MAX_ISA=$tier
-            ./pbrain-rapfi --cpu-info | tr -d '\r' | grep -Fx "Selected: $tier"
-            printf 'START 15\nINFO THREAD_NUM 1\nBEGIN\nEND\n' | ./pbrain-rapfi > start.log
-            grep -F 'mix9svq nnue: weight loaded' start.log
-            ./pbrain-rapfi bench > "$tier.log"
-            grep -E '^MESSAGE (Nodes|Hash):' "$tier.log" > "$tier.sig"
-          done
-          diff -u "$fast.sig" "$base.sig"
-      - name: Cross-compile Android ARM64
-        if: matrix.os == 'ubuntu-24.04'
-        run: |
-          cmake -G Ninja -S . -B build/android -DUSE_UNIVERSAL=ON -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static
+          cmake -S . -B build/android -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_UNIVERSAL=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static \
+            -DHOST_CLANGXX=/usr/bin/clang++-18 -DLLVM_CONFIG=/usr/bin/llvm-config-18
           cmake --build build/android --parallel 3
+          llvm-readelf-18 -h build/android/pbrain-rapfi | grep -E 'Machine:[[:space:]]+AArch64'
