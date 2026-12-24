@@ -460,6 +460,23 @@ void MovePicker::scoreAndSortMoves()
 #endif
 }
 
+void MovePicker::skipToLast(Pos excluded)
+{
+    if (stage != ALLMOVES)
+        return;
+
+    const bool forbidden = rule == Rule::RENJU && board.sideToMove() == BLACK;
+    while (curMove != endMove) {
+        Pos move = endMove[-1].pos;
+        if (move != ttMove && move != excluded
+            && !(forbidden && board.checkForbiddenPoint(move))) {
+            curMove = endMove - 1;
+            return;
+        }
+        --endMove;
+    }
+}
+
 /// Pick the next legal move until there is no legal move left.
 /// @return Next legal move, or Pos::NONE if there is no legal move left.
 Pos MovePicker::operator()()

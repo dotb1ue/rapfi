@@ -52,6 +52,9 @@ public:
     /// Gets the next move in the sorted move list.
     [[nodiscard]] Pos operator()();
 
+    /// Skip to the last eligible move once the picker has prepared its final list.
+    void skipToLast(Pos excluded);
+
     /// Whether evaluator-policy search heuristics may use this picker's scores.
     /// Only a score from the policy evaluator enables these heuristics.
     bool hasPolicyScore() const { return hasPolicy; }

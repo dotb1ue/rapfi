@@ -1723,6 +1723,9 @@ moves_loop:
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::MoveCountPruned;
                 storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
+#else
+                // The count limit is fixed now. Preserve the last move's patterns for the caller.
+                mp.skipToLast(skipMove);
 #endif
                 continue;
             }
