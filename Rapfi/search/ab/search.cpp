@@ -304,7 +304,8 @@ Value search(Board       &board,
 template <Rule Rule, NodeType NT>
 Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth = 0.0f);
 template <Rule Rule, NodeType NT>
-Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth = 0.0f);
+Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth = 0.0f,
+                bool counterCheck = false);
 
 }  // namespace
 
@@ -2176,7 +2177,7 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
     assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
     assert(depth <= 0.0f);
-    assert(0 <= ss->ply && ss->ply < MAX_PLY);
+    assert(0 <= ss->ply && ss->ply <= MAX_PLY);
 
     // Step 1. Initialize node
     SearchThread *thisThread = board.thisThread();
@@ -2427,7 +2428,7 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
 
 /// The search function for defend node in VCF search.
 template <Rule Rule, NodeType NT>
-Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth)
+Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth, bool counterCheck)
 {
     constexpr bool PvNode = NT == PV || NT == Root;
 
@@ -2435,11 +2436,19 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
     assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
     assert(depth <= 0.0f);
-    assert(0 <= ss->ply && ss->ply < MAX_PLY);
+    assert(0 <= ss->ply && ss->ply <= MAX_PLY);
 
     // Step 1. Initialize node
     SearchThread *thisThread = board.thisThread();
     thisThread->numNodes.fetch_add(1, std::memory_order_relaxed);
+
+    // Poll at the same node as the attack search this forced reply replaces.
+    if (counterCheck) {
+        if (thisThread->isMainThread())
+            thisThread->engine.ctx.checkExit();
+        if (thisThread->engine.isTerminating())
+            return VALUE_NONE;
+    }
 
     Color    self = board.sideToMove(), oppo = ~self;
     uint16_t oppo5 = board.p4Count(oppo, A_FIVE);  // opponent five
@@ -2464,10 +2473,23 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
 
     // Step 3. Search the only defence move
     Pos move = board.stateInfo().lastPattern4(oppo, A_FIVE);
-    assert(board.pattern4(move, oppo) == A_FIVE);
+    if (UNLIKELY(!board.isInBoard(move) || board.get(move) != EMPTY
+                 || board.pattern4(move, oppo) != A_FIVE)) {
+        // An older winning point can survive after the most recent one disappears.
+        FOR_EVERY_EMPTY_POS(&board, pos)
+        {
+            if (board.pattern4(pos, oppo) == A_FIVE) {
+                move = pos;
+                break;
+            }
+        }
+    }
+    assert(board.isInBoard(move) && board.get(move) == EMPTY && board.pattern4(move, oppo) == A_FIVE);
 
     // For renju, if black's defence move is a forbidden point, black loses in two steps.
     if (Rule == Rule::RENJU && self == BLACK && board.checkForbiddenPoint(move)) {
+        if (board.nonPassMoveCount() + 2 > thisThread->options().maxMoves)
+            return getDrawValue(board, thisThread->options(), ss->ply);
         value = mated_in(ss->ply + 2);
     }
     else {
@@ -2481,11 +2503,17 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
         TT.prefetch(board.zobristKeyAfter(move));  // pre-make: see Step 14 of search()
         board.move<Rule>(move);
 
-        // Call attack-side vcf search
-        // Note that we do not reduce depth for vcf defence move.
-        value = -vcfsearch<Rule, NT>(board, ss + 1, -beta, -alpha, depth);
+        // A block can give check in return. Resolve the forced reply before standing pat.
+        // Keep the VCF depth unchanged for each mandatory defense.
+        if (board.p4Count(self, A_FIVE) == 1 && !board.p4Count(oppo, A_FIVE))
+            value = vcfdefend<Rule, NT>(board, ss + 1, -beta, -alpha, depth, true);
+        else
+            value = vcfsearch<Rule, NT>(board, ss + 1, -beta, -alpha, depth);
 
         board.undo<Rule>();
+        if (value == VALUE_NONE || thisThread->engine.isTerminating())
+            return VALUE_NONE;
+        value = -value;
 
         // Update pv in PV node
         if (PvNode)
