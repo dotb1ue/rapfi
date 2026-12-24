@@ -449,6 +449,30 @@ emmake cmake --build .
 
 To target browsers with different WebAssembly SIMD support, you can turn on or turn off the `USE_WASM_SIMD` and `USE_WASM_SIMD_RELAXED` options. Additionally, you can turn on or turn off the `NO_MULTI_THREADING` option to disable multi-threading support in the WebAssembly build, which is required for browsers that do not support WebAssembly threads.
 
+## CI and FishTest
+
+> This section is intended for developers and maintainers. Users who only want to run Rapfi can skip it.
+
+| Push to | Default behavior |
+| --- | --- |
+| `master` | Build and check Universal for Windows x64, Linux x64, Linux ARM64 and macOS (ARM64 + x64). Also check fixed AVX2 with GCC. |
+| `test` | Build and pre-upload a Linux x64 Universal engine for FishTest. |
+| `tune` | Use the same build and pre-upload, print tuning variables and never submit matches. |
+
+Pre-uploading an engine does not start a match. For `master` and `test` pushes, put **one** match request at the end of the last commit title or on a separate line in its body. You can put `[avx2]` before or after the request. On `master` it runs after the release checks pass. Pull requests and manual runs never contact FishTest.
+
+| Commit marker | Effect |
+| --- | --- |
+| `[fishtest]` | Request all four rules. |
+| `[fishtest f15 f20]` | Request a subset of `f15` and `f20` (Freestyle), `s15` (Standard) and `r15` (Renju). Bare rule names have no effect. |
+| `[avx2]` | Use fixed AVX2 for the FishTest engine only. Release downloads stay Universal. |
+| `[skip fishtest]` | Keep CI checks and skip all FishTest uploads and matches, even if requested. |
+| `[skip ci]` | [Skip GitHub push and PR workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs). Required checks may remain pending. |
+
+For example, `[avx2] [fishtest s15 r15]` requests two fixed AVX2 matches. The automatic preset uses `10+0.1`, SPRT `0/5` and up to 25,000 games per rule. Set repository variables `FISHTEST_UNIVERSAL_BASELINE` and `FISHTEST_AVX2_BASELINE` to matching engine keys when comparing like builds. An unset key uses the server default for that rule. Check the baseline before interpreting Elo.
+
+To verify without a match, run **Rapfi** in GitHub Actions. **Universal checks** also cross-compiles Android ARM64. For a changed search signature, put `NNUE bench <8hex>` on its own commit message line.
+
 ## Terms of use
 
 ### GNU General Public License version 3
