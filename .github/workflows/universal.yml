@@ -43,7 +43,7 @@ jobs:
           echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
       - if: runner.os == 'macOS'
         run: echo "$(brew --prefix llvm@18)/bin" >> "$GITHUB_PATH"
-      - name: Compare automatic and baseline engines
+      - name: Compare accelerated and baseline engines
         run: |
           set -euo pipefail
           case "$(uname -m)" in
@@ -57,7 +57,7 @@ jobs:
           cp ../../../Networks/config-example/gomocalc-mix9svq.toml config.toml
           # The hosted runners must exercise both tiers.
           for tier in "$fast" "$base"; do
-            if [[ "$tier" == "$base" ]]; then export RAPFI_MAX_ISA=$base; fi
+            export RAPFI_MAX_ISA=$tier
             ./pbrain-rapfi --cpu-info | tr -d '\r' | grep -Fx "Selected: $tier"
             printf 'START 15\nINFO THREAD_NUM 1\nBEGIN\nEND\n' | ./pbrain-rapfi > start.log
             grep -F 'mix9svq nnue: weight loaded' start.log

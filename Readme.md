@@ -402,14 +402,26 @@ cmake --build --preset x64-clang-Universal
 build/x64-clang-Universal/pbrain-rapfi --cpu-info
 ```
 
-Each native executable contains two complete engines. A baseline entry point checks CPU and OS support once before initializing the selected engine. Search uses the same calls as a fixed build. Keep configuration and weight files alongside the executable as usual.
+A Universal executable selects one complete engine at startup. It checks CPU and OS support once, so search uses the same calls as a fixed build. Keep the configuration and weights alongside the executable.
 
-| Target | Baseline | Faster tier | Selection |
-| --- | --- | --- | --- |
-| x86-64 | `base` | `avx2` | AVX2, FMA, SSE4.2 and POPCNT, with OS vector support |
-| ARM64 | `neon` | `dotprod` | OS-reported integer dot product support |
+Run `--cpu-info` to see which engines were built, which are available and which was selected. On each architecture the last supported tier in the table wins.
 
-Set `RAPFI_MAX_ISA` to the baseline name to test fallback. A cap can never enable an unsupported tier. Leave it unset for automatic selection. WebAssembly uses separate complete modules selected by the host before instantiation.
+| Target | Tier | Requirements |
+| --- | --- | --- |
+| x86-64 | `base` | Baseline x86-64 |
+| | `sse` | SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT |
+| | `avx2` | `sse` plus AVX2, FMA and OS support for AVX state |
+| | `avxvnni` | `avx2` plus AVX-VNNI |
+| | `avx512` | `avx2` plus F16C, BMI2, AVX-512F, DQ, BW and OS support for AVX-512 state |
+| | `avx512vnni` | `avx512` plus AVX-512VL and AVX-512 VNNI |
+| ARM64 | `neon` | Baseline ARM64 |
+| | `dotprod` | OS-reported integer dot product support |
+
+The two VNNI extensions are independent. A CPU can run `avx512vnni` even if it lacks 256-bit AVX-VNNI.
+
+Set `RAPFI_MAX_ISA` to limit selection. For example, `avx2` allows `avx2`, `sse` and `base`. An unavailable tier falls back to the highest supported tier below it. An unknown name is an error. Leave the variable unset for automatic selection.
+
+WebAssembly uses separate modules selected by the host before instantiation.
 
 Universal builds need the GNU-style Clang driver and matching LLVM development files on the build host. The build uses LLVM's C++ API to keep template definitions and startup code private to each engine. Put the matching tools on `PATH` or set `LLVM_CONFIG` and `HOST_CLANGXX` explicitly. Fixed and Native presets do not require this extra build tool. Use a fresh, single-configuration build directory without global ISA flags, LTO, sanitizers or ONNX.
 
