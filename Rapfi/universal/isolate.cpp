@@ -20,6 +20,12 @@ using namespace llvm;
     std::exit(1);
 }
 
+// The StringRef prefix API changed names between supported LLVM releases.
+static bool startsWith(StringRef text, StringRef prefix)
+{
+    return text.take_front(prefix.size()) == prefix;
+}
+
 static void isolate(Module &module, StringRef entry)
 {
     auto *main  = module.getFunction("main");
@@ -31,11 +37,11 @@ static void isolate(Module &module, StringRef entry)
     internalizeModule(module, [](const GlobalValue &value) {
         const auto *data = dyn_cast<GlobalVariable>(&value);
         return data && data->isConstant() && value.isWeakForLinker()
-               && (value.getName().starts_with("_ZTI") || value.getName().starts_with("_ZTS"));
+               && (startsWith(value.getName(), "_ZTI") || startsWith(value.getName(), "_ZTS"));
     });
     for (auto &value : module.global_objects()) {
         auto section = value.getSection();
-        if (section.starts_with(".CRT$") || section.starts_with(".init_array")
+        if (startsWith(section, ".CRT$") || startsWith(section, ".init_array")
             || section.contains("__mod_init_func"))
             fail("unexpected startup hook: " + value.getName());
         if (isa<Function>(value) && !value.isDeclarationForLinker() && !value.hasLocalLinkage())
@@ -54,7 +60,8 @@ static void isolate(Module &module, StringRef entry)
             fail("unsupported constructor");
         // A keyed constructor may only run if the linker retained its definition.
         if (!key->isNullValue()) {
-            auto *owner = dyn_cast<GlobalObject>(key);
+            // LLVM with typed pointers wraps a global key in an i8* bitcast.
+            auto *owner = dyn_cast<GlobalObject>(key->stripPointerCasts());
             if (!owner || !owner->hasLocalLinkage()
                 || (owner->hasComdat()
                     && owner->getComdat()->getSelectionKind() != Comdat::NoDeduplicate))
