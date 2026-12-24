@@ -1050,6 +1050,7 @@ void MCTSSearcher::clear(SearchEngine &pool, bool clearAllMemory)
     if (!clearAllMemory)
         return;
 
+    TT.clear();  // The VCF search also caches bounds outside the graph.
     graph.globalNodeAge = 0;
 
     // Clear the node table using all threads, and wait for finish
