@@ -2278,6 +2278,11 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
                      (int)DEPTH_NONE,
                      ss->ply);
 
+        // Temper a static cutoff for the caller while keeping the full TT lower bound.
+        if (!PvNode && (!ttHit || ttValue == VALUE_NONE) && beta > VALUE_MATED_IN_MAX_PLY
+            && bestValue < VALUE_MATE_IN_MAX_PLY)
+            return Value(int(beta) + (int(bestValue) - int(beta)) / 2);
+
         return bestValue;
     }
     // Keep improving alpha since we can stop anywhere in the move limited search.
