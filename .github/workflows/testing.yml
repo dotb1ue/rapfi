@@ -2,48 +2,113 @@ name: Testing
 
 on:
   push:
-    branches:
-      - test
+    branches: [test]
   pull_request:
-    branches:
-      - test
+    branches: [test]
+  workflow_call:
+    secrets:
+      NOTHING:
+        required: true
+
+permissions:
+  contents: read
 
 jobs:
   Fishtest:
-    name: linux-avx2
+    name: Linux FishTest engine
+    # The same tagged commit can reach test and master concurrently.
+    concurrency:
+      group: fishtest-${{ github.sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     env:
-      CC: clang
-      CXX: clang++
+      ENGINE: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[avx2]') && 'rapfi-linux-avx2' || 'rapfi-linux-universal' }}
       FISHTEST_URL: https://test.pikafish.org/api
+      CC: clang-14
+      CXX: clang++-14
     defaults:
       run:
         working-directory: Rapfi
+        shell: bash
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
       - name: Build
         run: |
-          rm -rf build && mkdir build && cd build
-          cmake .. -DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=OFF -DUSE_BMI2=OFF -DUSE_VNNI=OFF -DNO_COMMAND_MODULES=ON
-          cmake --build . -j2 && strip pbrain-rapfi*
-          mv -v pbrain-rapfi rapfi-linux-avx2
+          if ! command -v "$CC" >/dev/null || [[ ! -f /usr/lib/llvm-14/include/llvm/IR/Module.h ]]; then
+            sudo apt-get update
+            sudo apt-get install -y clang-14 llvm-14-dev
+          fi
+          if [[ "$ENGINE" == rapfi-linux-universal ]]; then
+            flags=(-DUSE_UNIVERSAL=ON)
+          else
+            flags=(-DUSE_SSE=ON -DUSE_AVX2=ON -DUSE_AVX512=OFF -DUSE_BMI2=OFF -DUSE_VNNI=OFF)
+          fi
+          cmake -S . -B build "${flags[@]}" -DNO_COMMAND_MODULES=ON
+          cmake --build build -j2
+          strip build/pbrain-rapfi
+          mv build/pbrain-rapfi "build/$ENGINE"
 
-      - name: Pre-upload engine to fishtest
-        id: fishtest_upload
-        if: ${{ github.event_name == 'push' }}
+      - name: Check Universal startup
+        if: env.ENGINE == 'rapfi-linux-universal'
+        run: |
+          set -euo pipefail
+          report=$("build/$ENGINE" --cpu-info)
+          echo "$report"
+          available=$(sed -n 's/^Available: //p' <<< "$report")
+          grep -Fx "Selected: ${available##* }" <<< "$report"
+          for tier in auto avx2 base; do
+            if [[ $tier != auto ]]; then
+              export RAPFI_MAX_ISA=$tier
+              "build/$ENGINE" --cpu-info | grep -Fx "Selected: $tier"
+            fi
+            printf 'ABOUT\nEND\n' | "build/$ENGINE" > build/about.log
+            grep -F 'name="Rapfi"' build/about.log
+          done
+
+      - name: Print tuning variables
+        if: github.ref == 'refs/heads/tune' || github.base_ref == 'tune'
+        run: printf 'END\n' | "build/$ENGINE"
+
+      - name: Pre-upload engine to FishTest
+        id: upload
+        if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip fishtest]')
         env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           FISHTEST_PASSWORD: ${{ secrets.NOTHING }}
         run: |
+          set -euo pipefail
+          # Accept a title suffix or a separate directive line, never a quoted revert.
+          rules=
+          if [[ $GITHUB_REF_NAME != tune ]]; then
+            request='(^|[[:blank:]])\[fishtest(( +(f15|f20|s15|r15))*)\]([[:blank:]]+\[avx2\])?[[:space:]]*$'
+            first=true
+            while IFS= read -r line; do
+              if $first; then
+                first=false
+                [[ $line != 'revert "'* ]] || continue
+              elif [[ ! $line =~ ^[[:blank:]]*(\[avx2\][[:blank:]]+)?\[fishtest ]]; then
+                continue
+              fi
+              [[ $line == *'[fishtest'* ]] || continue
+              if [[ -n $rules || $line == *'[fishtest'*'[fishtest'* || ! $line =~ $request ]]; then
+                echo '::error::Use one [fishtest] or [fishtest f15 f20 s15 r15] directive.'
+                exit 1
+              fi
+              rules=${BASH_REMATCH[2]:-all}
+            done <<< "${COMMIT_MESSAGE,,}"
+          fi
+          if [[ $GITHUB_REF_NAME == master && -z $rules ]]; then exit 0; fi
+          echo "rules=$rules" >> "$GITHUB_OUTPUT"
+
           RESPONSE=$(curl --fail-with-body --silent --show-error \
             --connect-timeout 30 --max-time 900 \
             --retry 3 --retry-all-errors --retry-delay 5 \
             "$FISHTEST_URL/pre_upload" \
-            -F file=@build/rapfi-linux-avx2 \
+            -F "file=@build/$ENGINE" \
             -F file_type=engine \
-            -F "password=$FISHTEST_PASSWORD")
+            --form-string "password=$FISHTEST_PASSWORD")
 
           ARTIFACT_KEY=$(jq -er '
             if .code == 0 and (.url | type == "string") and (.url | length) > 0
@@ -51,14 +116,19 @@ jobs:
             else error(.msg // "Fishtest pre-upload failed")
             end
           ' <<<"$RESPONSE")
-          ENGINE_MD5=$(md5sum build/rapfi-linux-avx2 | cut -d' ' -f1)
+          ENGINE_MD5=$(md5sum "build/$ENGINE" | cut -d' ' -f1)
 
+          if [[ $ARTIFACT_KEY != "engine_${ENGINE_MD5:0:8}" ]]; then
+            echo '::error::The uploaded engine key does not match the local binary.'
+            exit 1
+          fi
           echo "artifact_key=$ARTIFACT_KEY" >> "$GITHUB_OUTPUT"
           jq -n \
             --arg commit "$GITHUB_SHA" \
             --arg artifact_key "$ARTIFACT_KEY" \
             --arg md5 "$ENGINE_MD5" \
-            '{commit: $commit, artifact_key: $artifact_key, md5: $md5}' \
+            --arg engine "$ENGINE" \
+            '{commit: $commit, artifact_key: $artifact_key, md5: $md5, engine: $engine}' \
             > build/fishtest-upload.json
 
           {
@@ -68,121 +138,67 @@ jobs:
             echo "- Engine MD5: \`$ENGINE_MD5\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload to fishtest (freestyle-20)
-        if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, 'f20') }}
+      - name: Submit tagged FishTest tasks
+        if: steps.upload.outputs.rules != ''
         env:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-          ENGINE_ARTIFACT_KEY: ${{ steps.fishtest_upload.outputs.artifact_key }}
+          BASELINE: ${{ vars[env.ENGINE == 'rapfi-linux-avx2' && 'FISHTEST_AVX2_BASELINE' || 'FISHTEST_UNIVERSAL_BASELINE'] }}
+          RULES: ${{ steps.upload.outputs.rules }}
+          ENGINE_ARTIFACT_KEY: ${{ steps.upload.outputs.artifact_key }}
           FISHTEST_PASSWORD: ${{ secrets.NOTHING }}
         run: |
-          COMMIT_TITLE=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)
-          TASK_MARKER="[ci:${GITHUB_SHA:0:12}:f20]"
-          TASK_NAME="[f20] $TASK_MARKER $COMMIT_TITLE"
-          LOOKUP_RESPONSE=$(curl --fail-with-body --silent --show-error --get "$FISHTEST_URL/task_list" --data-urlencode "page=1" --data-urlencode "page_size=100" --data-urlencode "variant=gomoku_freestyle20" --data-urlencode "keyword=$TASK_MARKER" --data-urlencode "password=$FISHTEST_PASSWORD")
-          TASK_ID=$(jq -r 'if .code == 0 then (.data[0].task_id // "") else error(.msg // "Task lookup failed") end' <<<"$LOOKUP_RESPONSE")
-          if [[ -n "$TASK_ID" ]]; then
-            EXISTING_ENGINE=$(jq -r '.data[0].engine_url' <<<"$LOOKUP_RESPONSE")
-            [[ "$EXISTING_ENGINE" == "$ENGINE_ARTIFACT_KEY" ]] || { echo "::error::Task marker $TASK_MARKER exists with engine $EXISTING_ENGINE, expected $ENGINE_ARTIFACT_KEY"; exit 1; }
-            TASK_ACTION="reused"
-          else
-            if TASK_RESPONSE=$(curl --fail-with-body --silent --show-error "$FISHTEST_URL/add_task" -F "engine_file_name=$ENGINE_ARTIFACT_KEY" -F variant=gomoku_freestyle20 -F "task_name=$TASK_NAME" -F "password=$FISHTEST_PASSWORD" -F "game_time=10" -F "inc_time=0.1" -F "depth=-1" -F "nodes=-1" -F "elo0=0" -F "elo1=5" -F "alpha=0.05" -F "beta=0.05" -F "max_games=25000" -F "adjudication=1" -F "visible=0"); then
-              TASK_ID=$(jq -er 'if .code == 0 and .task_id then .task_id else error(.msg // "Task submission failed") end' <<<"$TASK_RESPONSE")
-              TASK_ACTION="created"
-            else
-              echo "::error::Ambiguous add_task outcome for $TASK_MARKER. Do not retry blindly; rerun the workflow so it reconciles this marker first."
-              exit 1
-            fi
-          fi
-          echo "- f20 task: \`$TASK_ID\` ($TASK_ACTION)" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          title=${COMMIT_MESSAGE%%$'\n'*}
 
-      - name: Upload to fishtest (freestyle-15)
-        if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, 'f15') }}
-        env:
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-          ENGINE_ARTIFACT_KEY: ${{ steps.fishtest_upload.outputs.artifact_key }}
-          FISHTEST_PASSWORD: ${{ secrets.NOTHING }}
-        run: |
-          COMMIT_TITLE=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)
-          sleep 10
-          TASK_MARKER="[ci:${GITHUB_SHA:0:12}:f15]"
-          TASK_NAME="[f15] $TASK_MARKER $COMMIT_TITLE"
-          LOOKUP_RESPONSE=$(curl --fail-with-body --silent --show-error --get "$FISHTEST_URL/task_list" --data-urlencode "page=1" --data-urlencode "page_size=100" --data-urlencode "variant=gomoku_freestyle15" --data-urlencode "keyword=$TASK_MARKER" --data-urlencode "password=$FISHTEST_PASSWORD")
-          TASK_ID=$(jq -r 'if .code == 0 then (.data[0].task_id // "") else error(.msg // "Task lookup failed") end' <<<"$LOOKUP_RESPONSE")
-          if [[ -n "$TASK_ID" ]]; then
-            EXISTING_ENGINE=$(jq -r '.data[0].engine_url' <<<"$LOOKUP_RESPONSE")
-            [[ "$EXISTING_ENGINE" == "$ENGINE_ARTIFACT_KEY" ]] || { echo "::error::Task marker $TASK_MARKER exists with engine $EXISTING_ENGINE, expected $ENGINE_ARTIFACT_KEY"; exit 1; }
-            TASK_ACTION="reused"
-          else
-            if TASK_RESPONSE=$(curl --fail-with-body --silent --show-error "$FISHTEST_URL/add_task" -F "engine_file_name=$ENGINE_ARTIFACT_KEY" -F variant=gomoku_freestyle15 -F "task_name=$TASK_NAME" -F "password=$FISHTEST_PASSWORD" -F "game_time=10" -F "inc_time=0.1" -F "depth=-1" -F "nodes=-1" -F "elo0=0" -F "elo1=5" -F "alpha=0.05" -F "beta=0.05" -F "max_games=25000" -F "adjudication=1" -F "visible=0"); then
-              TASK_ID=$(jq -er 'if .code == 0 and .task_id then .task_id else error(.msg // "Task submission failed") end' <<<"$TASK_RESPONSE")
-              TASK_ACTION="created"
-            else
-              echo "::error::Ambiguous add_task outcome for $TASK_MARKER. Do not retry blindly; rerun the workflow so it reconciles this marker first."
-              exit 1
-            fi
-          fi
-          echo "- f15 task: \`$TASK_ID\` ($TASK_ACTION)" >> "$GITHUB_STEP_SUMMARY"
+          baseline=()
+          if [[ -n $BASELINE ]]; then baseline=(-F "baseline_engine_file_name=$BASELINE"); fi
+          echo "- Baseline engine: ${BASELINE:-server default}" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload to fishtest (standard-15)
-        if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, 's15') }}
-        env:
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-          ENGINE_ARTIFACT_KEY: ${{ steps.fishtest_upload.outputs.artifact_key }}
-          FISHTEST_PASSWORD: ${{ secrets.NOTHING }}
-        run: |
-          COMMIT_TITLE=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)
-          sleep 10
-          TASK_MARKER="[ci:${GITHUB_SHA:0:12}:s15]"
-          TASK_NAME="[s15] $TASK_MARKER $COMMIT_TITLE"
-          LOOKUP_RESPONSE=$(curl --fail-with-body --silent --show-error --get "$FISHTEST_URL/task_list" --data-urlencode "page=1" --data-urlencode "page_size=100" --data-urlencode "variant=gomoku_standard15" --data-urlencode "keyword=$TASK_MARKER" --data-urlencode "password=$FISHTEST_PASSWORD")
-          TASK_ID=$(jq -r 'if .code == 0 then (.data[0].task_id // "") else error(.msg // "Task lookup failed") end' <<<"$LOOKUP_RESPONSE")
-          if [[ -n "$TASK_ID" ]]; then
-            EXISTING_ENGINE=$(jq -r '.data[0].engine_url' <<<"$LOOKUP_RESPONSE")
-            [[ "$EXISTING_ENGINE" == "$ENGINE_ARTIFACT_KEY" ]] || { echo "::error::Task marker $TASK_MARKER exists with engine $EXISTING_ENGINE, expected $ENGINE_ARTIFACT_KEY"; exit 1; }
-            TASK_ACTION="reused"
-          else
-            if TASK_RESPONSE=$(curl --fail-with-body --silent --show-error "$FISHTEST_URL/add_task" -F "engine_file_name=$ENGINE_ARTIFACT_KEY" -F variant=gomoku_standard15 -F "task_name=$TASK_NAME" -F "password=$FISHTEST_PASSWORD" -F "game_time=10" -F "inc_time=0.1" -F "depth=-1" -F "nodes=-1" -F "elo0=0" -F "elo1=5" -F "alpha=0.05" -F "beta=0.05" -F "max_games=25000" -F "adjudication=1" -F "visible=0"); then
-              TASK_ID=$(jq -er 'if .code == 0 and .task_id then .task_id else error(.msg // "Task submission failed") end' <<<"$TASK_RESPONSE")
-              TASK_ACTION="created"
-            else
-              echo "::error::Ambiguous add_task outcome for $TASK_MARKER. Do not retry blindly; rerun the workflow so it reconciles this marker first."
+          # Check every existing task before submitting any missing rules on a rerun.
+          declare -A variants=([f20]=gomoku_freestyle20 [f15]=gomoku_freestyle15
+                               [s15]=gomoku_standard15 [r15]=gomoku_renju15)
+          pending=()
+          for tag in f20 f15 s15 r15; do
+            [[ $RULES == all || " $RULES " == *" $tag "* ]] || continue
+            marker="[ci:${GITHUB_SHA:0:12}:$tag]"
+            lookup=$(curl --fail-with-body --silent --show-error --get "$FISHTEST_URL/task_list" \
+              --data-urlencode page=1 --data-urlencode page_size=100 \
+              --data-urlencode "variant=${variants[$tag]}" --data-urlencode "keyword=$marker" \
+              --data-urlencode "password=$FISHTEST_PASSWORD")
+            id=$(jq -r 'if .code == 0 then (.data[0].task_id // "") else error(.msg // "Task lookup failed") end' <<< "$lookup")
+            if [[ -z $id ]]; then
+              pending+=("$tag")
+              continue
+            fi
+            engine=$(jq -r '.data[0].engine_url' <<< "$lookup")
+            previous=$(jq -r '.data[0].baseline_engine_url // empty' <<< "$lookup")
+            if [[ $engine != "$ENGINE_ARTIFACT_KEY" || ( -n $BASELINE && $previous != "$BASELINE" ) ]]; then
+              echo "::error::Task $id for $marker uses $engine vs ${previous:-unknown}. Check the engine and baseline."
               exit 1
             fi
-          fi
-          echo "- s15 task: \`$TASK_ID\` ($TASK_ACTION)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- $tag task: \`$id\` (reused) vs ${previous:-unknown}" >> "$GITHUB_STEP_SUMMARY"
+          done
 
-      - name: Upload to fishtest (renju-15)
-        if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, 'r15') }}
-        env:
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-          ENGINE_ARTIFACT_KEY: ${{ steps.fishtest_upload.outputs.artifact_key }}
-          FISHTEST_PASSWORD: ${{ secrets.NOTHING }}
-        run: |
-          COMMIT_TITLE=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)
-          sleep 10
-          TASK_MARKER="[ci:${GITHUB_SHA:0:12}:r15]"
-          TASK_NAME="[r15] $TASK_MARKER $COMMIT_TITLE"
-          LOOKUP_RESPONSE=$(curl --fail-with-body --silent --show-error --get "$FISHTEST_URL/task_list" --data-urlencode "page=1" --data-urlencode "page_size=100" --data-urlencode "variant=gomoku_renju15" --data-urlencode "keyword=$TASK_MARKER" --data-urlencode "password=$FISHTEST_PASSWORD")
-          TASK_ID=$(jq -r 'if .code == 0 then (.data[0].task_id // "") else error(.msg // "Task lookup failed") end' <<<"$LOOKUP_RESPONSE")
-          if [[ -n "$TASK_ID" ]]; then
-            EXISTING_ENGINE=$(jq -r '.data[0].engine_url' <<<"$LOOKUP_RESPONSE")
-            [[ "$EXISTING_ENGINE" == "$ENGINE_ARTIFACT_KEY" ]] || { echo "::error::Task marker $TASK_MARKER exists with engine $EXISTING_ENGINE, expected $ENGINE_ARTIFACT_KEY"; exit 1; }
-            TASK_ACTION="reused"
-          else
-            if TASK_RESPONSE=$(curl --fail-with-body --silent --show-error "$FISHTEST_URL/add_task" -F "engine_file_name=$ENGINE_ARTIFACT_KEY" -F variant=gomoku_renju15 -F "task_name=$TASK_NAME" -F "password=$FISHTEST_PASSWORD" -F "game_time=10" -F "inc_time=0.1" -F "depth=-1" -F "nodes=-1" -F "elo0=0" -F "elo1=5" -F "alpha=0.05" -F "beta=0.05" -F "max_games=25000" -F "adjudication=1" -F "visible=0"); then
-              TASK_ID=$(jq -er 'if .code == 0 and .task_id then .task_id else error(.msg // "Task submission failed") end' <<<"$TASK_RESPONSE")
-              TASK_ACTION="created"
-            else
-              echo "::error::Ambiguous add_task outcome for $TASK_MARKER. Do not retry blindly; rerun the workflow so it reconciles this marker first."
+          for tag in "${pending[@]}"; do
+            if [[ $tag != f20 ]]; then sleep 10; fi
+            marker="[ci:${GITHUB_SHA:0:12}:$tag]"
+            if ! response=$(curl --fail-with-body --silent --show-error "$FISHTEST_URL/add_task" \
+              -F "engine_file_name=$ENGINE_ARTIFACT_KEY" "${baseline[@]}" -F "variant=${variants[$tag]}" \
+              --form-string "task_name=[$tag] $marker $title" --form-string "password=$FISHTEST_PASSWORD" \
+              -F game_time=10 -F inc_time=0.1 -F depth=-1 -F nodes=-1 -F elo0=0 -F elo1=5 \
+              -F alpha=0.05 -F beta=0.05 -F max_games=25000 -F adjudication=1 -F visible=0); then
+              echo "::error::Ambiguous add_task outcome for $marker. Rerun the workflow to reconcile it."
               exit 1
             fi
-          fi
-          echo "- r15 task: \`$TASK_ID\` ($TASK_ACTION)" >> "$GITHUB_STEP_SUMMARY"
+            id=$(jq -er 'if .code == 0 and .task_id then .task_id else error(.msg // "Task submission failed") end' <<< "$response")
+            echo "- $tag task: \`$id\` (created)" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: Fishtest
+          name: ${{ env.ENGINE == 'rapfi-linux-universal' && 'Fishtest-Universal' || 'Fishtest' }}
+          if-no-files-found: error
           path: |
-            Rapfi/build/rapfi-linux-avx2
+            Rapfi/build/${{ env.ENGINE }}
             Rapfi/build/fishtest-upload.json
