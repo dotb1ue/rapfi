@@ -525,14 +525,13 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
     const int center = y * boardSize + x;
     const int oldCenter = maps.inner[center];
     const int newCenter = maps.inner[center] = newMapIdx++;
-    RowIndex oldCenterRow[4], newCenterRow[4];
+    RowIndex centerRow[4];
     for (int dir = 0; dir < 4; ++dir) {
         const uint32_t oldShape = indexTable[oldCenter][dir];
         const uint32_t newShape = oldShape + dPower3 * Power3[5];
         assert(newShape < ShapeNum);
         indexTable[newCenter][dir] = newShape;
-        oldCenterRow[dir] = w.mapping.rowIndex(dir / 2, oldShape);
-        newCenterRow[dir] = w.mapping.rowIndex(dir / 2, newShape);
+        centerRow[dir]             = w.mapping.rowIndex(dir / 2, newShape);
     }
     auto updateLines = [&](auto interior) {
         for (int dir = 0; dir < 4; dir++) {
@@ -582,11 +581,11 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
             for (int b = 0; b < FeatB::NumBatch; ++b) {
                 const int offset = b * FeatB::RegWidth;
                 auto oldSum = I16LS::load(mapSum[oldCenter].data() + offset);
-                auto newSum = oldSum;
-                for (int dir = 0; dir < 4; ++dir) {
+                // All four directions change here, so the new rows form the entire sum.
+                auto newSum = I16LS::load(w.mapping.rows[0][centerRow[0]] + offset);
+                for (int dir = 1; dir < 4; ++dir) {
                     const auto &rows = w.mapping.rows[dir / 2];
-                    newSum = I16Op::sub(newSum, I16LS::load(rows[oldCenterRow[dir]] + offset));
-                    newSum = I16Op::add(newSum, I16LS::load(rows[newCenterRow[dir]] + offset));
+                    newSum = I16Op::add(newSum, I16LS::load(rows[centerRow[dir]] + offset));
                 }
                 I16LS::store(mapSum[newCenter].data() + offset, newSum);
                 oldFeats[b] = I16Op::max(oldSum, I16Op::setzero());
