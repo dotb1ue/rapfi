@@ -125,7 +125,7 @@ enum Pattern4 : uint8_t {
 /// Search result value, encoding both normal evaluations and mate distances in one integer.
 /// Positive = side to move is winning. Magnitudes near `VALUE_MATE` represent mate distance
 /// from the root; see `mate_in` / `mated_in` and the TT-storage conversion helpers below.
-enum Value {
+enum Value : int {
     VALUE_ZERO     = 0,
     VALUE_DRAW     = 0,
     VALUE_MATE     = 30000,
