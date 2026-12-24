@@ -819,11 +819,12 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::evaluatePolicySmall(const Model
 
     const int outerVersionIdxBase =
         this->currentVersion * this->outerBoardSize * this->outerBoardSize;
-    for (int y = 0, innerIdx = 0, outerIdx = this->outerBoardSize + 1; y < this->boardSize;
-         y++, outerIdx += 2) {
-        for (int x = 0; x < this->boardSize; x++, innerIdx++, outerIdx++) {
-            if (!policyBuffer.getComputeFlag(innerIdx))
-                continue;
+    for (int y = 0; y < this->boardSize; ++y) {
+        uint64_t bits = policyBuffer.computeRow(y);
+        while (bits) {
+            const int x        = pop_lsb(bits);
+            const int innerIdx = y * this->boardSize + x;
+            const int outerIdx = (y + 1) * this->outerBoardSize + x + 1;
 
             // Get mapConv index of current version at this point
             int mapConvIdx = this->versionOuterIndexTable[outerVersionIdxBase + outerIdx];
@@ -907,11 +908,12 @@ void Accumulator<FeatureDim, ConvDim, ValueDim>::evaluatePolicyLarge(const Model
 
     const int outerVersionIdxBase =
         this->currentVersion * this->outerBoardSize * this->outerBoardSize;
-    for (int y = 0, innerIdx = 0, outerIdx = this->outerBoardSize + 1; y < this->boardSize;
-         y++, outerIdx += 2) {
-        for (int x = 0; x < this->boardSize; x++, innerIdx++, outerIdx++) {
-            if (!policyBuffer.getComputeFlag(innerIdx))
-                continue;
+    for (int y = 0; y < this->boardSize; ++y) {
+        uint64_t bits = policyBuffer.computeRow(y);
+        while (bits) {
+            const int x        = pop_lsb(bits);
+            const int innerIdx = y * this->boardSize + x;
+            const int outerIdx = (y + 1) * this->outerBoardSize + x + 1;
 
             // Get mapConv index of current version at this point
             int mapConvIdx = this->versionOuterIndexTable[outerVersionIdxBase + outerIdx];

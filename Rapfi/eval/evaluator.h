@@ -93,12 +93,27 @@ public:
     PolicyType  operator()(int x, int y) const { return policy[boardWidth * y + x]; }
     PolicyType &operator()(int index) { return policy[index]; }
     PolicyType  operator()(int index) const { return policy[index]; }
-    void  setComputeFlag(Pos pos, bool enabled = true) { computeFlag[posToIndex(pos)] = enabled; }
+    void setComputeFlag(Pos pos, bool enabled = true)
+    {
+        if (pos == Pos::PASS) {
+            computePass = enabled;
+            return;
+        }
+        assert(posToIndex(pos) < bufferSize);
+        auto &row = computeRows[pos.y()];
+        auto  bit = uint32_t(1) << pos.x();
+        row       = enabled ? row | bit : row & ~bit;
+    }
     void  setComputeFlagForAllCell(const Board &board, bool enabled = true);
     void  setComputeFlagForAllEmptyCell(const Board &board, bool enabled = true);
     void  setComputeFlagForAllCandidateCell(const Board &board, bool enabled = true);
-    bool  getComputeFlag(int x, int y) const { return computeFlag[boardWidth * y + x]; }
-    bool  getComputeFlag(int index) const { return computeFlag[index]; }
+    uint32_t computeRow(int y) const { return computeRows[y]; }
+    bool getComputeFlag(int x, int y) const { return (computeRow(y) >> x) & 1; }
+    bool getComputeFlag(int index) const
+    {
+        return index == MAX_MOVES - 1 ? computePass
+                                     : getComputeFlag(index % boardWidth, index / boardWidth);
+    }
     void  setScoreBias(Score bias) { scoreBias = bias; }
     Score score(Pos pos) const { return Score((*this)[pos] * ScoreScale) + scoreBias; }
 
@@ -121,7 +136,8 @@ private:
     int        boardWidth;
     int        bufferSize;
     Score      scoreBias;
-    bool       computeFlag[MAX_MOVES];
+    uint32_t   computeRows[MAX_BOARD_SIZE] {};
+    bool       computePass = false;
     PolicyType policy[MAX_MOVES];
 };
 

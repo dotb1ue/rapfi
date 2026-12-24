@@ -64,7 +64,8 @@ PolicyBuffer::PolicyBuffer(int boardWidth, int boardHeight)
     , bufferSize(boardWidth * boardHeight)
     , scoreBias(0)
 {
-    std::fill_n(computeFlag, bufferSize, false);
+    assert(boardWidth > 0 && boardWidth <= MAX_BOARD_SIZE);
+    assert(boardHeight > 0 && boardHeight <= MAX_BOARD_SIZE);
 }
 
 void PolicyBuffer::setComputeFlagForAllCell(const Board &board, bool enabled)
@@ -93,28 +94,26 @@ void PolicyBuffer::setComputeFlagForAllCandidateCell(const Board &board, bool en
 
 void PolicyBuffer::applySoftmax(PolicyType temp)
 {
-    // Find max computed policy
+    // Visit each requested spatial logit once in the original row-major reduction order.
+    auto forEachLogit = [&](auto visit) {
+        for (int y = 0, base = 0; base < bufferSize; ++y, base += boardWidth) {
+            uint64_t bits = computeRow(y);
+            while (bits)
+                visit(policy[base + pop_lsb(bits)]);
+        }
+    };
+
     PolicyType maxPolicy = std::numeric_limits<PolicyType>::lowest();
-    for (int i = 0; i < bufferSize; i++) {
-        if (computeFlag[i] && policy[i] > maxPolicy)
-            maxPolicy = policy[i];
-    }
+    forEachLogit([&](PolicyType p) { maxPolicy = std::max(maxPolicy, p); });
 
-    // Apply exponent function and sum
-    PolicyType sumPolicy = 0;
-    PolicyType invTemp   = 1.0f / temp;
-    for (int i = 0; i < bufferSize; i++) {
-        if (computeFlag[i])
-            sumPolicy += policy[i] = std::exp((policy[i] - maxPolicy) * invTemp);
-    }
-
-    // Divide sum policy to normalize
+    PolicyType       sumPolicy = 0;
+    const PolicyType invTemp   = 1.0f / temp;
+    forEachLogit([&](PolicyType &p) { sumPolicy += p = std::exp((p - maxPolicy) * invTemp); });
     if (sumPolicy == 0)
         return;
-    PolicyType invSumPolicy = 1 / sumPolicy;
-    for (int i = 0; i < bufferSize; i++)
-        if (computeFlag[i])
-            policy[i] *= invSumPolicy;
+
+    const PolicyType invSumPolicy = 1 / sumPolicy;
+    forEachLogit([&](PolicyType &p) { p *= invSumPolicy; });
 }
 
 Evaluator::Evaluator(int boardSize, Rule rule) : boardSize(boardSize), rule(rule) {}

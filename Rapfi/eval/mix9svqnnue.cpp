@@ -767,11 +767,12 @@ void Accumulator::evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer)
     }
 
     const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
-    for (int y = 0, innerIdx = 0, outerIdx = outerBoardSize + 1; y < boardSize;
-         y++, outerIdx += 2) {
-        for (int x = 0; x < boardSize; x++, innerIdx++, outerIdx++) {
-            if (!policyBuffer.getComputeFlag(innerIdx))
-                continue;
+    for (int y = 0; y < boardSize; ++y) {
+        uint64_t bits = policyBuffer.computeRow(y);
+        while (bits) {
+            const int x        = pop_lsb(bits);
+            const int innerIdx = y * boardSize + x;
+            const int outerIdx = (y + 1) * outerBoardSize + x + 1;
 
             // Get mapConv index of current version at this point
             int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
