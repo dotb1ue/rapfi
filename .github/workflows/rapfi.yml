@@ -66,7 +66,7 @@ jobs:
           msystem: MINGW64
           install: >-
             mingw-w64-x86_64-clang mingw-w64-x86_64-llvm
-            mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja diffutils
+            mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja gawk
 
       - if: runner.os == 'Linux' && matrix.arch
         name: Install Jammy LLVM
@@ -103,9 +103,6 @@ jobs:
             lipo -create "build/ci/$ENGINE" "build/intel/$ENGINE" -output build/universal
             archs=$(lipo -archs build/universal)
             [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
-            if arch -x86_64 /usr/bin/true 2>/dev/null; then
-              printf 'ABOUT\nEND\n' | arch -x86_64 build/universal | grep -F 'name="Rapfi"'
-            fi
             mv build/universal "build/ci/$ENGINE"
           fi
 
@@ -123,42 +120,134 @@ jobs:
           set -euo pipefail
           cd build/ci
           cp ../../../Networks/{config-example/config.toml,classical/model210901.bin,mix9svq/*.lz4} .
+          case "$RUNNER_OS" in
+            Linux)
+              cpu=$(LC_ALL=C lscpu | sed -n 's/^[[:space:]]*Model name:[[:space:]]*//p')
+              # Jammy's lscpu can omit newer Arm cores. Try LLVM, then the kernel's CPU IDs.
+              if [[ $ARCH == arm64 && ${cpu,,} =~ ^$|^-$|unknown ]]; then
+                cpu=$(awk '
+                  /Host CPU:/ && NF >= 3 && tolower($3) !~ /generic|unknown/ { print $3; exit }
+                  /^CPU implementer/ { vendor = $NF }
+                  /^CPU part/ { print "ARM64 " vendor "/" $NF; exit }
+                ' <(llc --version) /proc/cpuinfo)
+                cpu=${cpu:-ARM64}
+              fi
+              ;;
+            Windows) cpu=$(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_Processor)[0].Name.Trim()' | tr -d '\r') ;;
+            macOS)   cpu=$(sysctl -n machdep.cpu.brand_string) ;;
+          esac || cpu=unknown
+
+          # ABOUT reports the build flags of the engine behind the selector.
+          check_engine() {
+            local tier=$1 build flags
+            shift
+            build=$(printf 'ABOUT\nEND\n' | "$@" | sed -n 's/^name="Rapfi", version="[^"]* (\([^)]*\))".*/\1/p')
+            compiler=${build%% on *}
+            case "$tier" in
+              base)       flags='' ;;
+              sse)        flags='SSE41' ;;
+              avx2)       flags='SSE41 AVX2' ;;
+              avxvnni)    flags='SSE41 AVX2 VNNI' ;;
+              avx512)     flags='SSE41 AVX2 AVX512 BMI2' ;;
+              avx512vnni) flags='SSE41 AVX2 AVX512 BMI2 VNNI' ;;
+              neon)       flags='NEON' ;;
+              dotprod)    flags='NEON_DOTPROD' ;;
+              *)          echo "Unknown engine tier: $tier" >&2; exit 1 ;;
+            esac
+            if [[ -z $build || $(sed -E 's/^.* on [^ ]+ *//' <<< "$build") != "$flags" ]]; then
+              echo "Expected $tier, ABOUT reported ${build:-no build information}" >&2
+              exit 1
+            fi
+          }
+
+          # Check the Intel slice under Rosetta, but only time the native build.
+          if [[ $RUNNER_OS == macOS ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+            intel=$(arch -x86_64 "./$ENGINE" --cpu-info | sed -n 's/^Selected: //p')
+            check_engine "$intel" arch -x86_64 "./$ENGINE"
+          fi
+
+          metric() { sed -n "s|^MESSAGE $1: ||p" bench.log; }
           bench() {
+            local nps moves nodes
+            check_engine "$1" "./$ENGINE"
+            echo "Bench | CPU: ${cpu:-unknown} | ISA: $1 ($2)"
             "./$ENGINE" bench | tr -d '\r' | tee bench.log
             grep -Fxq "MESSAGE Hash: $REFERENCE" bench.log
-            grep -E '^MESSAGE Nodes: [0-9]+$' bench.log > "$1"
+            moves=$(metric Moves/s)
+            nps=$(metric Nodes/s)
+            nodes=$(metric Nodes)
+            [[ $moves =~ ^[0-9]+$ && $nps =~ ^[1-9][0-9]*$ && $nodes =~ ^[0-9]+$ ]]
+            if [[ $2 == forced && $nodes != "$auto_nodes" ]]; then
+              echo "$1 searched $nodes nodes, expected $auto_nodes" >&2
+              exit 1
+            fi
+            if [[ $2 == auto ]]; then auto_nodes=$nodes; fi
+            if [[ $1 == "$baseline" ]]; then ref_nps=$nps; fi
+            echo "$1 $2 $moves $nps $nodes" >> results.txt
           }
+
+          : > results.txt
           printf 'START 15\nINFO THREAD_NUM 1\nINFO MAX_DEPTH 1\nBEGIN\nEND\n' | "./$ENGINE" > start.log
           grep -F 'mix9svq nnue: weight loaded' start.log
-          bench auto.nodes
-          if [[ -z $ARCH ]]; then exit 0; fi
-
           info() { "./$ENGINE" --cpu-info | tr -d '\r'; }
-          report=$(info)
-          echo "$report"
           case "$ARCH" in
-            x64)   tiers='base sse avx2 avxvnni avx512 avx512vnni'; required=avx2 ;;
-            arm64) tiers='neon dotprod'; required=dotprod ;;
+            x64)   tiers='base sse avx2 avxvnni avx512 avx512vnni'; required=avx2; baseline=avx2 ;;
+            arm64) tiers='neon dotprod'; required=dotprod; baseline=neon ;;
+            '')    tiers=avx2; baseline=avx2 ;;
           esac
-          grep -Fx "Built: $tiers" <<< "$report"
-          available=$(sed -n 's/^Available: //p' <<< "$report")
-          auto=$(sed -n 's/^Selected: //p' <<< "$report")
-          has() { [[ " $available " == *" $1 "* ]]; }
-          has "$required"
-          has "${tiers%% *}"
-          [[ $auto == "${available##* }" ]]
-          if RAPFI_MAX_ISA=invalid info; then echo 'Accepted invalid ISA cap'; exit 1; fi
+          if [[ -z $ARCH ]]; then
+            available=avx2
+            bench avx2 fixed
+          else
+            report=$(info)
+            echo "$report"
+            grep -Fxq "Built: $tiers" <<< "$report"
+            available=$(sed -n 's/^Available: //p' <<< "$report")
+            auto=$(sed -n 's/^Selected: //p' <<< "$report")
+            has() { [[ " $available " == *" $1 "* ]]; }
+            has "$required"
+            has "${tiers%% *}"
+            [[ $auto == "${available##* }" ]]
+            bench "$auto" auto
+            if RAPFI_MAX_ISA=invalid info; then echo 'Accepted invalid ISA cap'; exit 1; fi
 
-          expected=${tiers%% *}
-          for tier in $tiers; do
-            if has "$tier"; then expected=$tier; fi
-            export RAPFI_MAX_ISA=$tier
-            info | grep -Fx "Selected: $expected"
-            if [[ $expected == "$tier" && $tier != "$auto" ]]; then
-              bench forced.nodes
-              diff -u auto.nodes forced.nodes
-            fi
-          done
+            expected=${tiers%% *}
+            for tier in $tiers; do
+              if has "$tier"; then expected=$tier; fi
+              export RAPFI_MAX_ISA=$tier
+              selected=$(info | sed -n 's/^Selected: //p')
+              if [[ $selected != "$expected" ]]; then
+                echo "RAPFI_MAX_ISA=$tier expected $expected, got ${selected:-no selection}" >&2
+                exit 1
+              fi
+              if [[ $selected == "$tier" && $tier != "$auto" ]]; then
+                bench "$selected" forced
+              else
+                check_engine "$selected" "./$ENGINE"
+              fi
+            done
+          fi
+
+          {
+            echo "### ${{ matrix.name }} · ${cpu:-unknown}"
+            echo "$compiler · $(wc -c < "$ENGINE") bytes"
+            echo
+            echo "Bench (${ARCH:-x64}) · Built: $tiers · Available: $available"
+            echo
+            echo "| ISA | Mode | Moves/s | Nodes/s | vs $baseline | Nodes | Hash |"
+            echo "|---|---|---:|---:|---:|---:|---|"
+            awk -v ref="$ref_nps" -v hash="$REFERENCE" '
+              { printf "| %s | %s | %d | %d | %.1f%% | %d | %s |\n", $1, $2, $3, $4, 100*$4/ref, $5, hash }
+            ' results.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          awk '
+            $2 == "auto" { auto = $1; speed = $4 }
+            $4 > best { fastest = $1; best = $4 }
+            END {
+              if (auto && 100*speed <= 95*best)
+                printf "::warning::Auto %s was %.1f%% slower than %s. Verify with paired runs.\n", auto, 100*(1-speed/best), fastest
+            }' results.txt
 
       - uses: actions/upload-artifact@v4
         if: matrix.arch
