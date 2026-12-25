@@ -643,21 +643,19 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y)
     using RowIndex = typename Mapping::RowIndex;
     struct OnePointChange
     {
-        int16_t  mappingIdx;
-        int16_t  oldMapIdx;
-        int16_t  newMapIdx;
+        uint16_t oldMapIdx;
         RowIndex oldRowIdx;
         RowIndex newRowIdx;
     } changeTable[4 * 10];
     int changeCount = 0;
     int dPower3     = pieceColor + 1;
 
-    // Update shape table and record changes
+    // The center owns the first new row. Ray rows follow in changeTable order.
     const int boardSizeSub1 = boardSize - 1;
-    int       newMapIdx     = start.inner;
     const int center        = y * boardSize + x;
     const int oldCenter     = inner[center];
-    const int newCenter = inner[center] = newMapIdx++;
+    const int newCenter     = inner[center] = start.inner;
+    const int firstRayRow   = newCenter + 1;
     RowIndex  centerRow[4];
     for (int dir = 0; dir < 4; ++dir) {
         const uint32_t oldShape = indexTable[oldCenter][dir];
@@ -675,28 +673,29 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y)
         for (int dist = -left; dist <= right; ++dist) {
             if (!dist)
                 continue;
-            int             innerIdx = center + dist * stride;
-            OnePointChange &c        = changeTable[changeCount++];
-            c.mappingIdx             = dir / 2;  // 0,1 -> 0; 2,3 -> 1
-            c.oldMapIdx              = inner[innerIdx];
-            c.newMapIdx              = newMapIdx;
+            const int       innerIdx  = center + dist * stride;
+            const int       newMapIdx = firstRayRow + changeCount;
+            OnePointChange &c         = changeTable[changeCount++];
+            c.oldMapIdx               = inner[innerIdx];
 
             uint32_t oldShape     = indexTable[c.oldMapIdx][dir];
             indexTable[newMapIdx] = indexTable[c.oldMapIdx];
             uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
             assert(newShape < ShapeNum);
 
-            c.oldRowIdx = w.mapping.rowIndex(c.mappingIdx, oldShape);
-            c.newRowIdx = w.mapping.rowIndex(c.mappingIdx, newShape);
+            c.oldRowIdx = w.mapping.rowIndex(dir / 2, oldShape);
+            c.newRowIdx = w.mapping.rowIndex(dir / 2, newShape);
 
             // The old row was used by the parent. Prefetch the new row while
             // computing the remaining line shapes.
-            multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[c.mappingIdx][c.newRowIdx]);
-            inner[innerIdx] = newMapIdx++;
+            multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[dir / 2][c.newRowIdx]);
+            inner[innerIdx] = newMapIdx;
         }
     };
     updateLine(0, 1, west, east);
     updateLine(1, boardSize, north, south);
+    // Clipping changes the length of the axial prefix, but never its order.
+    const int firstDiagonal = changeCount;
     updateLine(2, 1 - boardSize, std::min(west, south), std::min(east, north));
     updateLine(3, 1 + boardSize, std::min(west, north), std::min(east, south));
 
@@ -711,17 +710,17 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y)
         I16LS::store(mapSum[newCenter].data() + offset, sum);
     }
     for (int i = 0; i < changeCount; ++i) {
-        const OnePointChange &c = changeTable[i];
-
-        // Update mapSum
+        const OnePointChange &c      = changeTable[i];
+        const auto           &rows   = w.mapping.rows[i >= firstDiagonal];
+        const auto           *oldSum = mapSum[c.oldMapIdx].data();
+        auto                 *newSum = mapSum[firstRayRow + i].data();
         for (int b = 0; b < FeatB::NumBatch; b++) {
-            auto oldMapFeat =
-                I16LS::load(w.mapping.rows[c.mappingIdx][c.oldRowIdx] + b * FeatB::RegWidth);
-            auto newMapFeat =
-                I16LS::load(w.mapping.rows[c.mappingIdx][c.newRowIdx] + b * FeatB::RegWidth);
-            auto sum = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
-            sum      = I16Op::add(I16Op::sub(sum, oldMapFeat), newMapFeat);
-            I16LS::store(mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, sum);
+            const int offset     = b * FeatB::RegWidth;
+            auto      oldMapFeat = I16LS::load(rows[c.oldRowIdx] + offset);
+            auto      newMapFeat = I16LS::load(rows[c.newRowIdx] + offset);
+            auto      sum        = I16LS::load(oldSum + offset);
+            sum                  = I16Op::add(I16Op::sub(sum, oldMapFeat), newMapFeat);
+            I16LS::store(newSum + offset, sum);
         }
     }
 
@@ -730,7 +729,7 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y)
     pending[currentVersion]               = {uint16_t(base), int8_t(x), int8_t(y)};
     deferred[currentVersion]              = combined;
     const int nextOuter                   = versionChangeNumTable[base].outer + area(combined);
-    versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(nextOuter)};
+    versionChangeNumTable[currentVersion] = {uint16_t(firstRayRow + changeCount), uint16_t(nextOuter)};
 }
 
 void Accumulator::finish(const Kernel &kernel)
