@@ -92,6 +92,9 @@ void generateRootMoves(SearchThread &th)
         std::unordered_set<Pos> cands;
         FOR_EVERY_CAND_POS(th.board, pos)
         {
+            if (th.options().rule == RENJU && th.board->sideToMove() == BLACK
+                && th.board->checkForbiddenPoint(pos))
+                continue;
             cands.insert(pos);
         }
 
@@ -402,16 +405,30 @@ bool SearchEngine::tryTrivialBestmove(SearchThread &main)
             return true;
         }
 
-        // Return the first empty position if we might find a forced forbidden
-        // point mate in Renju, or all legal points have been blocked.
+        // A forced block may itself be forbidden. Prefer a legal reply even in a lost game.
+        const bool renjuBlack = opts.rule == RENJU && main.board->sideToMove() == BLACK;
+        Pos        firstEmpty = Pos::NONE;
+        Pos        reply      = Pos::NONE;
         FOR_EVERY_EMPTY_POS(main.board, pos)
         {
-            ctx.bestMove = pos;
-            ctx.printer.printBestmoveWithoutSearch(main, pos, mated_in(0), 0, nullptr);
-            return true;
+            if (!firstEmpty)
+                firstEmpty = pos;
+            if (renjuBlack && main.board->checkForbiddenPoint(pos))
+                continue;
+            if (!reply)
+                reply = pos;
+            if (std::find(opts.blockMoves.begin(), opts.blockMoves.end(), pos) == opts.blockMoves.end()) {
+                reply = pos;
+                break;
+            }
         }
 
-        return true;  // abnormal case: GUI might have a bug
+        // Preserve the protocol fallback if every empty square is forbidden.
+        if (firstEmpty) {
+            ctx.bestMove = reply ? reply : firstEmpty;
+            ctx.printer.printBestmoveWithoutSearch(main, ctx.bestMove, mated_in(0), 0, nullptr);
+        }
+        return true;
     }
     // If we are winning, return directly. The winning square can be absent
     // from the root move list (e.g. filtered by blockMoves), in which case
