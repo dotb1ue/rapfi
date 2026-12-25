@@ -300,9 +300,25 @@ struct MixWeightLoader : WeightLoader<Weight<Mapping>>
 template <class Mapping>
 Evaluation::WeightRegistry<StandardHeaderLoader<MixWeightLoader<Mapping>>> WeightReg;
 
-// We can only use alignment 16 here due to a bug in the weight layout:
-// policy_output_weight is only aligned to a 16-byte boundary.
-using F32LSAlign16 = simd::detail::VecLoadStore<float, 16, IT>;
+// A rounding difference can change the integer move score. Use four lanes and
+// round each product before adding it so all SIMD tiers follow the same order.
+inline float policyOutput(const int32_t *features, const Head::HeadBucket &bucket)
+{
+    constexpr auto OutputIT = simd::getInstTypeOfWidth(IT, 128);
+    using I32               = simd::detail::VecOp<int32_t, OutputIT>;
+    using F32               = simd::detail::VecOp<float, OutputIT>;
+    using ToFloat           = simd::detail::VecCvt<int32_t, float, OutputIT>;
+    using FeatureLoad       = simd::detail::VecLoadStore<int32_t, 16, OutputIT>;
+    using WeightLoad        = simd::detail::VecLoadStore<float, 16, OutputIT>;
+
+    auto sum = F32::setzero();
+    for (int i = 0; i < PolicyPWConvDim; i += 4) {
+        auto x = I32::max(FeatureLoad::load(features + i), I32::setzero());
+        auto w = WeightLoad::load(bucket.policy_output_weight + i);
+        sum    = F32::add(sum, F32::mul(ToFloat::convert1(x), w));
+    }
+    return F32::reduceadd(sum) + bucket.policy_output_bias;
+}
 
 template <int OutSize, int InSize>
 inline void
@@ -809,20 +825,7 @@ void Accumulator::evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer)
                                                                         pwconvWeighti16,
                                                                         pwconvBiasi32);
 
-            // Apply relu, convert to float and accumulate all channels of pwconv feature
-            typedef Batch<PolicyPWConvDim, float> PWConvB;
-            auto                                  policyAccum = F32Op::setzero();
-            for (int i = 0; i < PWConvB::NumBatch; i++) {
-                auto featI32 = I32LS::load(policyLayer1i32 + i * PWConvB::RegWidth);
-                featI32      = I32Op::max(featI32, I32Op::setzero());
-                auto featF32 = Convert<int32_t, float>::convert1(featI32);
-                auto outputW =
-                    F32LSAlign16::load(bucket.policy_output_weight + i * PWConvB::RegWidth);
-                policyAccum  = F32Op::fmadd(featF32, outputW, policyAccum);
-            }
-
-            float policy           = F32Op::reduceadd(policyAccum) + bucket.policy_output_bias;
-            policyBuffer(innerIdx) = policy;
+            policyBuffer(innerIdx) = policyOutput(policyLayer1i32, bucket);
         }
     }
 }
