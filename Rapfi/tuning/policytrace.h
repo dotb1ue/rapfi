@@ -94,7 +94,7 @@ struct PolicyTraceCandidate
     Pattern4               opponentPattern;
     int32_t                positionScore;  ///< Wide Classical base before residual and saturation.
     int32_t                p3Residual;     ///< Saturated raw score minus base; an effective delta.
-    int32_t                mainHistory;
+    int32_t                mainHistory;  ///< Combined cell and continuation ordering bonus.
     int32_t                counterMove;
     int32_t                finalScore;
     // Saturated source score captured before history terms and prior normalization.

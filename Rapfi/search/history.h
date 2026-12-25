@@ -107,18 +107,33 @@ enum MoveHistoryType { HIST_ATTACK, HIST_QUIET, MAIN_HIST_TYPE_NB };
 /// move's position, and the move's history type.
 class MainHistory
 {
-public:
-    void clear(Rule rule);
-    void update(Color side, Pos pos, MoveHistoryType type, int bonus);
+    static constexpr int WeightScale = 256 * 256;
+    using Continuations              = HistTable<int16_t, 10692, 2, SIDE_NB, MAX_MOVES, MAX_MOVES>;
 
-    /// Reductions use raw history. Move ordering uses its weighted value for this search.
-    const auto &operator[](Color side) const { return raw[side]; }
-    int orderingBonus(Color side, Pos pos, MoveHistoryType type) const
+public:
+    struct Rows
     {
-        return bonuses[side][pos][type];
+        const Continuations::Entry *reply;
+        const Continuations::Entry *followUp;
+    };
+
+    void clear(Rule rule);
+    void update(const Board &board, Pos pos, MoveHistoryType type, int bonus);
+    Rows continuationRows(const Board &board) const;
+
+    /// Direct LMR history uses only the unconditional statistics.
+    const auto &operator[](Color side) const { return raw[side]; }
+    int         orderingBonus(Color side, Pos pos, MoveHistoryType type, Rows rows) const
+    {
+        const int idx          = pos.moveIndex();
+        const int continuation = rows.reply[idx].get() + rows.followUp[idx].get();
+        return bonuses[side][pos][type] + continuation * weights[side][type] / WeightScale;
     }
 
 private:
+    // One graded reply table for each of the two preceding plies.
+    Continuations continuations;
+
     HistTable<int16_t, 10692, SIDE_NB, FULL_BOARD_CELL_COUNT, MAIN_HIST_TYPE_NB> raw;
     int16_t bonuses[SIDE_NB][FULL_BOARD_CELL_COUNT][MAIN_HIST_TYPE_NB];
     int     weights[SIDE_NB][MAIN_HIST_TYPE_NB];

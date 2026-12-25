@@ -53,6 +53,7 @@ namespace Search {
 void MainHistory::clear(Rule rule)
 {
     raw.init(0);
+    continuations.init(0);
     std::memset(bonuses, 0, sizeof(bonuses));
     for (Color side : {BLACK, WHITE}) {
         const int table = historyTableIndex(rule, side);
@@ -61,12 +62,29 @@ void MainHistory::clear(Rule rule)
     }
 }
 
-void MainHistory::update(Color side, Pos pos, MoveHistoryType type, int bonus)
+MainHistory::Rows MainHistory::continuationRows(const Board &board) const
 {
-    constexpr int WeightScale = 256 * 256;
-    auto         &entry       = raw[side][pos][type];
+    // The reserved pass row stays zero for missing moves and null moves.
+    auto row = [&](int ply) {
+        Pos prev = board.getRecentMove(ply);
+        return continuations[ply][board.sideToMove()]
+                            [board.isInBoard(prev) ? prev.moveIndex() : MAX_MOVES - 1];
+    };
+    return {row(0), row(1)};
+}
+
+void MainHistory::update(const Board &board, Pos pos, MoveHistoryType type, int bonus)
+{
+    const Color side  = board.sideToMove();
+    auto       &entry = raw[side][pos][type];
     entry << bonus;
     bonuses[side][pos][type] = int16_t(entry.get() * weights[side][type] / WeightScale);
+
+    for (int ply : {0, 1}) {
+        Pos prev = board.getRecentMove(ply);
+        if (board.isInBoard(prev))
+            continuations[ply][side][prev.moveIndex()][pos.moveIndex()] << bonus;
+    }
 }
 
 }  // namespace Search
@@ -105,19 +123,19 @@ void HistoryTracker::updateBestmoveStats(Depth depth, Pos bestMove, Value bestVa
     int      bonus  = statBonus(board.thisThread()->options().rule, depth);
 
     if (selfP4 >= H_FLEX3) {
-        searchData->mainHistory.update(self, bestMove, HIST_ATTACK, bonus);
+        searchData->mainHistory.update(board, bestMove, HIST_ATTACK, bonus);
     }
     else if (!oppo4 && selfP4 < H_FLEX3) {
         updateQuietStats(bestMove, bonus);
 
         // Decrease stats for all the other played non-best quiet moves
         for (int i = 0; i < quietCount; i++)
-            searchData->mainHistory.update(self, quietsSearched[i], HIST_QUIET, -bonus);
+            searchData->mainHistory.update(board, quietsSearched[i], HIST_QUIET, -bonus);
     }
 
     // Decrease stats for all the other played non-best attack moves
     for (int i = 0; i < attackCount; i++)
-        searchData->mainHistory.update(self, attacksSearched[i], HIST_ATTACK, -bonus);
+        searchData->mainHistory.update(board, attacksSearched[i], HIST_ATTACK, -bonus);
 
     // Update counter move history if last move is valid (not a pass)
     // Only update if last opponent move is not a four (otherwise we only have one possible reply)
@@ -147,15 +165,13 @@ void HistoryTracker::updateTTMoveStats(Depth depth, Pos ttMove, Value ttValue, V
             updateQuietStats(ttMove, bonus);
         // Penalty for a quiet ttMove that fails low
         else
-            searchData->mainHistory.update(self, ttMove, HIST_QUIET, -bonus);
+            searchData->mainHistory.update(board, ttMove, HIST_QUIET, -bonus);
     }
 }
 
 void HistoryTracker::updateQuietStats(Pos move, int bonus)
 {
-    Color self = board.sideToMove();
-
-    searchData->mainHistory.update(self, move, HIST_QUIET, bonus);
+    searchData->mainHistory.update(board, move, HIST_QUIET, bonus);
     searchStack->setKiller(move);  // Update killer heuristic move
 }
 

@@ -342,11 +342,15 @@ auto MovePicker::orderingScorer(Color self, [[maybe_unused]] bool trace)
             }
         }
     }
+    MainHistory::Rows rows {};
+    if (bool(Type & MAIN_HISTORY) && historyScoring.mainHistory)
+        rows = historyScoring.mainHistory->continuationRows(board);
+
     return [=](ScoredMove &m) {
         int historyBonus = 0;
         if (bool(Type & MAIN_HISTORY) && historyScoring.mainHistory) {
             auto type    = board.pattern4(m.pos, self) >= H_FLEX3 ? HIST_ATTACK : HIST_QUIET;
-            historyBonus = historyScoring.mainHistory->orderingBonus(self, m.pos, type);
+            historyBonus = historyScoring.mainHistory->orderingBonus(self, m.pos, type, rows);
         }
 
         int counterMoveBonus = 0;
