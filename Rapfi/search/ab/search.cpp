@@ -1525,7 +1525,8 @@ Value search(Board       &board,
         && beta > VALUE_MATED_IN_MAX_PLY) {      // Confirm non-losing move exists
         const Value futilityValue =
             eval - futilityMargin<Rule>(depth - 1, cutNode && !ttHit, improvement > 0);
-        if (futilityValue >= beta
+        // Skip reverse futility against an opponent four-three candidate.
+        if (futilityValue >= beta && !board.p4Count(oppo, C_BLOCK4_FLEX3)
             && !((ss - 2)->moveP4[self] >= E_BLOCK4 && (ss - 4)->moveP4[self] >= E_BLOCK4))
             return futilityValue;
     }
