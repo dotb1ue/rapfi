@@ -24,6 +24,7 @@
 #include "../../eval/evaluator.h"
 #include "../../game/board.h"
 #include "../../game/movegen.h"
+#include "../../game/scopedmove.h"
 #include "../../game/wincheck.h"
 #include "../hashtable.h"
 #include "../movepick.h"
@@ -1344,6 +1345,77 @@ Value updateRootMove(Board       &board,
     return value;
 }
 
+/// Test White fours whose only winning square is a forbidden Black reply.
+bool hasWhiteForbiddenBlockWin(const Board &board)
+{
+    if (!board.p4Count(BLACK, FORBID) || board.p4Count(BLACK, A_FIVE)
+        || board.p4Count(WHITE, A_FIVE))
+        return false;
+
+    // With flex fours already resolved, either gap in the five must make a blocked four.
+    if (board.p4Count(WHITE, E_BLOCK4) + board.p4Count(WHITE, D_BLOCK4_PLUS)
+            + board.p4Count(WHITE, C_BLOCK4_FLEX3)
+        < 2)
+        return false;
+
+    Pos last = board.getLastMove();
+    if (last <= Pos::NONE || board.get(last) != BLACK)
+        return false;
+
+    static constexpr auto rays = ::detail::buildCandidateRange<0, 4>();
+    for (Direction offset : rays) {
+        Pos block = last + offset;
+        if (board.pattern4(block, BLACK) != FORBID || board.pattern4(block, WHITE) < E_BLOCK4
+            || !board.isEmpty(block))
+            continue;
+
+        for (int dir = 0; dir < 4; dir++) {
+            if (board.pattern(block, WHITE, dir) < B4)
+                continue;
+
+            // The other gap is the first non-White cell, at most four steps away
+            // since White cannot already win at block.
+            for (Direction step : {-1 * DIRECTION[dir], DIRECTION[dir]}) {
+                Pos attack = block + step;
+                while (board.get(attack) == WHITE)
+                    attack += step;
+                if (!board.isEmpty(attack) || board.pattern(attack, WHITE, dir) < B4)
+                    continue;
+
+                ScopedMove<RENJU> probe(board, attack);
+                // Require a legal reply elsewhere so the win takes exactly three plies.
+                if (board.p4Count(WHITE, A_FIVE) == 1 && board.pattern4(block, WHITE) == A_FIVE
+                    && !board.p4Count(BLACK, A_FIVE)
+                    && board.movesLeft() > board.p4Count(BLACK, FORBID)
+                    && board.checkForbiddenPoint(block))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// A five-ply bound may hide a shorter win that still fits the move limit.
+template <Rule R, bool InVCF>
+Value searchWinCheck(const Board &board, const SearchStack *ss, Value beta)
+{
+    Value value = quickWinCheck<R>(board, ss->ply, beta);
+    if constexpr (R == RENJU) {
+        if (board.sideToMove() != WHITE || !board.evaluator() || ss->skipMove)
+            return value;
+
+        const auto *thread = board.thisThread();
+        if (thread->dbClient)
+            return value;
+
+        const int remaining = thread->options().maxMoves - board.nonPassMoveCount();
+        const bool clipped  = value == mate_in(ss->ply + 5) && remaining >= 3 && remaining < 5;
+        if ((clipped || (InVCF && value == VALUE_ZERO)) && hasWhiteForbiddenBlockWin(board))
+            return mate_in(ss->ply + 3);
+    }
+    return value;
+}
+
 /// The main search function for both PV and non-PV nodes
 template <Rule Rule, NodeType NT>
 Value search(Board       &board,
@@ -1424,7 +1496,7 @@ Value search(Board       &board,
             return Evaluation::evaluate<Rule>(board, alpha, beta);
 
         // Check for immediate winning
-        if ((value = quickWinCheck<Rule>(board, ss->ply, beta)) != VALUE_ZERO) {
+        if ((value = searchWinCheck<Rule, false>(board, ss, beta)) != VALUE_ZERO) {
             // Do not return mate that longer than maxMoves option
             if (board.nonPassMoveCount() + mate_step(value, ss->ply) > options.maxMoves)
                 value = getDrawValue(board, options, ss->ply);
@@ -2213,7 +2285,8 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
         return Evaluation::evaluate<Rule>(board, alpha, beta);
 
     // Check for immediate winning
-    if ((value = quickWinCheck<Rule>(board, ss->ply, beta)) != VALUE_ZERO) {
+    value = searchWinCheck<Rule, true>(board, ss, beta);
+    if (value != VALUE_ZERO) {
         // Do not return mate that longer than maxMoves option
         if (board.nonPassMoveCount() + mate_step(value, ss->ply) > thisThread->options().maxMoves)
             value = getDrawValue(board, thisThread->options(), ss->ply);
