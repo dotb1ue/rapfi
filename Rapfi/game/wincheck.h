@@ -101,6 +101,12 @@ inline Value quickWinCheck(const Board &board, int ply, Value beta = VALUE_INFIN
                + board.p4Count(side, E_BLOCK4);
     };
 
+    // In Renju a provisional foul can hide a legal Black counter-four.
+    // Avoid proving a five-ply win from counts alone in that case.
+    auto hiddenCounter = [&]() {
+        return R == Rule::RENJU && oppo == BLACK && board.p4Count(BLACK, FORBID);
+    };
+
     // NOTE: a symmetric "opponent has flex four on multiple lines and we have nothing above a
     // block four, so we lose in three" rule is intentionally absent. The pattern counts cannot
     // distinguish two flex fours sharing one line from two on different lines, so this check
@@ -111,8 +117,9 @@ inline Value quickWinCheck(const Board &board, int ply, Value beta = VALUE_INFIN
     if (R != Rule::RENJU || mate_in(ply + 5) >= beta) {
         // C_BLOCK4_FLEX3 winning type: a block four that simultaneously makes a flex three.
         if (int c_count = board.p4Count(self, C_BLOCK4_FLEX3)) {
-            // If the opponent has no block-four reply of their own, the threat is unstoppable.
-            if ((R != Rule::RENJU || self == WHITE) && block4Count(oppo) == 0)
+            if (block4Count(oppo) == 0
+                && (R != Rule::RENJU
+                    || (self == WHITE && !board.p4Count(oppo, B_FLEX4) && !hiddenCounter())))
                 return mate_in(ply + 5);
 
             // Otherwise play out each C_BLOCK4_FLEX3 candidate and check statically whether the
@@ -130,9 +137,17 @@ inline Value quickWinCheck(const Board &board, int ply, Value beta = VALUE_INFIN
                     ScopedMove<R> probe(board, pos);
                     Pos           defendMove = board.stateInfo().lastPattern4(self, A_FIVE);
                     Pattern4      defendP4   = board.pattern4(defendMove, oppo);
-                    bool          hasDefend  = defendP4 >= E_BLOCK4
-                                     || R == Rule::RENJU && defendP4 == FORBID
-                                            && !board.checkForbiddenPoint(defendMove);
+                    bool          hasDefend  = defendP4 >= E_BLOCK4;
+                    if constexpr (R == Rule::RENJU) {
+                        // A legal false double three need not threaten a four.
+                        if (defendP4 == FORBID) {
+                            for (int dir = 0; dir < 4; ++dir)
+                                if (board.pattern(defendMove, oppo, dir) >= B4) {
+                                    hasDefend = !board.checkForbiddenPoint(defendMove);
+                                    break;
+                                }
+                        }
+                    }
                     // In Renju the flex three may rely on a follow-up flex four that is itself
                     // forbidden, making this C move a false threat.
                     bool isFakeCMove = R == Rule::RENJU && board.p4Count(self, B_FLEX4) == 0;
@@ -148,10 +163,9 @@ inline Value quickWinCheck(const Board &board, int ply, Value beta = VALUE_INFIN
     check_flex3_2x:
         // F_FLEX3_2X winning type: a double flex three is unstoppable if the opponent has no
         // block-four or flex-four reply to interrupt it first.
-        if (board.p4Count(self, F_FLEX3_2X)) {
-            if (board.p4Count(oppo, B_FLEX4) + block4Count(oppo) == 0)
-                return mate_in(ply + 5);
-        }
+        if (board.p4Count(self, F_FLEX3_2X) && !board.p4Count(oppo, B_FLEX4)
+            && !block4Count(oppo) && !hiddenCounter())
+            return mate_in(ply + 5);
     }
 
     return VALUE_ZERO;
