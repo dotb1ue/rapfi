@@ -79,7 +79,7 @@ Set search type before applying its memory budget. For example, `INFO SEARCH_TYP
 | `THREAD_NUM` | Worker count, at least 1. Here 0 becomes 1, unlike the config setting. |
 | `MAX_DEPTH`, `START_DEPTH` | Maximum and initial iterative search depths. |
 | `MAX_NODE` | Search node limit. Use 0 to remove this limit. |
-| `PONDERING` | 1 enables background thinking where supported, 0 disables it. |
+| `PONDERING`, `PONDER` | 1 enables background thinking where supported, 0 disables it. |
 | `SEARCH_TYPE` | `alphabeta` or `mcts`. MCTS requires a compatible neural evaluator. Switching clears search state. |
 | `SHOW_DETAIL` | 0 none, 1 real-time, 2 detailed, 3 both. |
 | `STRENGTH` | Alpha-beta playing strength, 0–100. Use 100 for unrestricted play. |

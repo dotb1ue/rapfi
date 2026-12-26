@@ -304,7 +304,7 @@ void setIntegerOption(const std::string &token, int64_t val)
             Search::Engine.setNumThreads(val);
         }
     }
-    else if (token == "PONDERING") {
+    else if (token == "PONDERING" || token == "PONDER") {
         options.pondering = val == 1;
     }
     else if (token == "USEDATABASE") {
