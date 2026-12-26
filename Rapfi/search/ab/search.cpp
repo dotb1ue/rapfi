@@ -1664,8 +1664,9 @@ Value search(Board       &board,
     if (!PvNode && !oppo4 && !skipMove && eval >= beta
         && board.getLastMove() != Pos::PASS  // No consecutive pass moves
         && ss->staticEval >= beta + nullMoveMargin<Rule>(depth)) {
-        Depth r         = nullMoveReduction<Rule>(depth);
-        ss->currentMove = Pos::PASS;
+        Depth r           = nullMoveReduction<Rule>(depth);
+        ss->currentMove   = Pos::PASS;
+        ss->moveP4[BLACK] = ss->moveP4[WHITE] = NONE;
 
         (ss + 1)->numNullMoves++;
         TT.prefetch(board.zobristKeyAfter(Pos::PASS));  // pre-make: see Step 14
