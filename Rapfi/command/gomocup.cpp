@@ -354,7 +354,7 @@ void getOption()
             Search::Engine.setNumThreads(val);
         }
     }
-    else if (token == "PONDERING") {
+    else if (token == "PONDERING" || token == "PONDER") {
         std::cin >> val;
         options.pondering = val == 1;
     }
