@@ -20,6 +20,7 @@
 
 #include "../../core/pos.h"
 #include "../../core/types.h"
+#include "../movepick.h"
 #include "../searcher.h"
 #include "../searchoutput.h"
 #include "../searchthread.h"
@@ -44,6 +45,8 @@ struct ABSearchData : SearchData
 
     MainHistory        mainHistory;         /// Heuristic history table
     CounterMoveHistory counterMoveHistory;  /// Counter move history table
+
+    MainPolicyCache policyCache;
 
 #ifdef MULTI_THREADING
     struct alignas(64) PvNodeCounterBlock

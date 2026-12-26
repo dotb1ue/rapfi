@@ -122,6 +122,8 @@ struct SearchOptions
     bool timeLimit = false;
     /// Ordinary BEGIN, BOARD or TURN with a fresh balance and no protocol overrides.
     bool gameMove = false;
+    /// MAX_MEMORY includes auxiliary storage even if HASH_SIZE is specified later.
+    bool memoryLimited = false;
 
     /// Output realtime thinking process.
     enum InfoMode : uint8_t {

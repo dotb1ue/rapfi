@@ -210,7 +210,8 @@ void setIntegerOption(const std::string &token, int64_t val)
         size_t memReservedKB = 0;
 
         if (token == "MAX_MEMORY") {
-            memReservedKB = Config::GeneralCfg.memoryReservedMB[options.rule.rule] * 1024;
+            options.memoryLimited = true;
+            memReservedKB         = Config::GeneralCfg.memoryReservedMB[options.rule.rule] * 1024;
             if (val == 0) {
                 maxMemSizeKB = 350 * 1024;  // use default gomocup max_memory
             }

@@ -18,9 +18,11 @@
 
 #pragma once
 
+#include "../game/bitboard.h"
 #include "../game/movegen.h"
 #include "history.h"
 
+#include <memory>
 #include <utility>
 
 #ifdef POLICY_TRAINING
@@ -28,6 +30,31 @@
 #endif
 
 namespace Search {
+
+/// Direct-mapped raw policy scores for one worker and one root search.
+struct MainPolicyCache
+{
+    static constexpr size_t Capacity = 1024;  // Shared budget across all workers.
+    static constexpr int    MaxMoves = 256;
+
+    struct Entry
+    {
+        HashKey  key;
+        uint16_t count = 0;  // Empty lists bypass the cache.
+        Color    side;
+        uint64_t rows[MAX_BOARD_SIZE];
+        Bitboard candidates;
+        Score    scores[MaxMoves];
+
+        bool matches(const Board &board, int length) const;
+        void store(const Board &board, const ScoredMove *moves, int length);
+    };
+
+    void allocate(size_t workers);
+
+    std::unique_ptr<Entry[]> entries;
+    size_t                   mask = 0;
+};
 
 /// MovePicker class is used to pick one legal move at a time from the current
 /// position. In order to improve the efficiency of the alpha beta algorithm,
@@ -135,7 +162,8 @@ private:
     // BUG: stored but not yet applied - scoreAllMoves() calls applySoftmax() at the
     // default temperature 1.0. Keep the plumbing; wiring it is a pending (SPRT-gated) fix.
     float             normalizedPolicyTemp;
-    const ScoredMove *lastMove = nullptr;
+    MainPolicyCache  *policyCache = nullptr;
+    const ScoredMove *lastMove    = nullptr;
     ScoredMove       *curMove, *endMove;
     ScoredMove  moves[MAX_MOVES];
 #ifdef POLICY_TRAINING
@@ -159,6 +187,7 @@ struct MovePicker::ExtraArgs<MovePicker::MAIN>
     MoveHistoryScoring historyScoring;
     bool               useNormalizedPolicy  = false;
     float              normalizedPolicyTemp = 1.0f;
+    MainPolicyCache   *policyCache          = nullptr;
 };
 
 template <>

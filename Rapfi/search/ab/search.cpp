@@ -22,6 +22,7 @@
 #include "../../database/dbclient.h"
 #include "../../eval/eval.h"
 #include "../../eval/evaluator.h"
+#include "../../eval/mix9svqnnue.h"
 #ifdef USE_ORT_EVALUATOR
     #include "../../eval/onnxevaluator.h"
 #endif
@@ -49,6 +50,7 @@
 #include <optional>
 #include <random>
 #include <tuple>
+#include <typeinfo>
 
 using namespace Search;
 using namespace Search::AB;
@@ -348,6 +350,7 @@ void ABSearchData::clearData(SearchThread &th)
 #ifdef MULTI_THREADING
     pvNodeCounters.reset();
 #endif
+    policyCache.entries.reset();
     mainHistory.clear(th.options().rule);
     counterMoveHistory.init(std::make_pair(Pos::NONE, NONE));
 }
@@ -530,6 +533,16 @@ void ABSearcher::search(SearchThread &th)
     Depth          firstMateDepth = 0, firstSingularDepth = 0;
     SearchThread  *mainThread = (&th == th.engine.main() ? th.engine.main() : nullptr);
 
+#ifndef POLICY_TRAINING
+    // Ponder can drain while the protocol reconfigures the TT or worker pool.
+    // MAX_MEMORY already assigns all available space to the TT and the rule reserve.
+    const auto *evaluator = th.evaluator.get();
+    if (!ctx.inPonder && !options.memoryLimited && !th.dbClient && evaluator
+        && TT.hashSizeKB() >= 8192
+        && typeid(*evaluator) == typeid(Evaluation::mix9svq::Evaluator))
+        sd.policyCache.allocate(th.engine.size());
+#endif
+
     // Init search depth range
     int maxDepth   = std::min(options.maxDepth, std::clamp(SearchCfg.maxSearchDepth, 2, MAX_DEPTH));
     int startDepth = std::clamp(options.startDepth, 1, maxDepth);
@@ -672,6 +685,8 @@ void ABSearcher::search(SearchThread &th)
             }
         }
     }
+
+    sd.policyCache.entries.reset();
 
     // Sync modifications in database client to database storage
     if (th.dbClient)
@@ -1754,6 +1769,9 @@ moves_loop:
                                              board.sideToMove(),
                                              searchData->mainHistory,
                                              searchData->counterMoveHistory),
+                      /*useNormalizedPolicy=*/false,
+                      /*normalizedPolicyTemp=*/1.0f,
+                      &searchData->policyCache,
                   });
 
     // A singular search shares its frame with the caller, which can read the final

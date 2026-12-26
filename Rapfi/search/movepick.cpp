@@ -31,6 +31,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <type_traits>
 
 namespace {
@@ -349,6 +350,7 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::MAIN
     , hasPolicy(false)
     , useNormalizedPolicy(args.useNormalizedPolicy)
     , normalizedPolicyTemp(args.normalizedPolicyTemp)
+    , policyCache(args.policyCache)
 #ifdef POLICY_TRAINING
     , traceEligible(true)
 #endif
@@ -597,6 +599,42 @@ ScoredMove *MovePicker::generateClassicalMain()
     return best;
 }
 
+void MainPolicyCache::allocate(size_t workers)
+{
+    if (!workers || workers > Capacity)
+        return;
+
+    // Round down to a power of two so every worker can use a mask for indexing.
+    size_t slots = Capacity;
+    while (slots > Capacity / workers)
+        slots /= 2;
+    entries.reset(new (std::nothrow) Entry[slots]);
+    mask = slots - 1;
+}
+
+bool MainPolicyCache::Entry::matches(const Board &board, int length) const
+{
+    if (count != length || key != board.zobristKey() || side != board.sideToMove())
+        return false;
+    if (std::memcmp(rows, board.horizontalRows(), board.size() * sizeof(rows[0])))
+        return false;
+
+    // generate<ALL> emits every bit in this clipped set once in ascending Pos order.
+    const Bitboard live = board.candidateIterSet();
+    return std::memcmp(candidates.words, live.words, sizeof(live.words)) == 0;
+}
+
+void MainPolicyCache::Entry::store(const Board &board, const ScoredMove *moves, int length)
+{
+    key        = board.zobristKey();
+    count      = uint16_t(length);
+    side       = board.sideToMove();
+    candidates = board.candidateIterSet();
+    std::copy_n(board.horizontalRows(), board.size(), rows);
+    for (int i = 0; i < length; ++i)
+        scores[i] = moves[i].rawScore;
+}
+
 /// Score all remaining moves according to score type.
 template <MovePicker::ScoreType Type>
 void MovePicker::scoreAllMoves()
@@ -609,6 +647,22 @@ void MovePicker::scoreAllMoves()
     if constexpr (Type & POLICY) {
         Evaluator *evaluator = board.thisThread() ? board.thisThread()->evaluator.get() : nullptr;
         if (evaluator) {
+            MainPolicyCache::Entry *entry = nullptr;
+            const int length = int(end() - begin());
+            if (policyCache && policyCache->entries && stage == MAIN_MOVES && !useNormalizedPolicy
+                && length > 0 && length <= MainPolicyCache::MaxMoves) {
+                entry = &policyCache->entries[board.zobristKey() & policyCache->mask];
+                if (entry->matches(board, length)) {
+                    // Leave pending Mix updates queued for the next value or policy read.
+                    hasPolicy = true;
+                    for (int i = 0; i < length; ++i) {
+                        begin()[i].rawScore = entry->scores[i];
+                        scoreMove(begin()[i]);
+                    }
+                    return;
+                }
+            }
+
             PolicyBuffer policy(board.size());
             for (auto &m : *this)
                 policy.setComputeFlag(m.pos);
@@ -618,6 +672,8 @@ void MovePicker::scoreAllMoves()
                 m.rawScore = policy.score(m.pos);
                 scoreMove(m);
             }
+            if (entry)
+                entry->store(board, begin(), length);
             if (useNormalizedPolicy) {
                 policy.applySoftmax();
                 for (auto &m : *this)

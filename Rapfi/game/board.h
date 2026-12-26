@@ -317,6 +317,9 @@ public:
     /// box clip). Off-board positions read as false, so a neighbor probe needs no range check.
     bool isEmptyCandidate(Pos pos) const { return emptyBB.test(pos) && candidatesBB.test(pos); }
 
+    /// Packed colors of the playable rows, one word per row including its wall padding.
+    const uint64_t *horizontalRows() const { return bitKey0 + BOARD_BOUNDARY; }
+
     /// Bitboard of all on-board (non-wall) cells; constant for the board's lifetime.
     const Bitboard &onBoard() const { return onBoardBB; }
 
