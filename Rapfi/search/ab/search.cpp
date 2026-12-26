@@ -1756,9 +1756,25 @@ moves_loop:
                                              searchData->counterMoveHistory),
                   });
 
-    // Step 11. Loop through all legal moves until no moves remain
-    // or a beta cutoff occurs.
-    while (Pos move = mp(/*allowPrefix=*/!RootNode)) {
+    // A singular search shares its frame with the caller, which can read the final
+    // move patterns. Keep its original traversal and the database and trace paths.
+#if defined(NDEBUG) && !defined(POLICY_TRAINING)
+    const bool pruneBeforePick = !RootNode && !skipMove && !thisThread->dbClient && !db.checkChild;
+#else
+    constexpr bool pruneBeforePick = false;
+#endif
+
+    // Step 11. Stop before generating and scoring a list if the next move would
+    // already reach the count limit. An alpha improvement may have reduced depth.
+    while (true) {
+        if (pruneBeforePick && bestValue > VALUE_MATED_IN_MAX_PLY
+            && moveCount + 1 >= futilityMoveCount(depth, improvement > 0))
+            break;
+
+        Pos move = mp(/*allowPrefix=*/!RootNode);
+        if (!move)
+            break;
+
 #ifdef POLICY_TRAINING
         initializePolicyTraceEvent<NT>(mp,
                                        ss,
@@ -1854,7 +1870,7 @@ moves_loop:
         // Also skip pruning if there might be a child database record we want to read.
         if (!RootNode && !db.checkChild && bestValue > VALUE_MATED_IN_MAX_PLY) {
             // Move count pruning: skip move if movecount is above threshold (~107 elo)
-            if (moveCount >= futilityMoveCount(depth, improvement > 0)) {
+            if (!pruneBeforePick && moveCount >= futilityMoveCount(depth, improvement > 0)) {
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::MoveCountPruned;
                 storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
