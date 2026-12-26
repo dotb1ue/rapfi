@@ -93,7 +93,7 @@ public:
 #endif
 
 private:
-    enum PickType { Next, Best };
+    enum PickType { Next, Heap };
     enum ScoreType {
         CLASSICAL_ONLY = 0,
         POLICY         = 0b001,

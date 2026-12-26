@@ -29,6 +29,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <type_traits>
 
@@ -49,6 +50,7 @@ enum Stages {
     QVCF_MOVES,
     MAIN_REMAINDER,
     MAIN_PREFIX,
+    MAIN_HEAP,
     ALLMOVES,
 };
 
@@ -83,6 +85,11 @@ ScoredMove *generateDefendB4F3Moves(Rule rule, const Board &board, ScoredMove *m
 constexpr size_t InsertionSortLimit = MAX_MOVES / 4;
 constexpr size_t SortLimit          = MAX_MOVES * 2 / 3;
 constexpr size_t MainPrefix         = 4;
+
+// A heap exposes its greatest element. Reverse the entire ordering, including position ties.
+constexpr auto HeapOrder = [](const ScoredMove &a, const ScoredMove &b) {
+    return ScoredMove::ScoreComparator {}(b, a);
+};
 
 constexpr unsigned PolicyBins = 128;
 
@@ -432,11 +439,10 @@ Pos MovePicker::pickNextMove(ScoredMove *stop, Pred filter)
     bool forbidden = rule == Rule::RENJU && board.sideToMove() == BLACK;
 
     while (curMove < stop) {
-        if constexpr (T == Best)
-            // ScoreComparator orders best-first, so the best remaining move is the
-            // *minimum* under it. (max_element here would deliver worst-first.)
-            std::swap(*curMove,
-                      *std::min_element(curMove, stop, ScoredMove::ScoreComparator {}));
+        if constexpr (T == Heap)
+            std::pop_heap(std::make_reverse_iterator(stop),
+                          std::make_reverse_iterator(curMove),
+                          HeapOrder);
 
         const bool isTtMove    = curMove->pos == ttMove;
         const bool isForbidden = forbidden && board.checkForbiddenPoint(curMove->pos);
@@ -760,7 +766,7 @@ MovePicker::takeNormalizedMoves(unsigned replayPrefix)
 
 void MovePicker::skipToLast(Pos excluded)
 {
-    if (stage != ALLMOVES && stage != MAIN_PREFIX)
+    if (stage != ALLMOVES && stage != MAIN_PREFIX && stage != MAIN_HEAP)
         return;
 
     const bool forbidden = rule == Rule::RENJU && board.sideToMove() == BLACK;
@@ -769,16 +775,21 @@ void MovePicker::skipToLast(Pos excluded)
                && !(forbidden && board.checkForbiddenPoint(move));
     };
 
-    if (stage == MAIN_PREFIX) {
-        // The tail is unordered. Its worst move is usually eligible.
+    if (stage != ALLMOVES && curMove != endMove) {
+        // In the reverse heap only the leaves can be worst. They precede the internal nodes.
+        auto *stop = endMove;
+        if (stage == MAIN_HEAP)
+            stop -= (endMove - curMove) / 2;
+
         stage       = ALLMOVES;
-        auto *worst = std::max_element(curMove, endMove, ScoredMove::ScoreComparator {});
+        auto *worst = std::max_element(curMove, stop, ScoredMove::ScoreComparator {});
         if (eligible(worst->pos)) {
             curMove = worst;
             endMove = worst + 1;
             return;
         }
         std::sort(curMove, endMove, ScoredMove::ScoreComparator {});
+        --endMove;  // The sorted last record already failed the eligibility check.
     }
 
     while (curMove != endMove) {
@@ -860,9 +871,21 @@ top:
     case MAIN_PREFIX:
         if (Pos move = pickNextMove<Next>(moves + MainPrefix, []() { return true; }))
             return move;
-        std::sort(curMove, endMove, ScoredMove::ScoreComparator {});
-        stage = ALLMOVES;
-        goto top;
+        if (!hasPolicy) {
+            std::sort(curMove, endMove, ScoredMove::ScoreComparator {});
+            stage = ALLMOVES;
+            goto top;
+        }
+
+        // Heapify only on demand. Reverse iterators put each popped record at curMove,
+        // leaving the unread suffix ready for the next pick or a jump to the last move.
+        std::make_heap(std::make_reverse_iterator(endMove),
+                       std::make_reverse_iterator(curMove),
+                       HeapOrder);
+        stage = MAIN_HEAP;
+        [[fallthrough]];
+
+    case MAIN_HEAP: return pickNextMove<Heap>(endMove, []() { return true; });
 
     case DEFENDFIVE_MOVES:
         assert(board.p4Count(~board.sideToMove(), A_FIVE));
