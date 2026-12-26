@@ -46,6 +46,8 @@ public:
         Value prevBestValue;
         float prevTimeReduction;
         float averageBestMoveChanges;
+        uint64_t leaderNodes;  ///< Cumulative PV-call nodes for the current leader.
+        uint64_t totalNodes;
     };
 
     /// Compute the optimal and maximum turn time at the beginning of a search.
@@ -54,6 +56,9 @@ public:
     /// @param matchTimeLeft Current match time left from search options.
     /// @param params Parameters from current move to search.
     void init(Time turnTime, Time matchTime, Time matchTimeLeft, MoveParams params);
+
+    /// Adjust a foreground alpha-beta game clock before launching workers.
+    void planIncrement(Rule rule, Time turnTime, Time bank, Time inc, MoveParams params);
 
     /// Check if we need to stop iterating deepening at this depth.
     /// @param[in] params The time parameters from last iteration.
@@ -74,6 +79,7 @@ private:
     Time startTime;
     Time optimumTime;
     Time maximumTime;
+    double iterationShare;  ///< Zero uses the original iteration stop rule.
 
     /// Whether the match time is much longer than the turn time that we will never
     /// spend all the match time even if we spend all turn time at each turn.

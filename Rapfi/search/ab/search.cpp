@@ -22,6 +22,9 @@
 #include "../../database/dbclient.h"
 #include "../../eval/eval.h"
 #include "../../eval/evaluator.h"
+#ifdef USE_ORT_EVALUATOR
+    #include "../../eval/onnxevaluator.h"
+#endif
 #include "../../game/board.h"
 #include "../../game/movegen.h"
 #include "../../game/scopedmove.h"
@@ -285,6 +288,29 @@ void balanceWindow(Value utilityAlpha, int bias, Value &rawAlpha, Value &rawBeta
     rawBeta  = Value(std::min(bias + c - int(utilityAlpha), int(VALUE_INFINITE)));
 }
 
+bool useGameClock(const SearchThread &th)
+{
+    const SearchOptions &opts = th.options();
+    if (!opts.gameMove || opts.increment <= 0 || !opts.timeLimit || opts.matchTime <= 0
+        || opts.turnTime != opts.matchTime || opts.timeLeft <= 0
+        || opts.timeLeft == std::numeric_limits<Time>::max())
+        return false;
+
+    if (th.engine.size() != 1 || !th.evaluator || th.dbClient || th.engine.ctx.inPonder)
+        return false;
+#ifdef USE_ORT_EVALUATOR
+    if (dynamic_cast<const Evaluation::onnx::OnnxEvaluator *>(th.evaluator.get()))
+        return false;
+#endif
+
+    const SearchOptions defaults {};
+    return !opts.pondering && opts.multiPV == 1 && opts.strengthLevel == 100 && !opts.balanceMode
+           && !opts.swapable && opts.rule.opRule == GameRule::FREEOPEN && opts.blockMoves.empty()
+           && !opts.maxNodes && opts.startDepth == defaults.startDepth
+           && opts.maxDepth == defaults.maxDepth
+           && SearchCfg.maxSearchDepth == SearchConfig {}.maxSearchDepth;
+}
+
 void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue, Depth depth);
 template <NodeType NT = PV>
 Value search(Rule         rule,
@@ -318,6 +344,7 @@ void ABSearchData::clearData(SearchThread &th)
     completedDepth  = 0;
     bestMoveChanges = 0;
     singularRoot    = false;
+    gameClock       = false;
 #ifdef MULTI_THREADING
     pvNodeCounters.reset();
 #endif
@@ -436,6 +463,18 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
         }
     }
 
+    if (useGameClock(th)) {
+        // Keep the root schedule even when the reserve or move horizon precludes a split.
+        th.searchDataAs<ABSearchData>()->gameClock = true;
+        const int pliesLeft =
+            std::min(th.board->movesLeft(), opts.maxMoves - th.board->nonPassMoveCount());
+        ctx.timectl.planIncrement(opts.rule,
+                                  opts.turnTime,
+                                  opts.timeLeft,
+                                  opts.increment,
+                                  {th.board->ply(), pliesLeft});
+    }
+
     preparePvNodeCounters(th);
 
     // Init transposition table generation
@@ -486,9 +525,9 @@ void ABSearcher::search(SearchThread &th)
     StackArray     stackArray(MAX_PLY, initValue);
     Value          bestValue           = -VALUE_INFINITE;
     Pos            lastBestMove        = Pos::NONE;
-    int            lastMoveChangeDepth = 0;
+    Depth          lastMoveChangeDepth = 0;
     float          timeReduction = 1.0f, totalBestMoveChanges = 0.0f;
-    int            firstMateDepth = 0, firstSingularDepth = 0;
+    Depth          firstMateDepth = 0, firstSingularDepth = 0;
     SearchThread  *mainThread = (&th == th.engine.main() ? th.engine.main() : nullptr);
 
     // Init search depth range
@@ -506,8 +545,21 @@ void ABSearcher::search(SearchThread &th)
     // Limit multiPV to the size of root moves
     sd.multiPv = std::min<uint32_t>(sd.multiPv, th.rootMoves.size());
 
-    for (sd.rootDepth = startDepth; sd.rootDepth <= maxDepth && !th.engine.isTerminating();
-         sd.rootDepth = pickNextDepth(th.engine, th.id, sd.rootDepth)) {
+    // Two winning points can yield a single root move. Only cap a unique legal block,
+    // and keep the first scored iteration for the PV and next turn's clock feedback.
+    if (sd.gameClock && th.rootMoves.size() == 1) {
+        const Color opponent = ~th.board->sideToMove();
+        const Pos   reply    = th.rootMoves.front().pv.front();
+        if (th.board->p4Count(opponent, A_FIVE) == 1
+            && th.board->pattern4(reply, opponent) == A_FIVE)
+            maxDepth = startDepth;
+    }
+
+    for (Depth depth = Depth(startDepth); depth <= maxDepth && !th.engine.isTerminating();
+         depth = sd.gameClock ? depth + 0.5f
+                              : Depth(pickNextDepth(th.engine, th.id, sd.rootDepth))) {
+        sd.rootDepth = int(depth);
+
         // Sync modifications in database client to database storage
         if (th.dbClient && ctx.timectl.elapsed() > 5000)
             th.dbClient->sync(false);
@@ -532,7 +584,7 @@ void ABSearcher::search(SearchThread &th)
                              *th.board,
                              stackArray.rootStack(),
                              th.rootMoves[sd.pvIdx].previousValue,
-                             Depth(sd.rootDepth));
+                             depth);
 
             // Send out various information to GUI
             if (mainThread) {
@@ -563,7 +615,7 @@ void ABSearcher::search(SearchThread &th)
         bestValue = th.rootMoves[0].value;
         if (th.rootMoves[0].pv[0] != lastBestMove) {
             lastBestMove        = th.rootMoves[0].pv[0];
-            lastMoveChangeDepth = sd.rootDepth;
+            lastMoveChangeDepth = depth;
         }
 
         if (!mainThread)
@@ -571,17 +623,17 @@ void ABSearcher::search(SearchThread &th)
 
         // Check if we have won or lost, or having only one legal move.
         bool isMate = std::abs(th.rootMoves[0].value) >= VALUE_MATE_IN_MAX_PLY;
-        if (isMate && !firstMateDepth)
-            firstMateDepth = sd.rootDepth;
-        if (sd.singularRoot && !firstSingularDepth)
-            firstSingularDepth = sd.rootDepth;
+        if (isMate && firstMateDepth == 0)
+            firstMateDepth = depth;
+        if (sd.singularRoot && firstSingularDepth == 0)
+            firstSingularDepth = depth;
 
         // Stop thinking if we are not in analysis mode, inPonder mode, or random move mode
         if (!options.isAnalysisMode() && !ctx.inPonder && !rmp.enabled()) {
-            if (isMate && sd.rootDepth - firstMateDepth >= SearchCfg.numIterationAfterMate)
+            if (isMate && int(depth - firstMateDepth) >= SearchCfg.numIterationAfterMate)
                 th.engine.stopThinking();
             else if (sd.singularRoot
-                     && sd.rootDepth - firstSingularDepth
+                     && int(depth - firstSingularDepth)
                             >= SearchCfg.numIterationAfterSingularRoot) {
                 ctx.markPonderingAvailable();
                 th.engine.stopThinking();
@@ -600,13 +652,18 @@ void ABSearcher::search(SearchThread &th)
                 totalBestMoveChanges += tsd.bestMoveChanges.exchange(0);
             }
 
+            // Count only whole plies since the last change, even when it fell on a half ply.
+            const int stablePlies = int(depth - lastMoveChangeDepth);
+
             // Stop the search if exceeds time limit (do not stop in inPonder mode)
             if (ctx.timectl.checkStop({sd.rootDepth,
-                                       lastMoveChangeDepth,
+                                       sd.rootDepth - stablePlies,
                                        bestValue,
                                        previousBestValue,
                                        previousTimeReduction,
-                                       totalBestMoveChanges / th.engine.size()},
+                                       totalBestMoveChanges / th.engine.size(),
+                                       th.rootMoves.front().numNodes,
+                                       th.numNodes.load(std::memory_order_relaxed)},
                                       timeReduction)
                 && !ctx.inPonder) {
                 // Start pondering after foreground searching naturally ended

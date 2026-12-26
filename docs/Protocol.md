@@ -71,6 +71,7 @@ Send `INFO name value` while idle. Set search type before applying its memory bu
 | Name | Value and effect |
 | --- | --- |
 | `TIMEOUT_TURN`, `TIMEOUT_MATCH`, `TIME_LEFT` | Milliseconds per turn, for the match, and remaining in the match. Refresh `TIME_LEFT` before a turn. |
+| `TIME_INCREMENT` | Milliseconds credited after a move. Send 0 to disable increment planning. |
 | `MAX_MEMORY` | Bytes. Rapfi subtracts the configured memory reserve from the search budget. |
 | `HASH_SIZE` | KiB for the searcher. No reserve is subtracted. |
 | `THREAD_NUM` | Worker count, at least 1. Here 0 becomes 1, unlike the config setting. |
@@ -85,7 +86,11 @@ Send `INFO name value` while idle. Set search type before applying its memory bu
 | `DRAW_RESULT` | 0 draw, 1 Black wins, 2 White wins. |
 | `EVALUATOR_DRAW_BLACK_WINRATE`, `EVALUATOR_DRAW_RATIO` | Draw valuation and draw scaling, each clamped to 0–1. |
 
-For compatibility, Rapfi consumes `GAME_TYPE`, `TIME_INCREMENT`, `THREAD_SPLIT_DEPTH`, `CHECKMATE`, `NBESTSYM`, `VCTHREAD` and `FOLDER` without changing search behavior. A manager using increments should account for them in the remaining time it sends.
+For games with an increment, send `INFO TIME_INCREMENT` once per game. The next search applies a pending setting even if it was sent before `START` or `INFO RULE`. A new game, restart or change of rule or opening clears the active increment. After setup, send `INFO TIME_LEFT` before each move, including credits already earned. Rapfi forecasts future credits but never adds them to the reported balance.
+
+Ordinary full-strength, single-worker alpha-beta games with native NNUE, one PV and equal positive turn and match limits can use this clock. It requires a fresh finite balance and a positive increment. Analysis, pondering, swap or balance decisions, database searches, move filters, candidate-range overrides and explicit depth or node limits use the ordinary schedule. Eligible searches can complete two passes at the same reported integer depth. If the sole legal candidate blocks the opponent's only immediate five, the search can return after one scored pass.
+
+For compatibility, Rapfi consumes `GAME_TYPE`, `THREAD_SPLIT_DEPTH`, `CHECKMATE`, `NBESTSYM`, `VCTHREAD` and `FOLDER` without changing search behavior.
 
 ## Analysis and YixinBoard commands
 
