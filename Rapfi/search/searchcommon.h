@@ -120,6 +120,8 @@ struct SearchOptions
     bool pondering = false;
     /// Enable time control information to terminate search.
     bool timeLimit = false;
+    /// Ordinary BEGIN, BOARD or TURN with a fresh balance and no protocol overrides.
+    bool gameMove = false;
 
     /// Output realtime thinking process.
     enum InfoMode : uint8_t {
@@ -133,6 +135,7 @@ struct SearchOptions
     Time     turnTime   = 0;
     Time     matchTime  = 0;
     Time     timeLeft   = 0;
+    Time     increment  = 0;  // Project future credits only. TIME_LEFT supplies the balance.
     uint64_t maxNodes   = 0;  // (0 means no limits)
     int      maxDepth   = 99;
     int      startDepth = 2;

@@ -64,6 +64,10 @@ std::atomic_bool              thinking  = false;
 std::atomic_bool              exiting   = false;
 std::optional<CandidateRange> candRange = std::nullopt;
 
+std::optional<Time> pendingIncrement;
+bool                freshBalance  = false;
+bool                explicitDepth = false;  // Depth options persist across START.
+
 void sendActionAndUpdateBoard(ActionType action, Pos bestMove)
 {
     if (action == ActionType::Move) {
@@ -96,12 +100,26 @@ void sendActionAndUpdateBoard(ActionType action, Pos bestMove)
     }
 }
 
+enum class SearchPurpose { Play, Analyze };
+
 void think(Board                             &board,
+           SearchPurpose                      purpose,
            uint16_t                           multiPV     = 1,
            Search::SearchOptions::BalanceMode balanceMode = Search::SearchOptions::BALANCE_NONE,
            bool                               swapable    = false,
            bool                               disableOpeningQuery = false)
 {
+    // A manager may send the new increment before START or RULE.
+    if (pendingIncrement) {
+        options.increment = *pendingIncrement;
+        pendingIncrement.reset();
+    }
+
+    // Only plan for future increments when the manager reported this turn's balance.
+    options.gameMove = purpose == SearchPurpose::Play && freshBalance && !options.swapable
+                       && !explicitDepth && !candRange;
+    freshBalance     = false;
+
     options.multiPV             = multiPV;
     options.balanceMode         = balanceMode;
     options.swapable            = swapable;
@@ -138,7 +156,8 @@ void think(Board                             &board,
 
         // Subtract used match time
         Time usedTime = now() - startTime;
-        if (options.timeLimit && options.matchTime > 0)
+        if (options.timeLimit && options.matchTime > 0
+            && options.timeLeft != std::numeric_limits<Time>::max())
             options.timeLeft = std::max(options.timeLeft - usedTime, (Time)0);
 
         // Start pondering search if needed. The global board is re-fetched
@@ -174,21 +193,17 @@ void setSearcherMemoryLimit(size_t maxMemSizeKB, size_t memReservedKB)
 
 void setIntegerOption(const std::string &token, int64_t val)
 {
-    if (token == "TIMEOUT_TURN") {
-        options.setTimeControl(val, options.matchTime);
-        if (GUIMode && options.matchTime == 100000000 && options.turnTime == 2000000)
-            options.timeLimit = false;
-    }
-    else if (token == "TIMEOUT_MATCH") {
-        options.setTimeControl(options.turnTime, val);
-        if (GUIMode && options.matchTime == 100000000 && options.turnTime == 2000000)
-            options.timeLimit = false;
-    }
-    else if (token == "TIME_LEFT") {
-        if (val == 2147483647)  // unlimited match time specificed in the protocol
-            options.timeLeft = std::numeric_limits<Time>::max();
+    if (token == "TIMEOUT_TURN" || token == "TIMEOUT_MATCH") {
+        // setTimeControl initializes the balance from the nominal match limit.
+        const Time balance = options.timeLeft;
+        if (token == "TIMEOUT_TURN")
+            options.setTimeControl(val, options.matchTime);
         else
-            options.timeLeft = val;
+            options.setTimeControl(options.turnTime, val);
+        if (freshBalance)
+            options.timeLeft = balance;
+        if (GUIMode && options.matchTime == 100000000 && options.turnTime == 2000000)
+            options.timeLimit = false;
     }
     else if (token == "MAX_MEMORY" || token == "HASH_SIZE" /* Yixin-Board Extension*/) {
         size_t maxMemSizeKB  = val;  // max memory usage in KiB
@@ -210,7 +225,8 @@ void setIntegerOption(const std::string &token, int64_t val)
         setSearcherMemoryLimit(maxMemSizeKB, memReservedKB);
     }
     else if (token == "RULE") {
-        Rule prevRule = options.rule;
+        const Rule prevRule    = options.rule;
+        const auto prevOpening = options.rule.opRule;
         switch (val) {
         case 0: options.rule = {Rule::FREESTYLE, GameRule::FREEOPEN}; break;
         case 1: options.rule = {Rule::STANDARD, GameRule::FREEOPEN}; break;
@@ -229,6 +245,11 @@ void setIntegerOption(const std::string &token, int64_t val)
                                   + Config::GeneralCfg.memoryReservedMB[prevRule] * 1024;
             setSearcherMemoryLimit(maxMemSizeKB,
                                    Config::GeneralCfg.memoryReservedMB[options.rule.rule] * 1024);
+        }
+
+        if (prevRule != options.rule || prevOpening != options.rule.opRule) {
+            options.increment = 0;
+            freshBalance      = false;
         }
 
         // Clear TT if rule is changed
@@ -304,11 +325,11 @@ void setIntegerOption(const std::string &token, int64_t val)
         options.swapable = val == 1;
     }
     else if (token == "MAX_MOVES") {
-        if (val <= 0)
+        if (val <= 0 || val > INT32_MAX)
             val = INT32_MAX;
 
         if (val != options.maxMoves) {
-            options.maxMoves = val;
+            options.maxMoves = static_cast<int>(val);
 
             // We need to clear TT in case of mistaken results stored
             Search::Engine.clear(true);
@@ -342,10 +363,23 @@ void getOption()
 
     upperInplace(token);
 
-    if (token == "MAX_DEPTH")
-        readSingleValue(input, options.maxDepth);
-    else if (token == "START_DEPTH")
-        readSingleValue(input, options.startDepth);
+    if (token == "TIME_LEFT" || token == "TIME_INCREMENT") {
+        // A malformed clock update must not carry a stale balance or increment forward.
+        Time value;
+        if (!readSingleValue(input, value) || value < 0)
+            value = 0;
+        if (token == "TIME_LEFT") {
+            options.timeLeft = value == 2147483647 ? std::numeric_limits<Time>::max() : value;
+            freshBalance     = true;
+        }
+        else
+            pendingIncrement = value;
+    }
+    else if (token == "MAX_DEPTH" || token == "START_DEPTH") {
+        auto &depth = token == "MAX_DEPTH" ? options.maxDepth : options.startDepth;
+        if (readSingleValue(input, depth))
+            explicitDepth = true;
+    }
     else if (token == "MAX_NODE") {
         if (readSingleValue(input, options.maxNodes) && options.maxNodes == ULLONG_MAX)
             options.maxNodes = 0;
@@ -449,6 +483,8 @@ void setDatabase()
 
 void restart(bool clearMemory)
 {
+    options.increment = 0;
+    freshBalance      = false;
     board->newGame(options.rule);
     Search::Engine.clear(clearMemory);
     std::cout << "OK" << std::endl;
@@ -500,7 +536,7 @@ void begin()
     if (board->ply() != 0)
         ERRORL("Board is not empty.");
     else
-        think(*board);
+        think(*board, SearchPurpose::Play);
 }
 
 void turn()
@@ -512,7 +548,7 @@ void turn()
     options.multiPV     = 1;
     options.balanceMode = Search::SearchOptions::BALANCE_NONE;
     board->move(options.rule, *pos);
-    think(*board);
+    think(*board, SearchPurpose::Play);
 }
 
 void getPosition(bool startThink)
@@ -599,7 +635,7 @@ void getPosition(bool startThink)
 
     // Start thinking if needed
     if (startThink)
-        think(*board);
+        think(*board, SearchPurpose::Play);
 }
 
 void getBlock(bool remove = false)
@@ -645,7 +681,7 @@ void getBlock(bool remove = false)
 void nbest()
 {
     std::cin >> options.multiPV;
-    think(*board, std::max<uint16_t>(options.multiPV, 1));
+    think(*board, SearchPurpose::Analyze, std::max<uint16_t>(options.multiPV, 1));
 }
 
 void showForbid()
@@ -699,13 +735,13 @@ void balance(Search::SearchOptions::BalanceMode mode)
     if (board->ply() == 0)
         Opening::expandCandidateHalfBoard(*board);
 
-    think(*board, 1, mode, false, true);
+    think(*board, SearchPurpose::Analyze, 1, mode, false, true);
 }
 
 void searchDefend()
 {
     options.multiPV = board->movesLeft();
-    think(*board, std::max<uint16_t>(options.multiPV, 1));
+    think(*board, SearchPurpose::Analyze, std::max<uint16_t>(options.multiPV, 1));
 }
 
 void swap2board()
@@ -734,7 +770,7 @@ void swap2board()
                   << CoordText {opening[2], board->size(), Config::GeneralCfg.ioCoordMode} << std::endl;
     }
     else {
-        think(*board, 1, Search::SearchOptions::BALANCE_NONE, true);
+        think(*board, SearchPurpose::Analyze, 1, Search::SearchOptions::BALANCE_NONE, true);
     }
 }
 
