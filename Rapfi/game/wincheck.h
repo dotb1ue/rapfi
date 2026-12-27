@@ -107,15 +107,13 @@ inline Value quickWinCheck(const Board &board, int ply, Value beta = VALUE_INFIN
     if (board.p4Count(self, B_FLEX4))
         return mate_in(ply + 3);
 
-    auto block4Count = [&](Color side) {
-        return board.p4Count(side, C_BLOCK4_FLEX3) + board.p4Count(side, D_BLOCK4_PLUS)
-               + board.p4Count(side, E_BLOCK4);
-    };
-
-    // In Renju a provisional foul can hide a legal Black counter-four.
-    // Avoid proving a five-ply win from counts alone in that case.
-    auto hiddenCounter = [&]() {
-        return R == Rule::RENJU && oppo == BLACK && board.p4Count(BLACK, FORBID);
+    // Each square counts only under its strongest pattern. A forced block can
+    // make a flex four or a double four even when there are no single fours.
+    auto mayHaveCounterFour = [&]() {
+        return board.p4Count(oppo, B_FLEX4) || board.p4Count(oppo, C_BLOCK4_FLEX3)
+               || board.p4Count(oppo, D_BLOCK4_PLUS) || board.p4Count(oppo, E_BLOCK4)
+               // In Renju a provisional foul can hide a legal Black counter-four.
+               || (R == Rule::RENJU && oppo == BLACK && board.p4Count(BLACK, FORBID));
     };
 
     // NOTE: a symmetric "opponent has flex four on multiple lines and we have nothing above a
@@ -128,9 +126,7 @@ inline Value quickWinCheck(const Board &board, int ply, Value beta = VALUE_INFIN
     if (R != Rule::RENJU || mate_in(ply + 5) >= beta) {
         // C_BLOCK4_FLEX3 winning type: a block four that simultaneously makes a flex three.
         if (int c_count = board.p4Count(self, C_BLOCK4_FLEX3)) {
-            if (block4Count(oppo) == 0
-                && (R != Rule::RENJU
-                    || (self == WHITE && !board.p4Count(oppo, B_FLEX4) && !hiddenCounter())))
+            if ((R != Rule::RENJU || self == WHITE) && !mayHaveCounterFour())
                 return mate_in(ply + 5);
 
             // Otherwise play out each C_BLOCK4_FLEX3 candidate and check statically whether the
@@ -174,8 +170,7 @@ inline Value quickWinCheck(const Board &board, int ply, Value beta = VALUE_INFIN
     check_flex3_2x:
         // F_FLEX3_2X winning type: a double flex three is unstoppable if the opponent has no
         // block-four or flex-four reply to interrupt it first.
-        if (board.p4Count(self, F_FLEX3_2X) && !board.p4Count(oppo, B_FLEX4)
-            && !block4Count(oppo) && !hiddenCounter())
+        if (board.p4Count(self, F_FLEX3_2X) && !mayHaveCounterFour())
             return mate_in(ply + 5);
     }
 
