@@ -151,8 +151,10 @@ void think(Board                             &board,
         std::lock_guard<std::mutex> lock(protocolMutex);
 #endif
 
-        sendActionAndUpdateBoard(Search::Engine.ctx.resultAction, Search::Engine.ctx.bestMove);
+        // The manager can reply as soon as it reads our move. Accept that command
+        // before publishing the move. The mutex keeps it waiting until the callback ends.
         thinking = false;
+        sendActionAndUpdateBoard(Search::Engine.ctx.resultAction, Search::Engine.ctx.bestMove);
 
         // Subtract used match time
         Time usedTime = now() - startTime;
