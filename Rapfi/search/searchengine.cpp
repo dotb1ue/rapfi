@@ -43,6 +43,47 @@ namespace Search {
 
 namespace {
 
+bool isOrdinaryTurn(const SearchEngine &engine, const SearchOptions &opts, bool ponder)
+{
+#ifdef POLICY_TRAINING
+    if (engine.policyTraceSession())
+        return false;
+#endif
+    return !ponder && !opts.analysis && !engine.dbStorage() && !opts.swapable && !opts.balanceMode
+           && opts.blockMoves.empty() && opts.multiPV == 1 && opts.strengthLevel == 100;
+}
+
+/// Match the played line, including move order and colours on reconstructed boards.
+bool followsPreviousMove(const SearchContext &ctx,
+                         const Board         &previous,
+                         const Board         &next,
+                         const SearchOptions &options)
+{
+    const auto &prev = ctx.options;
+    if (prev.rule.rule != options.rule.rule || prev.rule.opRule != options.rule.opRule
+        || prev.maxMoves != options.maxMoves || prev.drawResult != options.drawResult
+        || previous.size() != next.size() || !previous.ply() || next.ply() != previous.ply() + 2
+        || previous.passMoveCount() || next.passMoveCount()
+        || previous.sideToMove() != next.sideToMove() || next.sideToMove() != (next.ply() & 1)
+        || next.getRecentMove(1) != ctx.bestMove)
+        return false;
+
+    for (int i = 0; i < next.ply(); ++i) {
+        Pos pos = next.getHistoryMove(i);
+        if (next.get(pos) != (i & 1))
+            return false;
+        // Occupied cells preserve their pre-move patterns. Start cold on a possible
+        // Renju foul, including ambiguous double threes, without replaying the game.
+        if (options.rule == RENJU && !(i & 1) && next.pattern4(pos, BLACK) == FORBID)
+            return false;
+        if (i < previous.ply()
+            && (previous.getHistoryMove(i) != pos || previous.get(pos) != (i & 1)))
+            return false;
+    }
+
+    return true;
+}
+
 /// Generate the root move list for the main thread from the current board
 /// position and options: applies block-move filtering, balance2 move pair
 /// expansion, and root symmetry filtering.
@@ -182,10 +223,11 @@ DatabaseSearchParams DatabaseSearchParams::captureFromConfig()
     return p;
 }
 
-void SearchContext::reset(const SearchOptions &opts, bool ponder)
+void SearchContext::reset(const SearchOptions &opts, bool ponder, bool continued)
 {
     options                  = opts;
     inPonder                 = ponder;
+    continuedTurn            = continued;
     callsCnt                 = 0;
     startPonderAfterThinking = false;
     resultAction             = ActionType::Move;
@@ -325,6 +367,7 @@ Board &SearchEngine::prepareTraceBoard(const Board &position, const SearchOption
 {
     waitForIdle();
     completedRootSearch = false;
+    completedScoredTurn = false;
     ctx.options         = options;
     main()->setBoardAndEvaluator(position, false);
     return *main()->board;
@@ -342,13 +385,18 @@ void SearchEngine::startThinking(const Board          &board,
     waitForIdle();
     stopReason.store(StopReason::Running, std::memory_order_relaxed);
 
-    // Reset the search context and clean up main thread state
-    ctx.reset(options, inPonder);
+    // Compare the previous result and board before replacing either. Consume both
+    // checkpoints even if setup fails or the new root needs no search.
+    const bool allowContinuation = completedRootSearch;
+    const bool continuedTurn     = completedScoredTurn && main()->board
+                                   && isOrdinaryTurn(*this, options, inPonder)
+                                   && followsPreviousMove(ctx, *main()->board, board, options);
+    completedRootSearch = false;
+    completedScoredTurn = false;
+    ctx.reset(options, inPonder, continuedTurn);
     main()->clear();
 
     // Clone the input board to main thread and update evaluator
-    const bool allowContinuation = completedRootSearch;
-    completedRootSearch          = false;  // A failed setup or search cannot arm the next root.
     main()->setBoardAndEvaluator(board, allowContinuation);
 
     // Expand board candidate if needed
@@ -487,19 +535,23 @@ void SearchEngine::runSearch(SearchThread &main)
                      {main.board->ply(), main.board->movesLeft()});
 
     // Run the algorithm's main search routine and finalize its result
-    if (const RootMove *finalMove = searcher()->searchMain(main))
+    const RootMove *finalMove = searcher()->searchMain(main);
+    if (finalMove)
         finalizeResult(main, *finalMove);
 
-    completedRootSearch = stopReason.load(std::memory_order_relaxed) != StopReason::Interrupted;
+    // A soft stop may interrupt a helper mid-iteration. Rebuild its evaluator
+    // while allowing workers with a completed depth to keep ordering history.
+    const auto reason = stopReason.load(std::memory_order_relaxed);
+    completedRootSearch =
+        reason == StopReason::Running || (reason == StopReason::SoftLimit && size() == 1);
+    completedScoredTurn = main.searchData && reason != StopReason::Interrupted && finalMove
+                          && finalMove->value > -VALUE_INFINITE && finalMove->value < VALUE_INFINITE
+                          && ctx.resultAction == ActionType::Move
+                          && isOrdinaryTurn(*this, ctx.options, ctx.inPonder);
 }
 
 void SearchEngine::stopAfterIteration()
 {
-    if (size() != 1) {
-        stopThinking();
-        return;
-    }
-
     // A hard or external stop takes precedence, including during final reporting.
     auto running = StopReason::Running;
     stopReason.compare_exchange_strong(running, StopReason::SoftLimit, std::memory_order_relaxed);
@@ -515,6 +567,7 @@ void SearchEngine::clear(bool clearAllMemory)
     // searcher mutates state they still read (TT, reduction tables).
     waitForIdle();
 
+    completedScoredTurn = false;
     if (searcher())
         searcher()->clear(*this, clearAllMemory);
 }

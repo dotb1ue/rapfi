@@ -122,6 +122,8 @@ struct SearchOptions
     bool timeLimit = false;
     /// Ordinary BEGIN, BOARD or TURN with a fresh balance and no protocol overrides.
     bool gameMove = false;
+    /// Explicit analysis requests must not share move history with game turns.
+    bool analysis = false;
     /// MAX_MEMORY includes auxiliary storage even if HASH_SIZE is specified later.
     bool memoryLimited = false;
 

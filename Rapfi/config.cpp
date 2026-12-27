@@ -503,6 +503,7 @@ void Config::readModel(const cpptoml::table &t, PendingConfig &pending)
     else {
         // Inline TOML definitions carry neither threat tables nor compact policy rows.
         // Reset both before applying the retained built-in/table definitions.
+        Search::Engine.invalidateTurnHistory();
         Evaluation::resetPolicyCross();
         std::memset(Evaluation::EVALS_THREAT, 0, sizeof(Evaluation::EVALS_THREAT));
 
@@ -933,6 +934,7 @@ bool Config::loadModel(std::istream &inStream)
 
     // A protocol LOADMODEL can arrive while a stopped ponder search is still draining.
     Search::Engine.waitForIdle();
+    Search::Engine.invalidateTurnHistory();
     std::memcpy(Evaluation::EVALS, model.evals, sizeof(model.evals));
     std::memcpy(Evaluation::EVALS_THREAT, model.evalsThreat, sizeof(model.evalsThreat));
     std::memcpy(Evaluation::P4SCORES, model.scores, sizeof(model.scores));

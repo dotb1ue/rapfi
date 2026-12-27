@@ -91,6 +91,8 @@ struct SearchContext
     SearchOptions options;
     /// Is in pondering mode? (read by the protocol thread while search runs)
     std::atomic_bool inPonder;
+    /// This root extends the last scored turn by our chosen move and one reply.
+    bool continuedTurn = false;
 
     // --- Shared per-search state ---
     /// Time controller of this search (init'd once per search)
@@ -112,7 +114,7 @@ struct SearchContext
     Pos bestMove;
 
     /// Reset the context for a new search (the startThinking path).
-    void reset(const SearchOptions &opts, bool ponder);
+    void reset(const SearchOptions &opts, bool ponder, bool continued = false);
     /// Check exit condition (time/nodes) and set the engine's terminate flag.
     /// Main search thread only; throttled by callsCnt.
     void checkExit(uint32_t elapsedCalls = 1);
@@ -156,6 +158,7 @@ private:
     std::vector<std::unique_ptr<SearchThread>> threads_;
     std::atomic<StopReason>                    stopReason {StopReason::Running};
     bool                                       completedRootSearch = false;
+    bool                                       completedScoredTurn = false;
     EvaluatorMaker                             evaluatorMaker;
     uint64_t                                   evaluatorVersion = 0;
     std::unique_ptr<Searcher>                  searcherPtr;
@@ -213,6 +216,8 @@ public:
     void stopAfterIteration();
     /// Clear all threads state, searcher state and engine state for a new game.
     void clear(bool clearAllMemory);
+    /// Discard learned ordering when an idle engine changes its model in place.
+    void invalidateTurnHistory() { completedScoredTurn = false; }
 
     // Thread container accessors (composition over the private thread vector)
     auto   begin() { return threads_.begin(); }

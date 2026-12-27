@@ -117,7 +117,8 @@ public:
         const Continuations::Entry *followUp;
     };
 
-    void clear(Rule rule);
+    /// Reset per-root scores and weights. Only the two graded lags can carry over.
+    void clear(Rule rule, bool keepContinuations = false);
     void update(const Board &board, Pos pos, MoveHistoryType type, int bonus);
     Rows continuationRows(const Board &board) const;
 

@@ -340,6 +340,9 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
 
 void ABSearchData::clearData(SearchThread &th)
 {
+    // A helper may have been stopped before finishing its first iteration.
+    const bool keepContinuations = th.engine.ctx.continuedTurn && completedDepth > 0;
+
     multiPv         = 1;
     pvIdx           = 0;
     rootDepth       = 0;
@@ -351,7 +354,7 @@ void ABSearchData::clearData(SearchThread &th)
     pvNodeCounters.reset();
 #endif
     policyCache.entries.reset();
-    mainHistory.clear(th.options().rule);
+    mainHistory.clear(th.options().rule, keepContinuations);
     counterMoveHistory.init(std::make_pair(Pos::NONE, NONE));
 }
 

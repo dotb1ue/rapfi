@@ -50,10 +50,11 @@ static_assert(std::numeric_limits<int>::max() >= 1LL * 10692 * 2048);
 
 namespace Search {
 
-void MainHistory::clear(Rule rule)
+void MainHistory::clear(Rule rule, bool keepContinuations)
 {
     raw.init(0);
-    continuations.init(0);
+    if (!keepContinuations)
+        continuations.init(0);
     std::memset(bonuses, 0, sizeof(bonuses));
     for (Color side : {BLACK, WHITE}) {
         const int table = historyTableIndex(rule, side);

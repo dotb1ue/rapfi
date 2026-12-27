@@ -120,6 +120,7 @@ void think(Board                             &board,
                        && !explicitDepth && !candRange;
     freshBalance     = false;
 
+    options.analysis            = purpose == SearchPurpose::Analyze;
     options.multiPV             = multiPV;
     options.balanceMode         = balanceMode;
     options.swapable            = swapable;
