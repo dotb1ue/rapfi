@@ -23,41 +23,52 @@
 #include "board.h"
 #include "scopedmove.h"
 
+/// Line pattern at an offset from a hypothetical Freestyle attack on an empty square.
+inline Pattern2x
+freestylePatternAfterAttack(const Board &board, Pos pos, Color self, int dir, int offset)
+{
+    constexpr int radius = PatternConfig::HalfLineLen<FREESTYLE>;
+    uint64_t      line = board.getKeyAt<FREESTYLE>(pos, dir) ^ (uint64_t(1 + self) << (2 * radius));
+    return PatternConfig::lookupPattern<FREESTYLE>(rotr(line, 2 * offset));
+}
+
+/// Offset of the unique five-completing reply on the block-four line of a Freestyle four-three.
+inline int freestyleFourCompletionOffset(const Board &board, Pos pos, Color self, int dir)
+{
+    auto candidate = [&](int step) {
+        for (int i = 1; i <= PatternConfig::HalfLineLen<FREESTYLE>; i++) {
+            int   offset = i * step;
+            Pos   reply  = pos + offset * DIRECTION[dir];
+            Color piece  = board.get(reply);
+            if (piece != self)
+                return piece == EMPTY && board.pattern(reply, self, dir) >= B4 ? offset : 0;
+        }
+        return 0;
+    };
+
+    // Both rays can contain a four before the attack. Only one completes this five.
+    int left = candidate(-1), right = candidate(1);
+    assert(left || right);
+    if (left && (!right || freestylePatternAfterAttack(board, pos, self, dir, left)[self] == F5))
+        return left;
+    return right;
+}
+
 /// A freestyle four-three has one block-four line and a unique winning completion on it.
 /// Only that direction changes at the forced reply when the attacker plays the four-three.
 inline bool freestyleFourThreeHasCounterFour(const Board &board, Pos pos, Color self)
 {
-    constexpr int radius = PatternConfig::HalfLineLen<FREESTYLE>;
     for (int dir = 0; dir < 4; dir++) {
         Pattern threat = board.pattern(pos, self, dir);
         if (threat != B4 && threat != B4S)
             continue;
 
-        auto completionOffset = [&](int step) {
-            for (int i = 1; i <= radius; i++) {
-                int   offset = i * step;
-                Pos   reply  = pos + offset * DIRECTION[dir];
-                Color piece  = board.get(reply);
-                if (piece != self)
-                    return piece == EMPTY && board.pattern(reply, self, dir) >= B4 ? offset : 0;
-            }
-            return 0;
-        };
-        auto afterAttack = [&](int offset) {
-            uint64_t line =
-                board.getKeyAt<FREESTYLE>(pos, dir) ^ (uint64_t(1 + self) << (2 * radius));
-            return PatternConfig::lookupPattern<FREESTYLE>(rotr(line, 2 * offset));
-        };
-
-        // The winning reply itself makes a four before the attack. If both rays qualify,
-        // one of the cached fours may instead complete a different five on the same line.
-        int left = completionOffset(-1), right = completionOffset(1);
-        assert(left || right);
-        int offset = !left || (right && afterAttack(left)[self] != F5) ? right : left;
+        int offset = freestyleFourCompletionOffset(board, pos, self, dir);
         Pos reply  = pos + offset * DIRECTION[dir];
         if (board.pattern4(reply, ~self) < E_BLOCK4)
             return false;
-        if (board.pattern(reply, ~self, dir) < B4 || afterAttack(offset)[~self] >= B4)
+        if (board.pattern(reply, ~self, dir) < B4
+            || freestylePatternAfterAttack(board, pos, self, dir, offset)[~self] >= B4)
             return true;
         for (int other = 0; other < 4; other++)
             if (other != dir && board.pattern(reply, ~self, other) >= B4)

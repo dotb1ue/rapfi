@@ -21,6 +21,7 @@
 #include "board.h"
 #include "pattern.h"
 #include "scopedmove.h"
+#include "wincheck.h"
 
 #include <algorithm>
 #include <optional>
@@ -540,6 +541,9 @@ ScoredMove *findF3LineDefence(const Board &board,
 template <Rule R>
 Pos findB4InLine(const Board &board, Color oppo, Pos b4Pos, int dir)
 {
+    if constexpr (R == FREESTYLE)
+        return b4Pos + freestyleFourCompletionOffset(board, b4Pos, oppo, dir) * DIRECTION[dir];
+
     // F4 in Renju is judged as OL, but it should be a valid defence
     auto checkRenjuF4 = [dir, &board](Pos pos) {
         auto      lineKey = board.getKeyAt<Rule::STANDARD>(pos, dir);
@@ -568,7 +572,7 @@ Pos findB4InLine(const Board &board, Color oppo, Pos b4Pos, int dir)
         else if (piece == EMPTY
                  && (board.pattern(pos, oppo, dir) == B4 || board.pattern(pos, oppo, dir) == B4S
                      || R == RENJU && board.pattern4(pos, oppo) == FORBID && checkRenjuF4(pos))) {
-            if (R == FREESTYLE || checkNotOverlineB4(pos))
+            if (checkNotOverlineB4(pos))
                 return pos;
         }
         break;
