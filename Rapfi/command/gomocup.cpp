@@ -172,39 +172,25 @@ void setSearcherMemoryLimit(size_t maxMemSizeKB, size_t memReservedKB)
     Search::Engine.searcher()->setMemoryLimit(memLimitKB);
 }
 
-void getOption()
+void setIntegerOption(const std::string &token, int64_t val)
 {
-    std::string token, str;
-    int64_t     val;
-
-    std::cin >> token;
-
-    if (Tuning::TuneMap::tryReadOption(token, std::cin))
-        return;
-
-    upperInplace(token);
-
     if (token == "TIMEOUT_TURN") {
-        std::cin >> val;
         options.setTimeControl(val, options.matchTime);
         if (GUIMode && options.matchTime == 100000000 && options.turnTime == 2000000)
             options.timeLimit = false;
     }
     else if (token == "TIMEOUT_MATCH") {
-        std::cin >> val;
         options.setTimeControl(options.turnTime, val);
         if (GUIMode && options.matchTime == 100000000 && options.turnTime == 2000000)
             options.timeLimit = false;
     }
     else if (token == "TIME_LEFT") {
-        std::cin >> val;
         if (val == 2147483647)  // unlimited match time specificed in the protocol
             options.timeLeft = std::numeric_limits<Time>::max();
         else
             options.timeLeft = val;
     }
     else if (token == "MAX_MEMORY" || token == "HASH_SIZE" /* Yixin-Board Extension*/) {
-        std::cin >> val;
         size_t maxMemSizeKB  = val;  // max memory usage in KiB
         size_t memReservedKB = 0;
 
@@ -224,8 +210,6 @@ void getOption()
         setSearcherMemoryLimit(maxMemSizeKB, memReservedKB);
     }
     else if (token == "RULE") {
-        std::cin >> val;
-
         Rule prevRule = options.rule;
         switch (val) {
         case 0: options.rule = {Rule::FREESTYLE, GameRule::FREEOPEN}; break;
@@ -256,19 +240,7 @@ void getOption()
     /////////////////////////////////////////////////
     // Yixin - Board Extension
     /////////////////////////////////////////////////
-    else if (token == "MAX_DEPTH") {
-        std::cin >> options.maxDepth;
-    }
-    else if (token == "START_DEPTH") {
-        std::cin >> options.startDepth;
-    }
-    else if (token == "MAX_NODE") {
-        std::cin >> options.maxNodes;
-        if (options.maxNodes == ULLONG_MAX)
-            options.maxNodes = 0;
-    }
     else if (token == "SHOW_DETAIL") {
-        std::cin >> val;
         switch (val) {
         default: MESSAGEL("Unknown show_detail, setting to 0."); [[fallthrough]];
         case 0: options.infoMode = Search::SearchOptions::INFO_NONE; break;
@@ -278,8 +250,6 @@ void getOption()
         }
     }
     else if (token == "CAUTION_FACTOR") {
-        std::cin >> val;
-
         auto prevCandRange = candRange;
 
         switch (val) {
@@ -308,27 +278,15 @@ void getOption()
         }
     }
     else if (token == "THREAD_NUM") {
-        std::cin >> val;
         val = std::max<int64_t>(val, 1);
         if (Search::Engine.size() != val) {
             Search::Engine.setNumThreads(val);
         }
     }
     else if (token == "PONDERING") {
-        std::cin >> val;
         options.pondering = val == 1;
     }
-    // Protocol-required no-ops: these Gomocup/Yixin-Board options are accepted
-    // (their value must be consumed from the stream) but deliberately ignored.
-    else if (token == "GAME_TYPE" || token == "TIME_INCREMENT" || token == "THREAD_SPLIT_DEPTH"
-             || token == "CHECKMATE" || token == "NBESTSYM" || token == "VCTHREAD") {
-        std::cin >> val;
-    }
-    else if (token == "FOLDER") {
-        std::cin >> str;  // persistent folder path, deliberately ignored
-    }
     else if (token == "USEDATABASE") {
-        std::cin >> val;
         if (val != 1)
             Search::Engine.setupDatabase(nullptr);
         else if (!Search::Engine.dbStorage()) {
@@ -340,18 +298,12 @@ void getOption()
     // Other Extension
     /////////////////////////////////////////////////
     else if (token == "DATABASE_READONLY") {
-        std::cin >> val;
         Database::DatabaseCfg.search.readonlyMode = val == 1;
     }
     else if (token == "SWAPABLE") {
-        std::cin >> val;
         options.swapable = val == 1;
     }
-    else if (token == "STRENGTH") {
-        std::cin >> options.strengthLevel;
-    }
     else if (token == "MAX_MOVES") {
-        std::cin >> val;
         if (val <= 0)
             val = INT32_MAX;
 
@@ -363,8 +315,6 @@ void getOption()
         }
     }
     else if (token == "DRAW_RESULT") {
-        std::cin >> val;
-
         auto prevDrawResult = options.drawResult;
 
         switch (val) {
@@ -379,22 +329,56 @@ void getOption()
             Search::Engine.clear(true);
         }
     }
-    else if (token == "EVALUATOR_DRAW_BLACK_WINRATE") {
-        std::cin >> Evaluation::EvalCfg.drawBlackWinRate;
-        Evaluation::EvalCfg.drawBlackWinRate =
-            std::clamp(Evaluation::EvalCfg.drawBlackWinRate, 0.0f, 1.0f);
+}
+
+void getOption()
+{
+    // Keep missing values, unknown options and failed extractions local to this INFO line.
+    std::string line, token;
+    std::getline(std::cin, line);
+    std::istringstream input(line);
+    if (!(input >> token) || Tuning::TuneMap::tryReadOption(token, input))
+        return;
+
+    upperInplace(token);
+
+    if (token == "MAX_DEPTH")
+        readSingleValue(input, options.maxDepth);
+    else if (token == "START_DEPTH")
+        readSingleValue(input, options.startDepth);
+    else if (token == "MAX_NODE") {
+        if (readSingleValue(input, options.maxNodes) && options.maxNodes == ULLONG_MAX)
+            options.maxNodes = 0;
     }
-    else if (token == "EVALUATOR_DRAW_RATIO") {
-        std::cin >> Evaluation::EvalCfg.drawRatio;
-        Evaluation::EvalCfg.drawRatio = std::clamp(Evaluation::EvalCfg.drawRatio, 0.0f, 1.0f);
+    else if (token == "STRENGTH")
+        readSingleValue(input, options.strengthLevel);
+    else if (token == "EVALUATOR_DRAW_BLACK_WINRATE" || token == "EVALUATOR_DRAW_RATIO") {
+        float value;
+        if (readSingleValue(input, value)) {
+            auto &setting = token == "EVALUATOR_DRAW_BLACK_WINRATE"
+                                ? Evaluation::EvalCfg.drawBlackWinRate
+                                : Evaluation::EvalCfg.drawRatio;
+            setting       = std::clamp(value, 0.0f, 1.0f);
+        }
     }
     else if (token == "SEARCH_TYPE") {
-        std::cin >> str;
-        Search::Engine.setupSearcher(Search::createSearcher(str));
+        std::string name;
+        if (!readSingleValue(input, name))
+            return;
+
+        // The config factory falls back to alpha-beta for unknown names.
+        upperInplace(name);
+        if (name != "ALPHABETA" && name != "MCTS")
+            return;
+
+        Search::Engine.setupSearcher(Search::createSearcher(name));
         Search::Engine.clear(true);
     }
     else {
-        MESSAGEL("Unknown Info Parameter: " << token);
+        // Unused options (e.g. FOLDER and GAME_TYPE) and unknown keys need no handler.
+        int64_t val;
+        if (readSingleValue(input, val))
+            setIntegerOption(token, val);
     }
 }
 

@@ -66,7 +66,9 @@ Wait for `OK` after `START`. Here Rapfi plays Black. `YXNBEST` starts the search
 
 ## Search controls
 
-Send `INFO name value` while idle. Set search type before applying its memory budget. For example, `INFO SEARCH_TYPE alphabeta` selects the default search.
+Send each `INFO name value` on its own line while idle. Rapfi ignores unknown options. A missing value, a malformed number, an unsupported search type or an extra field leaves the setting unchanged.
+
+Set search type before applying its memory budget. For example, `INFO SEARCH_TYPE alphabeta` selects the default search.
 
 | Name | Value and effect |
 | --- | --- |

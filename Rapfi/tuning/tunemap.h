@@ -103,7 +103,7 @@ class TuneMap
             if constexpr (std::is_enum_v<T>) {
                 using ValType = std::underlying_type_t<T>;
                 ValType newValue;
-                if (is >> newValue) {
+                if (readSingleValue(is, newValue)) {
                     newValue = std::clamp<ValType>(newValue,
                                                    static_cast<ValType>(range.first),
                                                    static_cast<ValType>(range.second));
@@ -118,7 +118,7 @@ class TuneMap
                 // parameters; parse the whole token as a double and round to
                 // the nearest integer, which keeps the sign correct
                 double parsedValue;
-                if (is >> parsedValue) {
+                if (readSingleValue(is, parsedValue)) {
                     // Clamp before narrowing so the conversion to T cannot overflow
                     parsedValue = std::clamp(parsedValue,
                                              static_cast<double>(range.first),

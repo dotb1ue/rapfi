@@ -26,6 +26,17 @@
 #include <utility>
 #include <vector>
 
+/// Parse one value from a bounded stream, leaving the destination unchanged on failure.
+template <typename T>
+bool readSingleValue(std::istream &input, T &value)
+{
+    T parsed;
+    if (!(input >> parsed) || !(input >> std::ws).eof())
+        return false;
+    value = std::move(parsed);
+    return true;
+}
+
 // -------------------------------------------------
 // Synchronised output
 
