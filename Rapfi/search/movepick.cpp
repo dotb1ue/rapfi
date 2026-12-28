@@ -960,7 +960,7 @@ top:
         curMove = moves;
         endMove = generate<DEFEND_FOUR>(board, curMove);
         endMove = generateVCFMoves(rule, board, endMove);
-        scoreAndSortMoves<MAIN_HISTORY>();
+        scoreAndSortMoves<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>();
 
         stage = ALLMOVES;
         goto top;
@@ -977,7 +977,7 @@ top:
         }
 
         endMove = generateVCFMoves(rule, board, endMove);
-        scoreAndSortMoves<MAIN_HISTORY>();
+        scoreAndSortMoves<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>();
 
         stage = ALLMOVES;
         goto top;
