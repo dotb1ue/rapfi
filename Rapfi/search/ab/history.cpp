@@ -107,11 +107,14 @@ void HistoryTracker::addSearchedMove(Pos move, Pos currentBestMove)
         return;
 
     Color self = board.sideToMove(), oppo = ~self;
-    bool  oppo4 = board.p4Count(oppo, A_FIVE) || board.p4Count(oppo, B_FLEX4);
+    bool  oppo5 = board.p4Count(oppo, A_FIVE);
 
-    if (searchStack->moveP4[self] >= H_FLEX3 && attackCount < MAX_ATTACKS)
+    // Singular exclusion reuses the frame. Classify open-four replies after undo.
+    Pattern4 selfP4 = !oppo5 && board.p4Count(oppo, B_FLEX4) ? board.pattern4(move, self)
+                                                             : searchStack->moveP4[self];
+    if (selfP4 >= H_FLEX3 && attackCount < MAX_ATTACKS)
         attacksSearched[attackCount++] = move;
-    else if (!oppo4 && searchStack->moveP4[self] < H_FLEX3 && quietCount < MAX_QUIETS)
+    else if (!oppo5 && selfP4 < H_FLEX3 && quietCount < MAX_QUIETS)
         quietsSearched[quietCount++] = move;
 }
 
@@ -126,8 +129,12 @@ void HistoryTracker::updateBestmoveStats(Depth depth, Pos bestMove, Value bestVa
     if (selfP4 >= H_FLEX3) {
         searchData->mainHistory.update(board, bestMove, HIST_ATTACK, bonus);
     }
-    else if (!oppo4 && selfP4 < H_FLEX3) {
-        updateQuietStats(bestMove, bonus);
+    else if (!oppo5) {
+        // Learn from defenses without making a tactical block a quiet killer.
+        if (oppo4)
+            searchData->mainHistory.update(board, bestMove, HIST_QUIET, bonus);
+        else
+            updateQuietStats(bestMove, bonus);
 
         // Decrease stats for all the other played non-best quiet moves
         for (int i = 0; i < quietCount; i++)
