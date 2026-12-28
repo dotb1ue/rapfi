@@ -313,7 +313,12 @@ bool useGameClock(const SearchThread &th)
            && SearchCfg.maxSearchDepth == SearchConfig {}.maxSearchDepth;
 }
 
-void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue, Depth depth);
+void aspirationSearch(Rule         rule,
+                      Board       &board,
+                      SearchStack *ss,
+                      Value        prevValue,
+                      Depth        depth,
+                      Time         retryLimit);
 template <NodeType NT = PV>
 Value search(Rule         rule,
              Board       &board,
@@ -532,6 +537,7 @@ void ABSearcher::search(SearchThread &th)
     Value          bestValue           = -VALUE_INFINITE;
     Pos            lastBestMove        = Pos::NONE;
     Depth          lastMoveChangeDepth = 0;
+    Time           retryLimit          = 0;
     float          timeReduction = 1.0f, totalBestMoveChanges = 0.0f;
     Depth          firstMateDepth = 0, firstSingularDepth = 0;
     SearchThread  *mainThread = (&th == th.engine.main() ? th.engine.main() : nullptr);
@@ -600,7 +606,8 @@ void ABSearcher::search(SearchThread &th)
                              *th.board,
                              stackArray.rootStack(),
                              th.rootMoves[sd.pvIdx].previousValue,
-                             depth);
+                             depth,
+                             retryLimit);
 
             // Send out various information to GUI
             if (mainThread) {
@@ -629,6 +636,16 @@ void ABSearcher::search(SearchThread &th)
 
         // Update the best eval and best move.
         bestValue = th.rootMoves[0].value;
+
+        // An interrupted iteration has no new completed depth. A hard stop can
+        // still change the leading move or its continuation.
+        if (sd.gameClock && th.engine.isTerminating()) {
+            const RootMove &best = th.rootMoves[0];
+            if (best.pv.front() != lastBestMove || best.pv != best.previousPv)
+                ctx.printer.printInterruptedLine(th);
+            break;
+        }
+
         if (th.rootMoves[0].pv[0] != lastBestMove) {
             lastBestMove        = th.rootMoves[0].pv[0];
             lastMoveChangeDepth = depth;
@@ -671,17 +688,23 @@ void ABSearcher::search(SearchThread &th)
             // Count only whole plies since the last change, even when it fell on a half ply.
             const int stablePlies = int(depth - lastMoveChangeDepth);
 
-            // Stop the search if exceeds time limit (do not stop in inPonder mode)
-            if (ctx.timectl.checkStop({sd.rootDepth,
-                                       sd.rootDepth - stablePlies,
-                                       bestValue,
-                                       previousBestValue,
-                                       previousTimeReduction,
-                                       totalBestMoveChanges / th.engine.size(),
-                                       th.rootMoves.front().numNodes,
-                                       th.numNodes.load(std::memory_order_relaxed)},
-                                      timeReduction)
-                && !ctx.inPonder) {
+            const Time limit = ctx.timectl.iterationLimit(
+                {sd.rootDepth,
+                 sd.rootDepth - stablePlies,
+                 bestValue,
+                 previousBestValue,
+                 previousTimeReduction,
+                 totalBestMoveChanges / th.engine.size(),
+                 th.rootMoves.front().numNodes,
+                 th.numNodes.load(std::memory_order_relaxed)},
+                timeReduction);
+
+            // Only a settled leader can end the next iteration between aspiration searches.
+            retryLimit = sd.gameClock && sd.rootDepth >= 6 && stablePlies >= 4
+                             && th.rootMoves.size() > 1 && std::abs(bestValue) < VALUE_MATE_IN_MAX_PLY
+                           ? limit
+                           : 0;
+            if (ctx.timectl.elapsed() >= limit && !ctx.inPonder) {
                 // Start pondering after foreground searching naturally ended
                 ctx.markPonderingAvailable();
                 th.engine.stopAfterIteration();
@@ -787,7 +810,12 @@ namespace {
 
 /// The aspiration window search loop. First start with a small aspiration window, in the case
 /// of a fail high/low, re-search with a bigger window until we don't fail high/low anymore.
-void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue, Depth depth)
+void aspirationSearch(Rule         rule,
+                      Board       &board,
+                      SearchStack *ss,
+                      Value        prevValue,
+                      Depth        depth,
+                      Time         retryLimit)
 {
     assert(rule < RULE_NB);
 
@@ -796,6 +824,9 @@ void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue,
     ABSearchData  *searchData  = thisThread->searchDataAs<ABSearchData>();
     SearchContext &ctx         = thisThread->engine.ctx;
     int            failHighCnt = 0;
+    const RootMove &previous = thisThread->rootMoves[searchData->pvIdx];
+    const Pos       leader   = previous.pv.front();
+    const int       selDepth = previous.selDepth;
 
     // Reset aspiration window starting size if aspiration windows is enabled and
     // we are not in balance move mode (no aspiration window for balance move mode).
@@ -836,8 +867,25 @@ void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue,
         if (thisThread->engine.isTerminating())
             break;
 
+        RootMove &move = thisThread->rootMoves[searchData->pvIdx];
+        if (retryLimit && (move.pv.front() != leader || std::abs(value) >= VALUE_MATE_IN_MAX_PLY
+                           || std::abs(move.value) >= VALUE_MATE_IN_MAX_PLY))
+            retryLimit = 0;
+
+        // A high bound above the settled score still favors the same move. Keep the
+        // completed PV and score for reporting and the next turn's clock feedback.
+        if (retryLimit && value >= beta && beta > prevValue && ctx.timectl.elapsed() >= retryLimit) {
+            if (thisThread->engine.stopAfterIteration()) {
+                move.value    = prevValue;
+                move.pv       = move.previousPv;
+                move.selDepth = selDepth;
+                ctx.markPonderingAvailable();
+            }
+            break;
+        }
+
         // Update current move's sel depth
-        thisThread->rootMoves[searchData->pvIdx].selDepth = thisThread->selDepth;
+        move.selDepth = thisThread->selDepth;
 
         // Print value out of window result
         if (value <= alpha || value >= beta)
@@ -1976,8 +2024,10 @@ moves_loop:
                     extension = 1.0f;
             }
             // Multi-cut pruning: we also failed high on a reduced search without ttMove.
-            else if (singularBeta >= beta)
-                return beta;
+            else if (singularBeta >= beta) {
+                // Preserve the multi-cut threshold for callers that use the fail-high margin.
+                return searchData->gameClock && beta > VALUE_MATED_IN_MAX_PLY ? singularBeta : beta;
+            }
             // Reduce if we are likely to fail high.
             else if (ttValue >= beta)
                 extension = -SE_REDUCTION_FH;

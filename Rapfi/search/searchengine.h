@@ -213,7 +213,8 @@ public:
     /// Notify all threads to stop thinking immediately.
     void stopThinking() { stopReason.store(StopReason::Interrupted, std::memory_order_relaxed); }
     /// End a completed alpha-beta iteration at its soft time limit (main worker only).
-    void stopAfterIteration();
+    /// Return true if this call registered the soft stop before an interruption.
+    bool stopAfterIteration();
     /// Clear all threads state, searcher state and engine state for a new game.
     void clear(bool clearAllMemory);
     /// Discard learned ordering when an idle engine changes its model in place.

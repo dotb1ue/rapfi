@@ -550,11 +550,12 @@ void SearchEngine::runSearch(SearchThread &main)
                           && isOrdinaryTurn(*this, ctx.options, ctx.inPonder);
 }
 
-void SearchEngine::stopAfterIteration()
+bool SearchEngine::stopAfterIteration()
 {
     // A hard or external stop takes precedence, including during final reporting.
     auto running = StopReason::Running;
-    stopReason.compare_exchange_strong(running, StopReason::SoftLimit, std::memory_order_relaxed);
+    return stopReason.compare_exchange_strong(running, StopReason::SoftLimit,
+                                              std::memory_order_relaxed);
 }
 
 void SearchEngine::clear(bool clearAllMemory)

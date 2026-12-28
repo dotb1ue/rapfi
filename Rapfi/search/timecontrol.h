@@ -60,11 +60,11 @@ public:
     /// Adjust a foreground alpha-beta game clock before launching workers.
     void planIncrement(Rule rule, Time turnTime, Time bank, Time inc, MoveParams params);
 
-    /// Check if we need to stop iterating deepening at this depth.
+    /// Compute the soft time limit from the last completed iteration.
     /// @param[in] params The time parameters from last iteration.
     /// @param[out] timeReduction Record how much time is saved in the last move.
-    /// @return True if we should stop the search.
-    bool checkStop(IterParams params, float &timeReduction) const;
+    /// @return Elapsed time at which the main thread should stop.
+    Time iterationLimit(IterParams params, float &timeReduction) const;
 
     /// Check if the optimum turn time has been used up. This is the simple
     /// per-playout stop condition used by the MCTS search.

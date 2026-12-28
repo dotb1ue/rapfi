@@ -66,6 +66,8 @@ struct SearchPrinter
                           uint64_t           pvNodes);
     /// Print when one iterative depth completes.
     void printDepthCompletes(SearchThread &th, const TimeControl &tc, int rootDepth);
+    /// Show a changed leader without marking its interrupted iteration complete.
+    void printInterruptedLine(const SearchThread &th);
     /// Print root moves after some visits completed. (MCTS)
     void printRootMoves(SearchThread &th, const TimeControl &tc, size_t numRootMovesToDisplay);
     /// Print when search finishes.

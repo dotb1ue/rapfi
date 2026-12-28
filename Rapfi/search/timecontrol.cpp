@@ -122,11 +122,11 @@ void TimeControl::planIncrement(Rule rule, Time turnTime, Time bank, Time inc, M
     iterationShare = freestyle ? 0.756 : 0.720;
 }
 
-bool TimeControl::checkStop(IterParams params, float &timeReduction) const
+Time TimeControl::iterationLimit(IterParams params, float &timeReduction) const
 {
     // If given ample match time, just see if we have used all optimum time
     if (ampleMatchTime)
-        return elapsed() >= optimum();
+        return optimum();
 
     if (iterationShare > 0) {
         // Missing or decisive scores carry no evidence of a falling evaluation.
@@ -146,7 +146,7 @@ bool TimeControl::checkStop(IterParams params, float &timeReduction) const
         const bool dominant  = params.depth >= 6 && stable >= 4 && params.totalNodes
                                && params.leaderNodes > 0.88 * params.totalNodes;
         const double scale = falling * changes * reduction * (dominant ? 0.85 : 1.0);
-        return elapsed() >= clockBudget(optimum() * iterationShare * scale, maximum());
+        return clockBudget(optimum() * iterationShare * scale, maximum());
     }
 
     // Calculate a optimum turn time scale factor based on bestmove changes,
@@ -169,7 +169,7 @@ bool TimeControl::checkStop(IterParams params, float &timeReduction) const
     Time optiTurn = clockBudget(optimum() * bestMoveInstability * reduction * fallingFactor);
     Time turnTime = std::min(optiTurn, maxTurn);
 
-    return elapsed() >= turnTime;
+    return turnTime;
 }
 
 bool TimeControl::checkStop() const

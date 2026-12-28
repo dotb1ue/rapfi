@@ -160,6 +160,12 @@ void SearchPrinter::printDepthCompletes(SearchThread &th, const TimeControl &tc,
     }
 }
 
+void SearchPrinter::printInterruptedLine(const SearchThread &th)
+{
+    if (Config::GeneralCfg.messageMode == MsgMode::NORMAL)
+        MESSAGEL("Bestline " << MovesText {th.rootMoves[0].pv});
+}
+
 void SearchPrinter::printRootMoves(SearchThread      &th,
                                    const TimeControl &tc,
                                    size_t             numRootMovesToDisplay)
