@@ -436,9 +436,9 @@ public:
 
     // A collection barrier separates all writes to the forwarding records
     // from all reads. Neither page arrays nor records change in this phase.
-    void redirectChildren(const Table &table) const
+    void redirectChildren(const Table &table, EdgePool &pool) const
     {
-        table.forEach<true>([](Node &node) { node.redirectChildren(); });
+        table.forEach<true>([&](Node &node) { node.redirectChildren(pool); });
     }
 
     template <bool Parallel>

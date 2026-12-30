@@ -676,8 +676,11 @@ uint32_t searchNode(Node                    &node,
             TT.prefetch(hash);
             std::tie(childNode, allocatedNode) = searcher.nodeTable->tryEmplaceNode<Parallel>(hash);
 
+            if constexpr (!Parallel && !Root)
+                if (!childEdge->canLink(childNode))
+                    childEdge = &node.widen(*childEdge, searcher.edgePool);
             // Remember this child node in the edge
-            childEdge->setChild(childNode);
+            childEdge->setChild(childNode, &searcher.edgePool);
         }
 
         // Only a parent reads its child's virtual losses, so the root never
@@ -693,6 +696,10 @@ uint32_t searchNode(Node                    &node,
         else {
             const uint32_t edgeVisits  = childEdge->getVisits();
             const uint32_t childVisits = childNode->getVisits();
+            // Widen before descent, while no caller can hold the old slot.
+            if constexpr (!Parallel && !Root)
+                if (childEdge->compact() && newVisits > Edge::MaxVisits - edgeVisits)
+                    childEdge = &node.widen(*childEdge, searcher.edgePool);
 
             if (edgeVisits >= childVisits || childVisits < MinTranspositionSkipVisits) {
                 reserved = newVisits;
@@ -703,7 +710,7 @@ uint32_t searchNode(Node                    &node,
         }
 
         if (completed) {
-            childEdge->template addVisits<Parallel>(completed);
+            childEdge->template addVisits<Parallel>(completed, &searcher.edgePool);
             node.updateStats<Parallel>(searcher.edgePool, completed);
             actualNewVisits += completed;
             newVisits -= completed;
@@ -1361,7 +1368,7 @@ void MCTSSearcher::recycleOldNodes(SearchThread &th)
     // heads. Parallel repair must finish before the pool can move a block.
     if (parallel && redirect)
         forEachShard(
-            [&](NodeTable::Shard &shard) { nodeTable->redirectChildren(shard.table); });
+            [&](NodeTable::Shard &shard) { nodeTable->redirectChildren(shard.table, edgePool); });
     edgePool.compact(*nodeTable, !parallel && redirect);
 
     // The last possible reader of a forwarding address has now returned.

@@ -66,12 +66,12 @@ public:
         return reserved.load(std::memory_order_relaxed) + heapBytes.load(std::memory_order_relaxed);
     }
 
-    void        clear();
-    void        compact(NodeTable &table, bool redirect = false);
-    void       *allocate(size_t size, uint8_t &slot, bool shared);
-    void        promote(NodeTable &table);
-    void        discard(EdgeBlock &block);
-    static void release(EdgeBlock &block, bool exclusive);
+    void          clear();
+    void          compact(NodeTable &table, bool redirect = false);
+    void         *allocate(size_t size, uint8_t &slot, bool shared);
+    void          promote(NodeTable &table);
+    void          discard(EdgeBlock &block);
+    static size_t release(EdgeBlock &block, bool exclusive);
 };
 
 /// Represents the value bound of a node.
@@ -110,7 +110,7 @@ struct alignas(Edge) EdgeBlock
     static constexpr unsigned SharedSlot = 32;
 
     uint32_t countOrFirst : 9;
-    // Private heads fit at most 13 slots in a pool allocation. Use
+    // Private heads fit at most 26 slots in a pool allocation. Use
     // the other four bits for a replay window and its mask flag. This
     // leaves seven bits for a visit count (zero selects full stats).
     uint32_t extent : 9;
@@ -155,18 +155,10 @@ struct alignas(Edge) EdgeBlock
     {
     private:
         // An aligned pointer is even, a pair of encoded priors is odd.
-        static constexpr unsigned MoveBits  = 9;
-        static constexpr unsigned MoveMask  = (1u << MoveBits) - 1;
-        static constexpr unsigned PriorBits = MoveBits + 16;
-        static_assert(MAX_BOARD_SIZE * MAX_BOARD_SIZE <= MoveMask);
+        static constexpr unsigned PriorBits = 64 - Edge::MoveShift;
         static_assert(1 + 2 * PriorBits <= 64);
         std::atomic<uint64_t> bits {0};
-        static uint64_t       encode(Prior p)
-        {
-            unsigned move = p.move == Pos::PASS ? MoveMask : p.move.moveIndex();
-            return (uint64_t(p.policy) << MoveBits) | move;
-        }
-        static EdgeBlock *next(uint64_t value)
+        static EdgeBlock     *next(uint64_t value)
         {
             return value & 1 ? nullptr : reinterpret_cast<EdgeBlock *>(uintptr_t(value));
         }
@@ -182,8 +174,8 @@ struct alignas(Edge) EdgeBlock
         }
         void setPriors(const Prior *values)
         {
-            uint64_t a = encode(values[0]);
-            uint64_t b = encode(values[1]);
+            uint64_t a = Edge::initial(values[0]) >> Edge::MoveShift;
+            uint64_t b = Edge::initial(values[1]) >> Edge::MoveShift;
             bits.store(1 | (a << 1) | (b << (1 + PriorBits)), std::memory_order_relaxed);
         }
         Prior prior(unsigned index, unsigned first) const
@@ -194,12 +186,7 @@ struct alignas(Edge) EdgeBlock
                 return block->slot(index).getPrior();
             assert(word & 1);
             word >>= 1 + PriorBits * (index - first);
-            unsigned move = word & MoveMask;
-            Prior    p;
-            p.move =
-                move == MoveMask ? Pos::PASS : Pos(move % MAX_BOARD_SIZE, move / MAX_BOARD_SIZE);
-            p.policy = uint16_t(word >> MoveBits);
-            return p;
+            return Edge::unpackPrior(word << Edge::MoveShift);
         }
         // Return the other publisher's continuation if it won the race.
         EdgeBlock *publish(EdgeBlock *block)
@@ -226,21 +213,36 @@ struct alignas(Edge) EdgeBlock
     {
         unsigned char *data;
         unsigned       first, end;
+        bool           pooled;
 
         void *storage(unsigned index) const
         {
             assert(first <= index && index < end);
-            return data + (index - first) * sizeof(Edge);
+            const size_t stride = pooled ? sizeof(Edge) : sizeof(FullEdge);
+            return data + (index - first) * stride;
         }
         Edge &operator[](unsigned index) const
         {
-            return *std::launder(static_cast<Edge *>(storage(index)));
+            // The slots are individually constructed. Recover the complete
+            // object with its actual type before converting to its base.
+            void *ptr = storage(index);
+            if (pooled)
+                return *std::launder(static_cast<Edge *>(ptr));
+            return *std::launder(static_cast<FullEdge *>(ptr));
         }
     };
     Slots slots();
+    void *storage(uint32_t index) { return slots().storage(index); }
     // The heap charge for this block alone, excluding pages and successors.
-    size_t      heapBytes() const;
-    Edge       &init(unsigned index, Prior p) { return *new (slots().storage(index)) Edge(p); }
+    size_t heapBytes() const;
+    size_t stride() const { return poolSlot ? sizeof(Edge) : sizeof(FullEdge); }
+    Edge  &init(unsigned index, Prior p)
+    {
+        void *ptr = storage(index);
+        if (poolSlot)
+            return *new (ptr) Edge(p, !isPrivate());
+        return *new (ptr) FullEdge(p);
+    }
     Edge       &slot(uint32_t index) { return slots()[index]; }
     const Edge &slot(uint32_t index) const { return const_cast<EdgeBlock *>(this)->slot(index); }
 };
@@ -337,7 +339,7 @@ struct EdgeArray : EdgeBlock
     {
         return reinterpret_cast<unsigned char *>(this + 1) + (small() ? 0 : sizeof(Extra));
     }
-    unsigned char *afterSlots() { return firstSlot() + end() * sizeof(Edge); }
+    unsigned char *afterSlots() { return firstSlot() + end() * stride(); }
     Counter       &virtualVisits()
     {
         assert(!isPrivate());
@@ -429,7 +431,7 @@ inline EdgeBlock::Slots EdgeBlock::slots()
     unsigned first = begin();
     void    *data  = first ? static_cast<void *>(this + 1)
                            : static_cast<void *>(static_cast<EdgeArray *>(this)->firstSlot());
-    return {static_cast<unsigned char *>(data), first, end()};
+    return {static_cast<unsigned char *>(data), first, end(), poolSlot != 0};
 }
 
 /// A node in the MCTS graph.
@@ -438,7 +440,7 @@ class alignas(16) Node
 {
     friend class EdgePool;
     friend class MCTSSearcher;
-    enum class HeadMove { Relocate, Promote, ExpandStats };
+    enum class HeadMove { Relocate, Promote, Sweep, ExpandStats };
     void moveHead(EdgePool &pool, HeadMove mode);
 
 public:
@@ -474,7 +476,8 @@ public:
     /// @param drawRate The raw draw probability of this node.
     void setNonTerminal(float utility, float drawRate);
 
-    void  redirectChildren();
+    Edge &widen(Edge &edge, EdgePool &pool);
+    void  redirectChildren(EdgePool &pool, bool exclusive = false);
     Edge &growExclusive(unsigned index, EdgePool &pool, const Board *board);
 
     /// Publish an expansion or return true if the node has no legal move.
