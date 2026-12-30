@@ -331,25 +331,16 @@ inline float puctSelectionValue(float    childUtility,
     return Q + U;
 }
 
-/// allocateOrFindNode: allocate a new node if it does not exist in the node table
-/// @param searcher The searcher owning the node table and the memory counter
-/// @param hash The hash key of the node
-/// @return A pair of (the node pointer, whether the node is inserted by myself)
+constexpr size_t NodeBytes = sizeof(Node) + NodeTableEntryOverhead;
+
 std::pair<Node *, bool> allocateOrFindNode(MCTSSearcher &searcher, HashKey hash)
 {
-    // Try to find a transposition node with the board's zobrist hash
-    Node *node         = searcher.nodeTable->findNode(hash);
-    bool  didInsertion = false;
-
-    // Allocate and insert a new child node if we do not find a transposition
-    if (!node) {
-        std::tie(node, didInsertion) =
-            searcher.nodeTable->tryEmplaceNode(hash, searcher.graph.globalNodeAge);
-        if (didInsertion)
-            searcher.graphMemoryUsed.fetch_add(nodeFootprint(), std::memory_order_relaxed);
-    }
-
-    return {node, didInsertion};
+    if (Node *node = searcher.nodeTable->findNode(hash))
+        return {node, false};
+    auto result = searcher.nodeTable->tryEmplaceNode(hash);
+    if (result.second)
+        searcher.nodeBytes.fetch_add(NodeBytes, std::memory_order_relaxed);
+    return result;
 }
 
 /// Admitted edges in the policy order of the root's published array.
@@ -360,8 +351,8 @@ struct AdmittedRootEdges
 
     AdmittedRootEdges(EdgeArray &published, const RootMoves &moves)
     {
-        assert(published.numEdges <= MAX_MOVES);
-        for (uint32_t i = 0; i < published.numEdges; ++i)
+        assert(published.numEdges() <= MAX_MOVES);
+        for (uint32_t i = 0; i < published.numEdges(); ++i)
             if (std::find(moves.begin(), moves.end(), published[i].getMove()) != moves.end())
                 edges[count++] = &published[i];
     }
@@ -371,11 +362,12 @@ struct AdmittedRootEdges
 // ordered prefix of the selected history that is already on the worker board.
 struct BoardPath
 {
-    Board    &board;
-    Rule      rule;
-    int       rootPly;
-    Pos       moves[MAX_MOVES];
-    FpuBlends blends;
+    Board          &board;
+    Rule            rule;
+    int             rootPly;
+    Pos             moves[MAX_MOVES];
+    FpuBlends       blends;
+    bool            checkBudget = false;
 
     // Only the stock Mix9svq implementation is known to ignore the running
     // classical value. Other evaluators, including subclasses, get full updates.
@@ -405,15 +397,20 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
 {
     assert(!node.isLeaf());
 
-    uint32_t parentVisits     = node.getVisits();
-    float    parentDraw       = node.getD();
-    float    cpuctExploration = parentVisits < explorationFactors.size()
-                                    ? explorationFactors[parentVisits]
-                                    : cpuctExplorationFactor(parentVisits);
+    EdgeArray &edges            = *node.getEdges();
+    uint32_t   parentVisits     = edges.getVisits();
+    float      parentDraw       = edges.d.load(std::memory_order_relaxed);
+    float      parentQ          = edges.q.load(std::memory_order_relaxed);
+    float      cpuctExploration = parentVisits < explorationFactors.size()
+                                      ? explorationFactors[parentVisits]
+                                      : cpuctExplorationFactor(parentVisits);
 
     // Apply dynamic cpuct scaling based on parent utility variance if needed
     if (CpuctUtilityStdevScale > 0) {
-        float parentUtilityVar = node.getQVar(CpuctUtilityVarPrior, CpuctUtilityVarPriorWeight);
+        float parentUtilityVar       = edges.utilityVariance(parentVisits,
+                                                       parentQ,
+                                                       CpuctUtilityVarPrior,
+                                                       CpuctUtilityVarPriorWeight);
         float parentUtilityStdevProp = std::sqrt(parentUtilityVar / CpuctUtilityVarPrior);
         float parentUtilityStdevFactor =
             1.0f + CpuctUtilityStdevScale * (parentUtilityStdevProp - 1.0f);
@@ -426,9 +423,8 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
     float exploredPolicySum  = 0.0f;
 
     // Iterate through all expanded children to find the best selection value
-    EdgeArray     &edges    = *node.getEdges();
-    const uint32_t numEdges = Restricted ? rootEdges->count : edges.numEdges;
-    auto           edgeAt   = [&](uint32_t i) -> Edge             &{
+    const uint32_t numEdges = Restricted ? rootEdges->count : edges.numEdges();
+    auto           edgeAt   = [&](uint32_t i) -> Edge & {
         if constexpr (Restricted)
             return *rootEdges->edges[i];
         else
@@ -438,21 +434,16 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
     for (edgeIndex = 0; edgeIndex < numEdges; edgeIndex++) {
         Edge &childEdge = edgeAt(edgeIndex);
 
-        // Get the child node of this edge
-        Node *childNode = childEdge.getChild();
-        // If this edge is not expanded, then the following edges must be unexpanded as well
-        if (!childNode)
+        auto view = childEdge.read();
+        if (!view.child)
             break;
 
-        // Accumulated explored policy sum
-        float childPolicy = childEdge.getP();
+        float childPolicy = view.policy;
         exploredPolicySum += childPolicy;
-
-        // Compute selection value and update the best selection value
-        uint32_t childVisits        = childEdge.getVisits();
-        uint32_t childVirtualVisits = Parallel ? childNode->getVirtualVisits() : 0;
-        float    childUtility       = -childNode->getQ();
-        float    childDraw          = childNode->getD();
+        uint32_t childVisits        = view.visits;
+        uint32_t childVirtualVisits = 0;
+        auto [childQ, childDraw]    = view.child->selectionMeans<Parallel>(childVirtualVisits);
+        float childUtility          = -childQ;
         float    selectionValue     = puctSelectionValue(childUtility,
                                                   childDraw,
                                                   parentDraw,
@@ -463,7 +454,7 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
         if (selectionValue > bestSelectionValue) {
             bestSelectionValue = selectionValue;
             bestEdge           = &childEdge;
-            bestNode           = childNode;
+            bestNode           = view.child;
         }
     }
 
@@ -471,7 +462,7 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
     // policy among the rest unexplored children)
     if (edgeIndex < numEdges) {
         float fpuUtility =
-            fpuValue<Root>(node.getQ(), node.getEvalUtility(), exploredPolicySum, path.blends);
+            fpuValue<Root>(parentQ, edges.utility, exploredPolicySum, path.blends);
 
         Edge    &childEdge          = edgeAt(edgeIndex);
         float    childPolicy        = childEdge.getP();
@@ -508,7 +499,7 @@ bool expandNode(Node &node, const SearchOptions &options, const Board &board)
                           true,
                           RootPolicyTemperature,
                       });
-        bool       noValidMove = node.createEdges(mp, &searcher.graphMemoryUsed);
+        bool       noValidMove = node.createEdges(mp, searcher.edgePool, Root);
         assert(!node.isLeaf());
         assert(!noValidMove);
         return false;
@@ -523,7 +514,7 @@ bool expandNode(Node &node, const SearchOptions &options, const Board &board)
                           PolicyTemperature,
                       });
 
-        bool noValidMove = node.createEdges(mp, &searcher.graphMemoryUsed);
+        bool noValidMove = node.createEdges(mp, searcher.edgePool, Root);
         if (noValidMove) {
             Value terminalValue = board.p4Count(~board.sideToMove(), A_FIVE)
                                       ? mated_in(board.ply() + 2)
@@ -547,7 +538,7 @@ bool expandNode(Node &node, const SearchOptions &options, const Board &board)
     }
 }
 
-/// evaluate: evaluate the value of this node and make the first visit
+/// Evaluate a newly allocated node and record its first visit.
 template <bool Root = false>
 void evaluateNode(Node &node, const SearchOptions &options, Board &board, int ply)
 {
@@ -606,7 +597,7 @@ uint32_t searchNode(Node                    &node,
     MCTSSearcher  &searcher   = static_cast<MCTSSearcher &>(*thisThread->engine.searcher());
 
     // A linked node can still be waiting for its first evaluation.
-    uint32_t parentVisits = node.getVisits();
+    auto [parentVisits, terminal, leaf] = node.visitState();
     if (parentVisits == 0)
         return 0;
 
@@ -616,12 +607,11 @@ uint32_t searchNode(Node                    &node,
     // Cap each batch relative to the visits already completed at this node.
     newVisits = std::min(newVisits, uint32_t(parentVisits * MaxNewVisitsProp) + 1);
 
-    if (!Root && node.isTerminal()) {
+    if (!Root && terminal) {
         node.incrementVisits<Parallel>(newVisits);
         return newVisits;
     }
 
-    const bool leaf = node.isLeaf();
     if (leaf) {
         Board &board = path.materialize(ply);
         assert(node.getHash() == board.zobristKey());
@@ -637,6 +627,12 @@ uint32_t searchNode(Node                    &node,
     bool     stopThisPlayout = false;
     uint32_t actualNewVisits = 0;
     while (!stopThisPlayout && newVisits > 0) {
+        // Near the memory limit, stop between visits even inside a batch.
+        // Other workers can still finish an in-flight expansion.
+        if (actualNewVisits && path.checkBudget
+            && searcher.graphBytes() >= searcher.graphMemoryLimit)
+            break;
+
         // A newly expanded private node has no linked children, so
         // only the first prior can win. Subsequent visits use PUCT.
         auto [childEdge, childNode] =
@@ -685,6 +681,7 @@ uint32_t searchNode(Node                    &node,
         else {
             const uint32_t edgeVisits  = childEdge->getVisits();
             const uint32_t childVisits = childNode->getVisits();
+
             if (edgeVisits >= childVisits || childVisits < MinTranspositionSkipVisits) {
                 reserved = newVisits;
                 node.beginVisit<VirtualLoss>(reserved);
@@ -695,8 +692,7 @@ uint32_t searchNode(Node                    &node,
 
         if (completed) {
             childEdge->template addVisits<Parallel>(completed);
-            node.updateStats();
-            node.incrementVisits<Parallel>(completed);
+            node.updateStats<Parallel>(completed);
             actualNewVisits += completed;
             newVisits -= completed;
         }
@@ -801,7 +797,7 @@ const RankedChild *rankChildren(const EdgeArray &edges, ChildSelection &selectio
     selection.clear();
     unsigned   best = 0;
     ValueBound maxBound {-VALUE_INFINITE};
-    for (unsigned i = 0; i < edges.numEdges; ++i) {
+    for (unsigned i = 0; i < edges.numEdges(); ++i) {
         const Edge &edge  = edges[i];
         const Node *child = edge.getChild();
         if (!child)
@@ -833,7 +829,7 @@ unsigned bestPolicyIndex(const EdgeArray &edges)
 {
     unsigned best    = 0;
     float    highest = edges[0].getP();
-    for (unsigned i = 1; i < edges.numEdges; ++i) {
+    for (unsigned i = 1; i < edges.numEdges(); ++i) {
         const float policy = edges[i].getP();
         if (policy > highest) {
             highest = policy;
@@ -866,9 +862,8 @@ void extractPVOfChildNode(const Node       &node,
 /// grabs the next unprocessed shard index until none remain. Must be called
 /// from a task running on every thread, sharing one counter across threads.
 /// The shard's lock is held while f runs.
-void processAllShards(NodeTable                                     &nodeTable,
-                      std::atomic<size_t>                           &nextShardIndex,
-                      const std::function<void(NodeTable::Shard &)> &f)
+template <typename F>
+void processAllShards(NodeTable &nodeTable, std::atomic<size_t> &nextShardIndex, F &&f)
 {
     for (;;) {
         size_t shardIdx = nextShardIndex.fetch_add(1, std::memory_order_relaxed);
@@ -881,55 +876,53 @@ void processAllShards(NodeTable                                     &nodeTable,
     }
 }
 
-/// Apply a custom function to the node and its children recursively.
-/// @param node The node to traverse recursively.
-/// @param f The function to apply to the node and its children.
-/// @param prng The PRNG to use for permuting the children for multi-thread visit.
-/// @param globalNodeAge The global node age to synchronize the visits.
-void recursiveApply(Node &node, std::function<void(Node &)> *f, PRNG *prng, uint32_t globalNodeAge)
+// Trace a bounded group at each depth. Issue independent loads for the
+// heads and then the next group of nodes, without a graph-sized work list.
+// Small groups also bound the stack cost on a deep forced line.
+constexpr unsigned MarkBatchSize = 16;
+
+template <bool Parallel>
+size_t markReachable(Node *const *nodes, unsigned count)
 {
-    std::atomic<uint32_t> &nodeAge = node.getAgeRef();
-    // If the node's age has been updated, then the node's traversal is done
-    if (nodeAge.load(std::memory_order_acquire) == globalNodeAge)
-        return;
-
-    if (!node.isLeaf()) {
-        EdgeArray &edges = *node.getEdges();
-
-        // Get the edge indices of the children to visit
-        std::vector<uint32_t> edgeIndices;
-        for (uint32_t edgeIndex = 0; edgeIndex < edges.numEdges; edgeIndex++) {
-            Edge &childEdge = edges[edgeIndex];
-            Node *childNode = childEdge.getChild();
-            if (childNode)
-                edgeIndices.push_back(edgeIndex);
-        }
-
-        // Shuffle the indices for better multi-thread visit
-        if (prng)
-            std::shuffle(edgeIndices.begin(), edgeIndices.end(), *prng);
-
-        // Recursively apply the function to the children
-        for (uint32_t edgeIndex : edgeIndices) {
-            Edge &childEdge = edges[edgeIndex];
-            Node *childNode = childEdge.getChild();
-            recursiveApply(*childNode, f, prng, globalNodeAge);
+    assert(count <= MarkBatchSize);
+    EdgeArray *heads[MarkBatchSize];
+    unsigned   expanded = 0;
+    size_t     marked   = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        Node &node = *nodes[i];
+        if (!node.mark<Parallel>())
+            continue;
+        ++marked;
+        if (auto *head = node.getEdges()) {
+            prefetch(head);
+            heads[expanded++] = head;
         }
     }
 
-    // If we are the one who first set the node age, we call the function
-    uint32_t oldAge = nodeAge.exchange(globalNodeAge, std::memory_order_acq_rel);
-    if (f && oldAge != globalNodeAge)
-        (*f)(node);
+    // A restricted root retained in the graph can have holes. Inspect
+    // every materialized slot, even after a null child.
+    Node    *children[MarkBatchSize];
+    unsigned pending = 0;
+    for (unsigned i = 0; i < expanded; ++i)
+        for (unsigned j = 0; j < heads[i]->numEdges(); ++j)
+            if (Node *child = (*heads[i])[j].getChild()) {
+                prefetch(child);
+                children[pending++] = child;
+                if (pending == MarkBatchSize) {
+                    marked += markReachable<Parallel>(children, pending);
+                    pending = 0;
+                }
+            }
+    if (pending)
+        marked += markReachable<Parallel>(children, pending);
+    return marked;
 }
 
 }  // namespace
 
 MCTSSearcher::MCTSSearcher() : Searcher(false)
 {
-    graph.root          = nullptr;
-    graph.globalNodeAge = 0;
-    nodeTable           = std::make_unique<NodeTable>(SearchCfg.numNodeTableShardsPowerOfTwo);
+    nodeTable = std::make_unique<NodeTable>(SearchCfg.numNodeTableShardsPowerOfTwo);
 }
 
 void MCTSSearcher::setMemoryLimit(size_t memorySizeKB)
@@ -977,9 +970,8 @@ void MCTSSearcher::clear(SearchEngine &pool, bool clearAllMemory)
 
 void MCTSSearcher::clearGraph(SearchThread &th)
 {
-    graph.root          = nullptr;
-    graph.populated     = false;
-    graph.globalNodeAge = 0;
+    graph.root      = nullptr;
+    graph.populated = false;
     graph.previousPosition.clear();
     std::atomic<size_t> numShardsProcessed = 0;
     th.engine.runOnAllThreads(
@@ -989,8 +981,10 @@ void MCTSSearcher::clearGraph(SearchThread &th)
             });
         },
         true);
-    graphMemoryUsed.store(0, std::memory_order_relaxed);
+    nodeBytes.store(0, std::memory_order_relaxed);
+    edgePool.clear();
 
+    // Reset node table num shards if needed
     if (nodeTable->getNumShards() != (size_t(1) << SearchCfg.numNodeTableShardsPowerOfTwo))
         nodeTable = std::make_unique<NodeTable>(SearchCfg.numNodeTableShardsPowerOfTwo);
 }
@@ -1023,7 +1017,7 @@ const RootMove *MCTSSearcher::searchMain(SearchThread &th)
     // dispatches the tasks only after setupRootNode returns (on this thread),
     // and the task hand-off synchronizes through the thread mutex/condvar.
     ctx.printer.printSearchStarts(th, ctx.timectl);
-    setupRootNode(th);  // Setup root node and other stuffs
+    setupRootNode(th);
     th.engine.runOnAllThreads([this](SearchThread &t) { search(t); }, true);
 
     // The main worker may have exhausted its share before another worker
@@ -1062,20 +1056,23 @@ void MCTSSearcher::search(SearchThread &th)
     // preserves each first PV move, so the worker can reuse these indices until exit.
     EdgeArray        &edges = *graph.root->getEdges();
     AdmittedRootEdges admitted(edges, th.rootMoves);
-    const bool        restricted = admitted.count < edges.numEdges;
+    const bool        restricted = admitted.count < edges.numEdges();
 
     // Main search loop
     BoardPath path {board, options.rule, board.ply(), {}, {}};
     // An empty batch would spin forever without a time limit, or end a
     // parallel search before a single worker has reserved a visit.
-    const uint32_t batchSize = std::max(1, SearchCfg.maxNumVisitsPerPlayout);
+    const uint32_t batchSize   = std::max(1, SearchCfg.maxNumVisitsPerPlayout);
+    const uint64_t checkWindow = uint64_t(batchSize) * 1024 * th.engine.size();
     // The engine changes its worker count only when idle.
     const bool parallel = th.engine.size() > 1;
     while (!th.engine.isTerminating()) {
-        // Stop when the graph memory budget is exhausted
-        if (memoryLimitKB
-            && graphMemoryUsed.load(std::memory_order_relaxed) >= graphMemoryLimit)
-            break;
+        if (memoryLimitKB) {
+            size_t used = graphBytes();
+            if (used >= graphMemoryLimit)
+                break;
+            path.checkBudget = graphMemoryLimit - used <= checkWindow;
+        }
 
         uint32_t newNumPlayouts = batchSize;
 
@@ -1142,8 +1139,8 @@ void MCTSSearcher::search(SearchThread &th)
                 path.materialize(0);
                 updateRootMovesData(th);
                 th.engine.ctx.printer.printRootMoves(th,
-                                                      th.engine.ctx.timectl,
-                                                      scratch.numSelectableRootMoves);
+                                                     th.engine.ctx.timectl,
+                                                     scratch.numSelectableRootMoves);
             }
 
             if (SearchCfg.numNodesAfterSingularRoot > 0 && th.rootMoves.size() == 1
@@ -1193,8 +1190,7 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     // Recycling must run whenever the graph memory budget is exceeded -
     // clear(false) keeps the table and the counter, so a new/backward/
     // unchanged position must still be able to reclaim the budget below.
-    bool overBudget = memoryLimitKB
-                      && graphMemoryUsed.load(std::memory_order_relaxed) >= graphMemoryLimit;
+    bool overBudget = memoryLimitKB && graphBytes() >= graphMemoryLimit;
 
     // If the root position has not changed, we do not need to update the root node
     if (graph.root && rootPosition == graph.previousPosition && !overBudget)
@@ -1208,15 +1204,12 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
         evaluateNode<true>(*graph.root, opts, *th.board, 0);
     if (graph.root->isLeaf())
         expandNode<true>(*graph.root, opts, *th.board);
-    assert(graph.root->getEdges()->numEdges > 0);
 
     // Garbage collect old nodes (only when we go forward, and not with
     // singular root), or whenever the graph memory budget is exceeded.
     // Re-sample the budget here: root setup above may have allocated the
     // new root and its edges, crossing the limit after the first check.
-    overBudget = overBudget
-                 || (memoryLimitKB
-                     && graphMemoryUsed.load(std::memory_order_relaxed) >= graphMemoryLimit);
+    overBudget = overBudget || (memoryLimitKB && graphBytes() >= graphMemoryLimit);
     if ((graph.populated && rootPosition.size() >= graph.previousPosition.size()
          && th.rootMoves.size() > 1)
         || overBudget)
@@ -1230,57 +1223,78 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
 
 void MCTSSearcher::recycleOldNodes(SearchThread &th)
 {
-    // Increment global node age
-    graph.globalNodeAge += 1;
+    // Shards can be swept independently. Marking follows a few hot
+    // branches, so batching siblings without atomic marks pays off over
+    // a wider range. Both phases start with all workers stopped.
+    constexpr size_t SerialSweepBytes = 128 * 1024;
+    constexpr size_t SerialMarkBytes  = 4 * 1024 * 1024;
+    const size_t     bytes            = graphBytes();
+    const bool       parallel         = th.engine.size() > 1 && bytes > SerialSweepBytes;
 
-    std::atomic<uint32_t> numReachableNodes = 0;
-    std::atomic<uint32_t> numRecycledNodes  = 0;
+    graph.root->mark<false>();
 
-    std::function<void(Node &)> f = [&](Node &node) {
-        numReachableNodes.fetch_add(1, std::memory_order_relaxed);
+    Node    *children[MAX_MOVES];
+    unsigned count = 0;
+    const EdgeArray &edges = *graph.root->getEdges();
+    for (unsigned i = 0; i < edges.numEdges(); ++i)
+        if (Node *child = edges[i].getChild())
+            children[count++] = child;
+
+    std::atomic<unsigned> next {0};
+    std::atomic<size_t>   numReachableNodes {1};
+    std::atomic<size_t>   numRecycledNodes {0};
+    if (count) {
+        // Workers share root branches one at a time. A single worker can
+        // batch siblings immediately and has exclusive access to all marks.
+        const bool     parallelMark = parallel && count > 1 && bytes > SerialMarkBytes;
+        const unsigned stride       = parallelMark ? 1 : MarkBatchSize;
+        auto           markBranches = [&](SearchThread &) {
+            size_t marked = 0;
+            for (;;) {
+                unsigned i = next.fetch_add(stride, std::memory_order_relaxed);
+                if (i >= count)
+                    break;
+                unsigned n = std::min(stride, count - i);
+                marked += parallelMark ? markReachable<true>(children + i, n)
+                                                 : markReachable<false>(children + i, n);
+            }
+            numReachableNodes.fetch_add(marked, std::memory_order_relaxed);
+        };
+        if (parallelMark)
+            th.engine.runOnAllThreads(markBranches, true);
+        else
+            markBranches(th);
+    }
+
+    // All marking workers have returned. Each shard now has one owner.
+    std::atomic<size_t> nextShard {0};
+    auto sweep = [&](SearchThread &) {
+        processAllShards(*nodeTable, nextShard, [&](NodeTable::Shard &shard) {
+            size_t freed = 0, erased = 0;
+            for (auto it = shard.table.begin(); it != shard.table.end();) {
+                // The hash key used by the set never changes.
+                if (const_cast<Node &>(*it).sweep(freed)) {
+                    it = shard.table.erase(it);
+                    ++erased;
+                }
+                else
+                    ++it;
+            }
+            if (freed)
+                edgePool.heapBytes.fetch_sub(freed, std::memory_order_relaxed);
+            if (erased)
+                numRecycledNodes.fetch_add(erased, std::memory_order_relaxed);
+        });
     };
+    if (parallel)
+        th.engine.runOnAllThreads(sweep, true);
+    else
+        sweep(th);
 
-    // Mark all reachable nodes from the root node
-    th.engine.runOnAllThreads(
-        [this, &f](SearchThread &t) {
-            PRNG prng(Hash::LCHash(t.id));
-            recursiveApply(*this->graph.root,
-                           &f,
-                           t.id ? &prng : nullptr,
-                           this->graph.globalNodeAge);
-        },
-        true);
-
-    // Remove all unreachable nodes
-    std::atomic<size_t> numShardsProcessed = 0;
-
-    th.engine.runOnAllThreads(
-        [this, &numRecycledNodes, &numShardsProcessed](SearchThread &t) {
-            processAllShards(
-                *this->nodeTable,
-                numShardsProcessed,
-                [this, &numRecycledNodes](NodeTable::Shard &shard) {
-                    for (auto it = shard.table.begin(); it != shard.table.end();) {
-                        Node *node = std::addressof(const_cast<Node &>(*it));
-                        if (node->getAgeRef().load(std::memory_order_relaxed)
-                            != this->graph.globalNodeAge) {
-                            size_t footprint = nodeFootprint();
-                            if (const EdgeArray *edges = node->getEdges())
-                                footprint += edgeArrayFootprint(edges->numEdges);
-                            this->graphMemoryUsed.fetch_sub(footprint,
-                                                            std::memory_order_relaxed);
-                            it = shard.table.erase(it);
-                            numRecycledNodes.fetch_add(1, std::memory_order_relaxed);
-                        }
-                        else
-                            it++;
-                    }
-                });
-        },
-        true);
-
-    MESSAGEL("Reachable nodes: " << numReachableNodes.load()
-                                 << ", Recycled nodes: " << numRecycledNodes.load()
+    const size_t reachable = numReachableNodes.load(std::memory_order_relaxed);
+    const size_t recycled  = numRecycledNodes.load(std::memory_order_relaxed);
+    nodeBytes.fetch_sub(recycled * NodeBytes, std::memory_order_relaxed);
+    MESSAGEL("Reachable nodes: " << reachable << ", Recycled nodes: " << recycled
                                  << ", Root visit: " << graph.root->getVisits());
 }
 
@@ -1304,7 +1318,7 @@ void MCTSSearcher::updateRootMovesData(SearchThread &th)
 
     // An unvisited root publishes every move. Report its priors directly.
     const bool     policyOnly      = rootSelection.empty();
-    const unsigned count           = policyOnly ? edges.numEdges : rootSelection.size();
+    const unsigned count           = policyOnly ? edges.numEdges() : rootSelection.size();
     scratch.numSelectableRootMoves = 0;
     for (unsigned i = 0; i < count; ++i) {
         const Edge &childEdge = edges[policyOnly ? i : rootSelection[i].index];

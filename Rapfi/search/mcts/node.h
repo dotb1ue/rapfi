@@ -21,113 +21,34 @@
 #include "../../core/pos.h"
 #include "../../core/types.h"
 #include "../movepick.h"
+#include "edge.h"
 #include "parameter.h"
 
 #include <atomic>
 #include <cassert>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <new>
+#include <utility>
 
 namespace Search::MCTS {
 
-class Node;
-class NodeTable;
-
-/// An edge in the MCTS graph.
-/// It contains the move, policy and num visits of this edge.
-class Edge
+// Only the winner of a publication race charges its allocation to the graph.
+class EdgePool
 {
 public:
-    Edge(Pos move, float p) : move(move), edgeVisits(0), child(nullptr) { setP(p); }
-
-    /// Get the move of this edge.
-    Pos getMove() const { return move; }
-
-    /// Converts a float32 policy in [0, 1] to a quantized 16bit policy.
-    /// @see
-    /// https://github.com/LeelaChessZero/lc0/blob/51f93b7c49720ee100d24aac54193a88ba98219a/src/mcts/node.cc#L130-L167
-    void setP(float p)
-    {
-        assert(0.0f <= p && p <= 1.0f);
-        constexpr int32_t roundings = (1 << 11) - (3 << 28);
-        int32_t           bits;  // TODO: change to std::bit_cast in C++20
-        std::memcpy(&bits, &p, sizeof(float));
-        bits += roundings;
-        policy = (bits < 0) ? 0 : static_cast<uint16_t>(bits >> 12);
-    }
-
-    /// Get the normalized policy of this edge.
-    float getP() const
-    {
-        uint32_t bits = (static_cast<uint32_t>(policy) << 12) | (3 << 28);
-        float    p;  // TODO: change to std::bit_cast in C++20
-        std::memcpy(&p, &bits, sizeof(uint32_t));
-        return p;
-    }
-
-    /// Get the number of edge visits of this edge.
-    uint32_t getVisits() const { return edgeVisits.load(std::memory_order_acquire); }
-
-    template <bool Parallel>
-    void addVisits(uint32_t delta)
-    {
-        if constexpr (Parallel)
-            edgeVisits.fetch_add(delta, std::memory_order_acq_rel);
-        else
-            edgeVisits.store(getVisits() + delta, std::memory_order_relaxed);
-    }
-
-    /// Get the child node of this edge.
-    /// @note when `getVisits() > 0`, the child node should be guaranteed to be non-null.
-    Node *getChild() const { return child.load(std::memory_order_acquire); }
-
-    /// Set the child node of this edge.
-    void setChild(Node *node) { child.store(node, std::memory_order_release); }
-
-private:
-    /// Move of this edge in respect to the current side to move.
-    Pos move;
-
-    /// quantized and compressed 16bit policy value
-    uint16_t policy;
-
-    /// Number of finished visits of this edge.
-    std::atomic<uint32_t> edgeVisits;
-
-    /// Pointer to the child node.
-    std::atomic<Node *> child;
+    std::atomic<size_t> heapBytes {0};
+    size_t              memoryBytes() const { return heapBytes.load(std::memory_order_relaxed); }
+    void                clear() { heapBytes.store(0, std::memory_order_relaxed); }
 };
-
-/// Represents an allocated array of edges.
-struct alignas(alignof(Edge)) EdgeArray
-{
-    uint32_t numEdges;
-    Edge     edges[];
-
-    /// Get the edge reference at the given index.
-    Edge &operator[](uint32_t index)
-    {
-        assert(index < numEdges);
-        return edges[index];
-    }
-
-    /// Get the const edge reference at the given index.
-    const Edge &operator[](uint32_t index) const
-    {
-        assert(index < numEdges);
-        return edges[index];
-    }
-};
-
-static_assert(alignof(EdgeArray) == alignof(Edge), "Sanity check on EdgeArray's alignment");
-static_assert(sizeof(Edge) % sizeof(EdgeArray) == 0, "Sanity check on Edge's size");
 
 /// Represents the value bound of a node.
-struct ValueBound
+struct alignas(uint32_t) ValueBound
 {
     Eval lower, upper;
 
-    ValueBound() : lower(-VALUE_INFINITE), upper(VALUE_INFINITE) {};
+    ValueBound() : lower(-VALUE_INFINITE), upper(VALUE_INFINITE) {}
     ValueBound(Value terminalValue) : lower(terminalValue), upper(terminalValue) {}
 
     /// Returns whether this bound is terminal.
@@ -148,18 +69,61 @@ struct ValueBound
 static_assert(std::atomic<ValueBound>::is_always_lock_free,
               "std::atomic<ValueBound> should be a lock free atomic variable");
 
+/// An expansion owns the statistics and all edges in policy order. Leaf
+/// evaluations live in Node until this allocation is ready to publish.
+struct alignas(Edge) EdgeArray
+{
+    unsigned                count;
+    unsigned                numEdges() const { return count; }
+    float                   utility  = 0;
+    float                   drawRate = 0;
+    std::atomic<float>      qSqr {0};
+    std::atomic<float>      q {0}, d {0};
+    std::atomic<uint32_t>   visits {0}, virtualVisits {0};
+    std::atomic<ValueBound> bound {};
+
+    uint32_t   getVisits() const { return visits.load(std::memory_order_acquire); }
+    ValueBound getBound() const { return bound.load(std::memory_order_relaxed); }
+    void       initializeStats(uint32_t n, ValueBound b)
+    {
+        visits.store(n, std::memory_order_relaxed);
+        bound.store(b, std::memory_order_relaxed);
+    }
+
+    float utilityVariance(uint32_t n, float mean, float priorVar, float priorWeight) const
+    {
+        if (n < 2)
+            return priorVar;
+        float weight = n;
+        float sample = std::max(qSqr.load(std::memory_order_relaxed) - mean * mean, 0.0f);
+        return (sample * weight + priorVar * priorWeight) / (weight + priorWeight - 1.0f);
+    }
+
+    explicit EdgeArray(unsigned count) : count(count) {}
+    static size_t allocationSize(unsigned n) { return sizeof(EdgeArray) + n * sizeof(Edge); }
+    size_t        heapBytes() const { return allocationSize(count) + EdgeArrayAllocOverhead; }
+    void         *storage(unsigned index)
+    {
+        assert(index < count);
+        return reinterpret_cast<unsigned char *>(this + 1) + index * sizeof(Edge);
+    }
+    Edge &init(unsigned index, Prior p) { return *new (storage(index)) Edge(p); }
+    Edge &operator[](unsigned index) { return *std::launder(static_cast<Edge *>(storage(index))); }
+    const Edge &operator[](unsigned index) const { return (*const_cast<EdgeArray *>(this))[index]; }
+    size_t      destroy();
+};
+
 /// A node in the MCTS graph.
 /// It contains the edges, children, and statistics of this node.
-class Node
+class alignas(16) Node
 {
 public:
     /// Constructs a new unevaluated node with no children edges.
     /// @param hash The graph hash key of this node.
-    /// @param age The initial age of this node.
-    explicit Node(HashKey hash, uint32_t age);
+    explicit Node(HashKey hash);
     ~Node();
 
-    // Disallow copy and move. We need node's address to have pointer stability.
+    // Disallow copy and move.
     Node(const Node &rhs)            = delete;
     Node &operator=(const Node &rhs) = delete;
     Node(Node &&rhs)                 = delete;
@@ -186,14 +150,8 @@ public:
     /// @param drawRate The raw draw probability of this node.
     void setNonTerminal(float utility, float drawRate);
 
-    /// Initializes the edges of this node from the given move picker.
-    /// @param movePicker The move picker to generate the edges.
-    /// @param allocCounter If non-null, edgeArrayFootprint(numEdges) is added
-    ///   to it when this call wins the edge-array allocation race (a losing
-    ///   concurrent expansion adds nothing).
-    /// @return Whether this node has no valid edges. If true,
-    ///   this node is a terminal node that has been mated.
-    bool createEdges(MovePicker &movePicker, std::atomic<size_t> *allocCounter = nullptr);
+    /// Publish an expansion or return true if the node has no legal move.
+    bool createEdges(MovePicker &movePicker, EdgePool &pool, bool root);
 
     /// Returns the graph hash key of this node.
     HashKey getHash() const { return hash; }
@@ -201,45 +159,101 @@ public:
     /// Returns whether this node has no children.
     /// Acquire pairs with the release CAS in createEdges() so that a non-null
     /// edge array is always observed fully constructed before being dereferenced.
-    bool isLeaf() const { return edges.load(std::memory_order_acquire) == nullptr; }
+    bool isLeaf() const { return !getEdges(); }
 
-    /// Returns the edge array at the given index.
-    /// If this node has no edges, returns nullptr.
-    EdgeArray       *getEdges() { return edges.load(std::memory_order_acquire); }
-    const EdgeArray *getEdges() const { return edges.load(std::memory_order_acquire); }
+    // Inspect a single publication when entering the node. A concurrent
+    // expansion can be handled by the same publication CAS as a new leaf.
+    struct VisitState
+    {
+        uint32_t visits;
+        bool     terminal, leaf;
+    };
+    VisitState visitState() const
+    {
+        auto state = edges.load(std::memory_order_acquire);
+        if (auto *head = headOf(state))
+            return {head->getVisits(), head->getBound().lower == VALUE_NONE, false};
+        return {leafVisits(state), leafCode(state) > Empty, true};
+    }
 
-    /// Returns the average utility value of this node.
-    float getQ() const { return q.load(std::memory_order_relaxed); }
+    EdgeArray *getEdges() const { return headOf(edges.load(std::memory_order_acquire)); }
+
+    /// Read utility and draw rate from the same leaf or expansion.
+    std::pair<float, float> means() const { return meansOf(edges.load(std::memory_order_acquire)); }
+    template <bool Parallel>
+    std::pair<float, float> selectionMeans(uint32_t &virtualVisits) const
+    {
+        virtualVisits = 0;
+        auto state    = edges.load(std::memory_order_acquire);
+        if constexpr (Parallel) {
+            if (auto *h = headOf(state)) {
+                virtualVisits = h->virtualVisits.load(std::memory_order_acquire);
+            }
+        }
+        return meansOf(state);
+    }
+    float getQ() const { return means().first; }
 
     /// Returns the estimated sample variance of utility value.
-    float getQVar(float priorVar = 1.0f, float priorWeight = 1.0f) const;
+    float getQVar() const;
 
     /// Returns the average draw rate of this node.
-    float getD() const { return d.load(std::memory_order_relaxed); }
+    float getD() const { return means().second; }
 
     /// Returns the total visits of this node.
-    uint32_t getVisits() const { return n.load(std::memory_order_acquire); }
+    uint32_t getVisits() const
+    {
+        uint64_t state = edges.load(std::memory_order_acquire);
+        if (auto *head = headOf(state))
+            return head->getVisits();
+        return leafVisits(state);
+    }
 
     /// Returns the total virtual visits of this node.
-    uint32_t getVirtualVisits() const { return nVirtual.load(std::memory_order_acquire); }
+    uint32_t getVirtualVisits() const
+    {
+        const auto *head = getEdges();
+        return head ? head->virtualVisits.load(std::memory_order_acquire) : 0;
+    }
 
-    /// Returns the reference to the age of this node.
-    std::atomic<uint32_t> &getAgeRef() { return age; }
+    // Only the collector uses the top bit of the state word.
+    // Workers are stopped during marking and sweeping.
+    template <bool Parallel>
+    bool mark()
+    {
+        if constexpr (Parallel)
+            return !(edges.fetch_or(Mark, std::memory_order_relaxed) & Mark);
+        auto link = edges.load(std::memory_order_relaxed);
+        if (link & Mark)
+            return false;
+        edges.store(link | Mark, std::memory_order_relaxed);
+        return true;
+    }
+    // Consume a mark or release the storage of an unreachable node.
+    bool sweep(size_t &freed)
+    {
+        auto value = edges.load(std::memory_order_relaxed);
+        if (value & Mark) {
+            edges.store(value & ~Mark, std::memory_order_relaxed);
+            return false;
+        }
+        if (auto *head = getEdges()) {
+            freed += head->destroy();
+            edges.store(uint64_t(Empty) << 32, std::memory_order_relaxed);
+        }
+        return true;
+    }
 
-    /// Returns the evaluated utility value of this node.
-    float getEvalUtility() const { return utility; }
+    ValueBound getBound() const { return boundOf(edges.load(std::memory_order_acquire)); }
 
-    /// Returns the evaluated draw rate of this node.
-    float getEvalDrawRate() const { return drawRate; }
+    bool isTerminal() const
+    {
+        return rawBound(edges.load(std::memory_order_acquire)).lower == VALUE_NONE;
+    }
 
-    /// Returns the propogated value bound of this node.
-    ValueBound getBound() const { return bound.load(std::memory_order_relaxed); }
-
-    /// Returns if this node is terminal.
-    bool isTerminal() const { return terminalValue.load(std::memory_order_relaxed) != VALUE_NONE; }
-
-    /// Recompute the value statistics from the visited children.
-    void updateStats();
+    /// Back up the evaluation and the visited children in policy order.
+    template <bool Parallel>
+    void updateStats(uint32_t completed);
 
     // A worker cannot revisit a position on its own path. Virtual losses
     // only influence concurrent playouts.
@@ -247,88 +261,117 @@ public:
     void beginVisit(uint32_t count)
     {
         if constexpr (Parallel)
-            nVirtual.fetch_add(count, std::memory_order_acq_rel);
+            getEdges()->virtualVisits.fetch_add(count, std::memory_order_acq_rel);
     }
 
     template <bool Parallel>
     void finishVisit(uint32_t count)
     {
         if constexpr (Parallel)
-            nVirtual.fetch_sub(count, std::memory_order_release);
+            getEdges()->virtualVisits.fetch_sub(count, std::memory_order_release);
     }
 
     template <bool Parallel>
     void incrementVisits(uint32_t delta)
     {
+        auto state = edges.load(std::memory_order_acquire);
+        while (!(state & Expanded)) {
+            // A terminal leaf can keep accumulating visits. Never add to
+            // a pointer if another worker published an expansion first.
+            assert(isTerminal());
+            uint64_t next = (state & 0xffffffff00000000ull) | uint32_t(state + delta);
+            if constexpr (!Parallel) {
+                edges.store(next, std::memory_order_relaxed);
+                return;
+            }
+            if (edges.compare_exchange_weak(state, next, std::memory_order_acq_rel))
+                return;
+        }
+        auto &n = headOf(state)->visits;
         if constexpr (Parallel)
             n.fetch_add(delta, std::memory_order_acq_rel);
         else
-            n.store(getVisits() + delta, std::memory_order_relaxed);
+            n.store(n.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
     }
 
 private:
-    /// The graph hash of this node.
     const HashKey hash;
 
-    /// The edge array of this node, edges are sorted by normalized policy.
-    std::atomic<EdgeArray *> edges;
+    // A non-terminal evaluated leaf has one visit. Pack the two unmodified
+    // binary32 outputs together. Draw probabilities are in [0,1], so their
+    // unused encodings above 1 can distinguish unevaluated and terminal leaves.
+    // The two high bits also fit above any four-byte aligned pointer.
+    static_assert(alignof(EdgeArray) >= 4 && sizeof(uintptr_t) <= sizeof(uint64_t));
+    static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
+    static constexpr uint64_t Mark = 1ull << 63, Expanded = 1ull << 62;
+    // In an ordinary leaf the upper word holds the draw probability and
+    // the lower word holds utility. Remap negative zero just above 1.0f.
+    // Empty marks an unevaluated leaf. Larger codes store the terminal
+    // value offset from VALUE_NONE, freeing the lower word for visits.
+    static constexpr uint32_t NegZero = 0x3f800001u, Empty = NegZero + 1;
+    static_assert(VALUE_NONE < -VALUE_INFINITE
+                  && Empty + (VALUE_INFINITE - VALUE_NONE) < (Expanded >> 32));
+    std::atomic<uint64_t> edges;
 
-    /// Total visits under this node's subgraph.
-    /// For leaf node, this indicates if the node's value has been evaluated.
-    /// For non-leaf node, this is the sum of all children's edge visits plus 1.
-    std::atomic<uint32_t> n;
+    static uint64_t address(const void *p)
+    {
+        assert((reinterpret_cast<uintptr_t>(p) & 3) == 0);
+        return Expanded | (reinterpret_cast<uintptr_t>(p) >> 2);
+    }
+    static EdgeArray *headOf(uint64_t state)
+    {
+        return (state & Expanded) ? reinterpret_cast<EdgeArray *>(uintptr_t(state << 2)) : nullptr;
+    }
 
-    /// Total started but not finished visits under this node's subgraph,
-    /// mainly for computing virtual loss when multi-threading is used.
-    std::atomic<uint32_t> nVirtual;
+    static uint32_t leafCode(uint64_t state) { return uint32_t((state & ~Mark) >> 32); }
+    static uint32_t leafVisits(uint64_t state)
+    {
+        auto k = leafCode(state);
+        return k < Empty ? 1u : (k == Empty ? 0u : uint32_t(state));
+    }
+    static uint64_t terminal(Value v) { return (uint64_t(Empty + (v - VALUE_NONE)) << 32) | 1; }
+    static Value    leafValue(uint64_t state)
+    {
+        return Value(int(leafCode(state) - Empty) + VALUE_NONE);
+    }
+    static std::pair<float, float> terminalMeans(Value v);
+    static std::pair<float, float> meansOf(uint64_t state)
+    {
+        if (const auto *h = headOf(state))
+            return {h->q.load(std::memory_order_relaxed), h->d.load(std::memory_order_relaxed)};
+        uint32_t high = leafCode(state);
+        if (high >= Empty)
+            return high == Empty ? std::pair<float, float> {1, 0} : terminalMeans(leafValue(state));
+        float    q, d;
+        uint32_t low = uint32_t(state);
+        if (high == NegZero)
+            high = 0x80000000u;
+        std::memcpy(&q, &low, sizeof(q));
+        std::memcpy(&d, &high, sizeof(d));
+        return {q, d};
+    }
 
-    /// Average utility (from current side to move) of this node, in [-1,1].
-    std::atomic<float> q;
+    static ValueBound rawBound(uint64_t state)
+    {
+        if (auto *head = headOf(state))
+            return head->getBound();
+        ValueBound b;
+        if (leafCode(state) > Empty) {
+            b.lower = VALUE_NONE;
+            b.upper = Eval(leafValue(state));
+        }
+        return b;
+    }
 
-    /// Average squared utility of this node, for computing utility variance.
-    std::atomic<float> qSqr;
-
-    /// Average draw rate of this node in [0,1]. Not flipped when changing side.
-    std::atomic<float> d;
-
-    /// The age of this node, used to find and recycle unused nodes.
-    std::atomic<uint32_t> age;
-
-    /// The propogated terminal value bound of this node.
-    std::atomic<ValueBound> bound;
-
-    /// For non-terminal node, this stores the node's raw utility value in [-1,1].
-    /// Higher values means better position from current side to move.
-    float utility;
-
-    /// For non-terminal node, this stores the node's raw draw probability in [0,1].
-    /// (from current side to move).
-    float drawRate;
-
-    /// Write the terminal statistics (utility, draw rate, mean value stats
-    /// and bound) derived from the given terminal value. Does not touch the
-    /// visit count or terminalValue itself.
-    void writeTerminalStats(Value value);
-
-    /// For terminal node, this stores the theoretical value (from current
-    /// side to move), including the game ply to mate/mated. If this node is
-    /// not a terminal node, this value is VALUE_NONE. After the node has
-    /// been published, it transitions at most once from VALUE_NONE to a
-    /// terminal value (see tryMarkTerminal()).
-    std::atomic<Eval> terminalValue;
+    // VALUE_NONE marks a terminal evaluation, distinct from a proof
+    // obtained by backing up child bounds.
+    static ValueBound boundOf(uint64_t state)
+    {
+        auto b = rawBound(state);
+        if (b.lower == VALUE_NONE)
+            b.lower = b.upper;
+        return b;
+    }
 };
-
-/// Estimated heap footprint in bytes of one node stored in the node table.
-inline size_t nodeFootprint()
-{
-    return sizeof(Node) + NodeTableEntryOverhead;
-}
-
-/// Estimated heap footprint in bytes of the EdgeArray allocation made by
-/// Node::createEdges for the given number of edges.
-inline size_t edgeArrayFootprint(uint32_t numEdges)
-{
-    return sizeof(EdgeArray) + numEdges * sizeof(Edge) + EdgeArrayAllocOverhead;
-}
 
 }  // namespace Search::MCTS

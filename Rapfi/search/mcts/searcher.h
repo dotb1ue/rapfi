@@ -33,6 +33,7 @@ namespace Search::MCTS {
 class MCTSSearcher : public Searcher
 {
 public:
+    EdgePool edgePool;
     /// The node table for storing and finding all transposition nodes.
     /// Per-game memory: fully cleared only by clear(clearAllMemory=true).
     std::unique_ptr<NodeTable> nodeTable;
@@ -46,8 +47,6 @@ public:
         Node *root = nullptr;
         /// The searched position of last root node
         std::vector<Pos> previousPosition;
-        /// The global node age to synchronize the node table
-        uint32_t globalNodeAge = 0;
         // Reuse cached priors and values only in the same evaluation context.
         uint64_t       evaluatorVersion = 0;
         int            boardSize        = 0;
@@ -82,11 +81,11 @@ public:
     /// is signalled by memoryLimitKB == 0, never by this field.
     size_t graphMemoryLimit = 0;
 
-    /// Estimated bytes of live graph memory (nodes + edge arrays +
-    /// per-allocation overhead constants). Updated at node insertion, edge
-    /// creation, and the recycle sweep; survives clear(false) together with
-    /// the node table contents; zeroed by clear(true).
-    std::atomic<size_t> graphMemoryUsed {0};
+    std::atomic<size_t> nodeBytes {0};
+    size_t graphBytes() const
+    {
+        return nodeBytes.load(std::memory_order_relaxed) + edgePool.memoryBytes();
+    }
 
     MCTSSearcher();
     ~MCTSSearcher() = default;

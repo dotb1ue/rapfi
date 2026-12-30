@@ -18,44 +18,34 @@
 
 #include "node.h"
 
+#include "../../core/platform.h"
 #include "../../eval/scoretables.h"
-#include "nodetable.h"
 
+#include <tuple>
 #include <type_traits>
 
 namespace Search::MCTS {
 
-namespace {
+size_t EdgeArray::destroy()
+{
+    static_assert(std::is_trivially_destructible_v<Edge>
+                  && std::is_trivially_destructible_v<EdgeArray>);
+    const size_t bytes = heapBytes();
+    ::operator delete(this);
+    return bytes;
+}
 
-/// Raw storage type backing every EdgeArray allocation. The flexible-length
-/// edge array is allocated as an array of this type, so all deallocation
-/// paths must free it as an array of this same type.
-using EdgeArrayAlloc = std::aligned_storage_t<sizeof(EdgeArray), alignof(EdgeArray)>;
-
-}  // namespace
-
-Node::Node(HashKey hash, uint32_t age)
-    : hash(hash)
-    , edges(nullptr)
-    , n(0)
-    , nVirtual(0)
-    , q(1.0f)  // Default as a losing node for the parent's side of view
-    , qSqr(1.0f)
-    , d(0.0f)
-    , age(age)
-    , bound()
-    , terminalValue(static_cast<Eval>(VALUE_NONE))
-{}
+Node::Node(HashKey hash) : hash(hash), edges(uint64_t(Empty) << 32) {}
 
 Node::~Node()
 {
-    EdgeArray *edgeArray = edges.exchange(nullptr, std::memory_order_relaxed);
-    if (edgeArray)
-        delete[] reinterpret_cast<EdgeArrayAlloc *>(edgeArray);
+    if (auto *head = getEdges())
+        head->destroy();
 }
 
-void Node::writeTerminalStats(Value value)
+std::pair<float, float> Node::terminalMeans(Value value)
 {
+    float utility, drawRate;
     if (value >= VALUE_MATE_IN_MAX_PLY) {
         utility  = 1.0;
         drawRate = 0.0f;
@@ -72,10 +62,7 @@ void Node::writeTerminalStats(Value value)
     assert(utility >= -1.0f && utility <= 1.0f);
     assert(drawRate >= 0.0f && drawRate <= 1.0f);
 
-    q.store(utility, std::memory_order_relaxed);
-    qSqr.store(utility * utility, std::memory_order_relaxed);
-    d.store(drawRate, std::memory_order_relaxed);
-    bound.store(ValueBound {value}, std::memory_order_relaxed);
+    return {utility, drawRate};
 }
 
 void Node::setTerminal(Value value)
@@ -85,9 +72,7 @@ void Node::setTerminal(Value value)
     // This publication path is reserved for the single evaluating thread:
     // other threads discard their visits until the release store below.
     assert(getVisits() == 0);
-    terminalValue.store(static_cast<Eval>(value), std::memory_order_relaxed);
-    writeTerminalStats(value);
-    n.store(1, std::memory_order_release);
+    edges.store(terminal(value), std::memory_order_release);
 }
 
 bool Node::tryMarkTerminal(Value value)
@@ -95,112 +80,96 @@ bool Node::tryMarkTerminal(Value value)
     assert(value != VALUE_NONE);
     assert(-VALUE_INFINITE <= value && value <= VALUE_INFINITE);
 
-    // Invariant: after publication, terminalValue moves away from VALUE_NONE
-    // at most once in a node's lifetime. Claiming the transition with this
-    // CAS makes the winner the only writer of the terminal statistics, and
-    // the visit count is deliberately left untouched so visits accumulated
-    // by concurrent playouts are preserved (a reader may transiently observe
-    // a terminal node whose mean stats still hold the evaluated values; the
-    // parent's next updateStats() recomputes from the terminal stats).
-    Eval expected = static_cast<Eval>(VALUE_NONE);
-    if (!terminalValue.compare_exchange_strong(expected,
-                                               static_cast<Eval>(value),
-                                               std::memory_order_relaxed))
-        return false;
-
-    writeTerminalStats(value);
-    return true;
+    // Claim only an unexpanded, non-terminal leaf, preserving every visit.
+    auto state = edges.load(std::memory_order_acquire);
+    return leafCode(state) < Empty
+           && edges.compare_exchange_strong(state, terminal(value), std::memory_order_acq_rel);
 }
 
 void Node::setNonTerminal(float utility, float drawRate)
 {
-    assert(utility >= -1.0f && utility <= 1.0f);
-    assert(drawRate >= 0.0f && drawRate <= 1.0f);
-
-    this->utility  = utility;
-    this->drawRate = drawRate;
-    terminalValue.store(static_cast<Eval>(VALUE_NONE), std::memory_order_relaxed);
-
-    q.store(utility, std::memory_order_relaxed);
-    qSqr.store(utility * utility, std::memory_order_relaxed);
-    d.store(drawRate, std::memory_order_relaxed);
-    n.store(1, std::memory_order_release);
-}
-
-bool Node::createEdges(MovePicker &movePicker, std::atomic<size_t> *allocCounter)
-{
-    Pos      moveList[MAX_MOVES];
-    float    policyList[MAX_MOVES];
-    uint32_t numEdges = 0;
-    // Moves from the move picker should be sorted
-    while (Pos move = movePicker()) {
-        assert(movePicker.hasNormalizedPolicy());
-        moveList[numEdges]   = move;
-        policyList[numEdges] = movePicker.curMoveNormalizePolicy();
-        numEdges++;
+    // Invalid model output must never turn into an expansion tag. Preserve
+    // both signs of zero and every bit of an in-range evaluation.
+    if (UNLIKELY(!(utility >= -1.0f && utility <= 1.0f && drawRate >= 0.0f && drawRate <= 1.0f))) {
+        utility = drawRate = 0.0f;
     }
 
-    // If no valid edges, then this node is a (mated) terminal node
-    if (numEdges == 0)
+    uint32_t low, high;
+    std::memcpy(&low, &utility, sizeof(low));
+    std::memcpy(&high, &drawRate, sizeof(high));
+    if (high == 0x80000000u)
+        high = NegZero;
+    edges.store((uint64_t(high) << 32) | low, std::memory_order_release);
+}
+
+bool Node::createEdges(MovePicker &movePicker, EdgePool &pool, bool root)
+{
+    Prior    candidates[MAX_MOVES];
+    unsigned count = 0;
+    while (Pos move = movePicker()) {
+        assert(movePicker.hasNormalizedPolicy());
+        candidates[count++] = Prior(move, movePicker.curMoveNormalizePolicy());
+    }
+    if (!count)
         return true;
 
-    size_t     numAllocs = (sizeof(EdgeArray) + numEdges * sizeof(Edge)) / sizeof(EdgeArrayAlloc);
-    EdgeArray *tempEdges = reinterpret_cast<EdgeArray *>(new EdgeArrayAlloc[numAllocs]);
+    auto *head = new (::operator new(EdgeArray::allocationSize(count))) EdgeArray(count);
+    for (unsigned i = 0; i < count; ++i)
+        head->init(i, candidates[i]);
 
-    // Copy the move and policy array to the allocated edge array
-    tempEdges->numEdges = numEdges;
-    for (uint32_t i = 0; i < numEdges; i++)
-        new (&tempEdges->edges[i]) Edge(moveList[i], policyList[i]);
-
-    EdgeArray *expected = nullptr;
-    bool       suc = edges.compare_exchange_strong(expected, tempEdges, std::memory_order_release);
-    // If we are not the one that sets the edge array, then we need to delete the temp edge array
-    if (!suc)
-        delete[] reinterpret_cast<EdgeArrayAlloc *>(tempEdges);
-    else if (allocCounter)
-        allocCounter->fetch_add(edgeArrayFootprint(numEdges), std::memory_order_relaxed);
-
-    return false;
+    // Until publication the means are immutable. A racing publisher may
+    // see newer stats, but then its CAS loses and the copy is discarded.
+    std::tie(head->utility, head->drawRate) = means();
+    head->q.store(head->utility, std::memory_order_relaxed);
+    head->d.store(head->drawRate, std::memory_order_relaxed);
+    head->qSqr.store(head->utility * head->utility, std::memory_order_relaxed);
+    auto state = edges.load(std::memory_order_acquire);
+    // An evaluated leaf cannot accumulate visits until it is terminal or
+    // expanded. A promoted terminal root is expanded with workers stopped.
+    if (!(state & Expanded) && (root || leafCode(state) < Empty)) {
+        head->initializeStats(leafVisits(state), rawBound(state));
+        if (edges.compare_exchange_strong(state, address(head), std::memory_order_acq_rel)) {
+            pool.heapBytes.fetch_add(head->heapBytes(), std::memory_order_relaxed);
+            return false;
+        }
+    }
+    head->destroy();
+    return !(state & Expanded);
 }
 
-float Node::getQVar(float priorVar, float priorWeight) const
+float Node::getQVar() const
 {
-    uint32_t visits = n.load(std::memory_order_relaxed);
-    if (visits < 2)
-        return priorVar;
-
-    float weight        = visits;
-    float utilityAvg    = q.load(std::memory_order_relaxed);
-    float utilitySqrAvg = qSqr.load(std::memory_order_relaxed);
-
-    // sample_var = (utilitySqrAvg - utilityAvg * utilityAvg) * weight / (weight - 1.0f)
-    // regula_var = (sample_var * (weight-1) + varPrior * priorWeight) / (weight-1 + priorWeight)
-    float sampleVariance = std::max(utilitySqrAvg - utilityAvg * utilityAvg, 0.0f);
-    float regularizedVariance =
-        (sampleVariance * weight + priorVar * priorWeight) / (weight + priorWeight - 1.0f);
-    return regularizedVariance;
+    const auto state = edges.load(std::memory_order_acquire);
+    if (const auto *head = headOf(state))
+        return head->utilityVariance(head->getVisits(),
+                                     head->q.load(std::memory_order_relaxed),
+                                     1.0f,
+                                     1.0f);
+    // All samples at an unexpanded terminal leaf have the same utility.
+    uint32_t visits = leafVisits(state);
+    return visits < 2 ? 1.0f : 1.0f / (float(visits) + 1.0f - 1.0f);
 }
 
-void Node::updateStats()
+template <bool Parallel>
+void Node::updateStats(uint32_t completed)
 {
     // Concurrency note: child visit counts and values are read with relaxed
     // atomics while other threads may be updating them. The aggregation is
     // statistically tolerant by design - a slightly stale or torn-across-
     // children snapshot only perturbs this node's running averages, which the
     // next updateStats() call recomputes from scratch.
-    const EdgeArray *edgeArray = getEdges();
-    // If this node is not expanded, then we do not need to update any stats
-    if (!edgeArray)
-        return;
+    EdgeArray *edgeArray = getEdges();
+    assert(edgeArray && completed);
 
     uint32_t   nSum     = 1;
-    float      qSum     = utility;
-    float      qSqrSum  = utility * utility;
-    float      dSum     = drawRate;
+    float      qSum     = edgeArray->utility;
+    float      qSqrSum  = qSum * qSum;
+    float      dSum     = edgeArray->drawRate;
     ValueBound maxBound = ValueBound {-VALUE_INFINITE};
-    for (uint32_t i = 0; i < edgeArray->numEdges; i++) {
+    for (uint32_t i = 0; i < edgeArray->numEdges(); ++i) {
         const Edge &edge   = (*edgeArray)[i];
-        uint32_t    childN = edge.getVisits();
+        auto        view   = edge.read();
+        uint32_t    childN = view.visits;
 
         // No need to read from child node if it has zero edge visits
         if (childN == 0) {
@@ -209,27 +178,35 @@ void Node::updateStats()
             break;
         }
 
-        Node *childNode = edge.getChild();
+        Node *childNode = view.child;
         assert(childNode);  // child node should be guaranteed to be non-null
 
-        float childQ    = childNode->q.load(std::memory_order_relaxed);
-        float childQSqr = childNode->qSqr.load(std::memory_order_relaxed);
-        float childD    = childNode->d.load(std::memory_order_relaxed);
+        auto        childState = childNode->edges.load(std::memory_order_acquire);
+        const auto *child      = headOf(childState);
+        auto [childQ, childD]  = meansOf(childState);
+        float childQSqr = child ? child->qSqr.load(std::memory_order_relaxed) : childQ * childQ;
         nSum += childN;
         qSum += childN * (-childQ);  // Flip side for child's utility
         qSqrSum += childN * childQSqr;
         dSum += childN * childD;
-        maxBound |= childNode->bound.load(std::memory_order_relaxed);
+        maxBound |= boundOf(childState);
     }
 
     float norm = 1.0f / nSum;
-    q.store(qSum * norm, std::memory_order_relaxed);
-    qSqr.store(qSqrSum * norm, std::memory_order_relaxed);
-    d.store(dSum * norm, std::memory_order_relaxed);
+    edgeArray->q.store(qSum * norm, std::memory_order_relaxed);
+    edgeArray->qSqr.store(qSqrSum * norm, std::memory_order_relaxed);
+    edgeArray->d.store(dSum * norm, std::memory_order_relaxed);
 
-    // Only update bound if this is not a terminal node
-    if (!isTerminal())
-        bound.store(maxBound, std::memory_order_relaxed);
+    auto &stats = *edgeArray;
+    if (stats.bound.load(std::memory_order_relaxed).lower != VALUE_NONE)
+        stats.bound.store(maxBound, std::memory_order_relaxed);
+    if constexpr (Parallel)
+        stats.visits.fetch_add(completed, std::memory_order_acq_rel);
+    else
+        stats.visits.store(stats.visits.load(std::memory_order_relaxed) + completed,
+                           std::memory_order_relaxed);
 }
+template void Node::updateStats<false>(uint32_t);
+template void Node::updateStats<true>(uint32_t);
 
 }  // namespace Search::MCTS

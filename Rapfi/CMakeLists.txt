@@ -348,6 +348,7 @@ set(HEADERS
     search/ab/parameter.h
     search/ab/searcher.h
     search/ab/searchstack.h
+    search/mcts/edge.h
     search/mcts/node.h
     search/mcts/nodetable.h
     search/mcts/searcher.h
