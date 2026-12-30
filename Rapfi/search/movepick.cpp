@@ -27,7 +27,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace {
 
@@ -71,6 +74,99 @@ constexpr size_t InsertionSortLimit = MAX_MOVES / 4;
 constexpr size_t SortLimit          = MAX_MOVES * 2 / 3;
 constexpr size_t MainPrefix         = 4;
 
+constexpr unsigned PolicyBins = 128;
+
+unsigned policyBin(float policy)
+{
+    uint32_t bits;
+    static_assert(sizeof(bits) == sizeof(policy));
+    // Group [0, 1] in descending order, using one bit of the significand.
+    std::memcpy(&bits, &policy, sizeof(bits));
+    return std::min((0x3f800000u - bits) >> 22, PolicyBins - 1);
+}
+
+/// Bin nonnegative priors by exponent and high mantissa bits, then insertion-sort
+/// the nearly ordered list. Only the regular comparator determines the final order.
+void sortPolicies(ScoredMove *begin, ScoredMove *end)
+{
+    unsigned offsets[PolicyBins] {};
+    for (auto *p = begin; p != end; ++p)
+        ++offsets[policyBin(p->policy)];
+
+    unsigned total = 0;
+    for (auto &offset : offsets) {
+        // Avoid quadratic work for clustered distributions.
+        if (offset > 64) {
+            std::sort(begin, end, ScoredMove::PolicyComparator {});
+            return;
+        }
+        unsigned count = offset;
+        offset         = total;
+        total += count;
+    }
+
+    ScoredMove tmp[SortLimit];
+    for (auto *p = begin; p != end; ++p)
+        tmp[offsets[policyBin(p->policy)]++] = *p;
+
+    ScoredMove::PolicyComparator comp;
+    for (auto *p = begin; p != end; ++p) {
+        ScoredMove move = tmp[p - begin];
+        auto      *q    = p;
+        for (; q != begin && comp(move, q[-1]); --q)
+            *q = q[-1];
+        *q = move;
+    }
+}
+
+// Ordinary lists arrive in position order. Select complete bins, including
+// every tie across the prefix boundary, then stably order the shortlist.
+// Return false without touching the input if full ordering is needed.
+bool sortPolicyPrefix(ScoredMove *begin, ScoredMove *end, unsigned prefix)
+{
+    assert(prefix && prefix < end - begin);
+    unsigned counts[PolicyBins] {};
+    for (auto *p = begin; p != end; ++p)
+        ++counts[policyBin(p->policy)];
+
+    unsigned bins = 0, total = 0;
+    while (total < prefix)
+        total += counts[bins++];
+
+    // Flat distributions can place most candidates in the same bin.
+    constexpr unsigned MaxShortlist = 48;
+    if (total > MaxShortlist)
+        return false;
+
+    ScoredMove shortlist[MaxShortlist + 1];
+    unsigned   n = 0;
+    for (auto *p = begin; p != end; ++p) {
+        shortlist[n] = *p;
+        n += policyBin(p->policy) < bins;
+    }
+    assert(n == total);
+
+    for (unsigned i = 1; i < n; ++i) {
+        ScoredMove move = shortlist[i];
+        unsigned   j    = i;
+        while (j && move.policy > shortlist[j - 1].policy) {
+            shortlist[j] = shortlist[j - 1];
+            --j;
+        }
+        shortlist[j] = move;
+    }
+
+    // On short lists fastPartialSort always admits the first cell and
+    // skips negative scores after it. Fall back if that affects this prefix.
+    if (end - begin <= InsertionSortLimit)
+        for (unsigned i = 0; i < prefix; ++i)
+            if (shortlist[i].score < 0 && shortlist[i].pos != begin->pos)
+                return false;
+
+    std::copy_n(shortlist, prefix, begin);
+    return true;
+}
+
 /// Partial sort the move list up to the score limit. It dynamiclly decides
 /// which sorting algorithm to use based on how many moves are in the list.
 template <typename Comparator>
@@ -90,11 +186,66 @@ void fastPartialSort(ScoredMove *begin, ScoredMove *end, Score limit, Comparator
             }
     }
     else if (nMoves <= SortLimit) {
-        std::sort(begin, end, comp);
+        // Only this range fully orders the list. Preserve the exact tail order
+        // of both the score-filtered insertion sort and the large partial sort.
+        if constexpr (std::is_same_v<Comparator, ScoredMove::PolicyComparator>)
+            sortPolicies(begin, end);
+        else
+            std::sort(begin, end, comp);
     }
     else {
         std::partial_sort(begin, begin + SortLimit, end, comp);
     }
+}
+
+/// Ordinary normalized lists use every candidate once in row-major order.
+/// Gather the logits and original scores directly into the move list so the
+/// softmax reduction visits exactly the same cells as PolicyBuffer::applySoftmax.
+ScoredMove *generatePolicyMain(const Board           &board,
+                               Evaluation::Evaluator &evaluator,
+                               ScoredMove            *moves,
+                               const unsigned char   *mask = nullptr)
+{
+    Evaluation::PolicyBuffer policy(board.size());
+    if (mask) {
+        // Preserve the original row-major reduction order. In particular,
+        // opening rules can enlarge the candidate area on root promotion.
+        for (int y = 0; y < board.size(); ++y) {
+            uint64_t row = mask[0] | (mask[1] << 8);
+            if (board.size() > 15)
+                row |= mask[2] << 16;
+            mask += board.size() > 15 ? 3 : 2;
+            while (row)
+                policy.setComputeFlag(Pos(pop_lsb(row), y));
+        }
+    }
+    else
+        policy.setComputeFlagForAllCandidateCell(board);
+    evaluator.evaluatePolicy(board, policy);
+
+    ScoredMove *end = moves;
+    float       maxPolicy = std::numeric_limits<float>::lowest();
+    for (int y = 0; y < board.size(); ++y) {
+        uint64_t row = policy.computeRow(y);
+        while (row) {
+            Pos pos {pop_lsb(row), y};
+            end->pos    = pos;
+            end->score  = policy.score(pos);
+            end->policy = policy[pos];
+            maxPolicy   = std::max(maxPolicy, end->policy);
+            ++end;
+        }
+    }
+
+    float sum = 0;
+    for (auto *p = moves; p != end; ++p)
+        sum += p->policy = std::exp(p->policy - maxPolicy);
+    if (sum != 0) {
+        float scale = 1.0f / sum;
+        for (auto *p = moves; p != end; ++p)
+            p->policy *= scale;
+    }
+    return end;
 }
 
 /// Make the first current move to have policy = 1.0f and the rest to have policy = 0.0f.
@@ -464,6 +615,104 @@ void MovePicker::scoreAndSortMoves()
 #endif
 }
 
+void MovePicker::savePolicyMask(unsigned char *mask) const
+{
+    static_assert(MAX_BOARD_SIZE <= 24);
+    assert(replayable);
+    Evaluation::PolicyBuffer policy(board.size());
+    policy.setComputeFlagForAllCandidateCell(board);
+    for (int y = 0; y < board.size(); ++y) {
+        uint32_t row = policy.computeRow(y);
+        *mask++      = uint8_t(row);
+        *mask++      = uint8_t(row >> 8);
+        if (board.size() > 15)
+            *mask++ = uint8_t(row >> 16);
+    }
+}
+
+// Renju legality is deterministic for the same position. Keep every
+// candidate in the softmax and discard forbidden moves only after sorting.
+static ScoredMove *filterForbidden(const Board &board, ScoredMove *first, ScoredMove *last)
+{
+    return std::remove_if(first, last, [&](const ScoredMove &m) {
+        return board.pattern4(m.pos, BLACK) == FORBID && board.checkForbiddenPoint(m.pos);
+    });
+}
+
+void MovePicker::replayPolicy(const Board         &board,
+                              const unsigned char *mask,
+                              ScoredMove          *moves,
+                              unsigned             prefix)
+{
+    auto *end = generatePolicyMain(board, *board.thisThread()->evaluator, moves, mask);
+    // A forbidden move may precede any legal prefix. Use the original
+    // full ordering in this case, including its short-list score filter.
+    const bool filter = board.sideToMove() == BLACK && board.p4Count(BLACK, FORBID)
+                        && board.thisThread()->options().rule == RENJU;
+    if (!filter && prefix && prefix < end - moves && sortPolicyPrefix(moves, end, prefix))
+        return;
+    fastPartialSort(moves, end, 0, ScoredMove::PolicyComparator {});
+    if (filter) {
+        auto *legalEnd = filterForbidden(board, moves, end);
+        assert(legalEnd - moves >= prefix);
+        (void)legalEnd;
+    }
+}
+
+void MovePicker::preparePolicyMain(unsigned replayPrefix)
+{
+    auto &evaluator  = *board.thisThread()->evaluator;
+    curMove          = moves;
+    endMove          = generatePolicyMain(board, evaluator, moves);
+    hasPolicy        = true;
+    stage            = ALLMOVES;
+    replayable       = evaluator.reproduciblePolicy();
+    const unsigned n = endMove - moves;
+    if (replayPrefix && replayable && replayPrefix < n
+        && n - replayPrefix > policyMaskSize(board.size() > 15) / 3
+        && sortPolicyPrefix(moves, endMove, replayPrefix))
+        return;
+
+    fastPartialSort(moves, endMove, 0, ScoredMove::PolicyComparator {});
+    // A partially sorted list can have a higher raw prior in its tail.
+    // In that case keep all priors for PV extraction during the first visit.
+    if (n <= InsertionSortLimit && replayable)
+        replayable = std::none_of(moves, endMove, [&](const ScoredMove &m) {
+            return m.policy > moves->policy;
+        });
+}
+
+std::pair<const ScoredMove *, const ScoredMove *>
+MovePicker::takeNormalizedMoves(unsigned replayPrefix)
+{
+    assert(useNormalizedPolicy && ttMove == Pos::NONE);
+    if (stage == MAIN_MOVES && board.thisThread() && board.thisThread()->evaluator
+        && !(rule == RENJU && board.sideToMove() == BLACK && board.p4Count(BLACK, FORBID))) {
+        preparePolicyMain(replayPrefix);
+        curMove  = endMove;
+        lastMove = endMove > moves ? endMove - 1 : nullptr;
+        return {moves, endMove};
+    }
+    // The first pick completes generation, scoring and sorting. Only Renju
+    // forbidden points can still exclude a move from the normalized list.
+    if (!(*this)())
+        return {moves, moves};
+    assert(stage == ALLMOVES && lastMove == curMove - 1);
+    const ScoredMove *first = lastMove;
+    if (rule == RENJU && board.sideToMove() == BLACK) {
+        endMove = filterForbidden(board, curMove, endMove);
+        // The first legal move may no longer have the largest prior on
+        // a partially ordered list. Preserve the initial PV scan then.
+        if (replayable && first != moves)
+            replayable = std::none_of(curMove, endMove, [&](const ScoredMove &m) {
+                return m.policy > first->policy;
+            });
+    }
+    curMove  = endMove;
+    lastMove = endMove - 1;
+    return {first, endMove};
+}
+
 void MovePicker::skipToLast(Pos excluded)
 {
     if (stage != ALLMOVES && stage != MAIN_PREFIX)
@@ -513,6 +762,10 @@ top:
         assert(!board.p4Count(~board.sideToMove(), B_FLEX4));
 
         curMove = moves;
+        if (useNormalizedPolicy && board.thisThread() && board.thisThread()->evaluator) {
+            preparePolicyMain(0);
+            goto top;
+        }
         if (!useNormalizedPolicy
             && (!board.thisThread() || !board.thisThread()->evaluator)
 #ifdef POLICY_TRAINING

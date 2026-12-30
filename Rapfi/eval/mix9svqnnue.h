@@ -46,6 +46,7 @@ public:
                  const std::filesystem::path &blackWeightPath,
                  const std::filesystem::path &whiteWeightPath);
     ~MixEvaluator() override;
+    bool reproduciblePolicy() const override { return true; }
 
     ValueType evaluateValue(const Board &board, AccLevel level) override;
     void      evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level) override;

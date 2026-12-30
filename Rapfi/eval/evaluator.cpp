@@ -44,7 +44,13 @@ ValueType::ValueType(float winLogits, float lossLogits, float drawLogits, bool a
         drawProb *= invSum;
     }
 
-    val = Evaluation::winRateToValue(winningRate());
+    // Keep invalid network outputs out of the float-to-integer conversion.
+    float rate = winningRate();
+    if (UNLIKELY(!(rate >= 0.0f && rate <= 1.0f))) {
+        winProb = lossProb = rate = 0.5f;
+        drawProb = 0.0f;
+    }
+    val = Evaluation::winRateToValue(rate);
 }
 
 ValueType ValueType::valueOfDrawWinRate(float drawWinRate, float newdrawProb)
@@ -86,9 +92,14 @@ void PolicyBuffer::setComputeFlagForAllEmptyCell(const Board &board, bool enable
 
 void PolicyBuffer::setComputeFlagForAllCandidateCell(const Board &board, bool enabled)
 {
-    FOR_EVERY_CAND_POS(&board, pos)
-    {
-        setComputeFlag(pos, enabled);
+    const Bitboard candidates = board.candidateIterSet();
+    // The padded bitboard packs two 32-bit rows in each word. Wall bits
+    // are already zero because candidateIterSet intersects empty cells.
+    for (int y = 0; y < board.size(); ++y) {
+        const int      row   = y + BOARD_BOUNDARY;
+        const int      shift = (row & 1) * FULL_BOARD_SIZE;
+        const uint32_t mask  = uint32_t(candidates.words[row / 2] >> shift) >> BOARD_BOUNDARY;
+        computeRows[y]       = enabled ? computeRows[y] | mask : computeRows[y] & ~mask;
     }
 }
 

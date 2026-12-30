@@ -182,6 +182,9 @@ public:
     virtual void evaluatePolicy(const Board  &board,
                                 PolicyBuffer &policyBuffer,
                                 AccLevel      level = ACC_LEVEL_BEST) = 0;
+    /// True only when the same stones, side and candidate mask reproduce the
+    /// exact same policy across histories and workers using this model.
+    virtual bool reproduciblePolicy() const { return false; }
     /// Gets the supported number of value's accuracy levels.
     virtual int getNumValueAccLevel() const { return 1; }
     /// Gets the supported number of policy's accuracy levels.

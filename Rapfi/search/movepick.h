@@ -21,6 +21,8 @@
 #include "../game/movegen.h"
 #include "history.h"
 
+#include <utility>
+
 #ifdef POLICY_TRAINING
     #include "../tuning/policytrace.h"
 #endif
@@ -52,6 +54,20 @@ public:
     /// Gets the next move in the sorted move list.
     /// Allow deferred sorting when the caller can skip a count-pruned tail.
     [[nodiscard]] Pos operator()(bool allowPrefix = false);
+
+    /// Consume the remaining normalized moves as a range owned by this picker.
+    /// With replayPrefix > 0 the full count is still returned. For replayable
+    /// lists longer than that prefix, consume only the first replayPrefix entries.
+    std::pair<const ScoredMove *, const ScoredMove *>
+    takeNormalizedMoves(unsigned replayPrefix = 0);
+
+    /// Ordinary lists scored by a position-only model can
+    /// be replayed from the scoring mask before Renju legality filtering.
+    bool            canReplayPolicy() const { return replayable; }
+    static unsigned policyMaskSize(bool wide) { return wide ? 3 * MAX_BOARD_SIZE : 2 * 15; }
+    void            savePolicyMask(unsigned char *mask) const;
+    static void
+    replayPolicy(const Board &board, const unsigned char *mask, ScoredMove *moves, unsigned prefix);
 
     /// Skip to the last eligible move once the picker has prepared its final list.
     void skipToLast(Pos excluded);
@@ -90,6 +106,7 @@ private:
     template <ScoreType T>
     auto orderingScorer(Color self, bool trace);
     ScoredMove *generateClassicalMain();
+    void        preparePolicyMain(unsigned replayPrefix);
     template <ScoreType T>
     void scoreAllMoves();
     /// Score all generated moves and partial-sort them best-first: by policy when
@@ -113,6 +130,7 @@ private:
     Pos                ttMove;
     bool               allowPlainB4InVCF;
     bool               hasPolicy;
+    bool               replayable = false;
     bool               useNormalizedPolicy;
     // BUG: stored but not yet applied - scoreAllMoves() calls applySoftmax() at the
     // default temperature 1.0. Keep the plumbing; wiring it is a pending (SPRT-gated) fix.
