@@ -327,9 +327,77 @@ inline float policyOutput(const int32_t *features, const Head::HeadBucket &bucke
     return F32::reduceadd(sum) + bucket.policy_output_bias;
 }
 
+#if defined(USE_AVX512) && defined(USE_VNNI)
+// Each 64-byte weight vector contributes to four positions. Processing 64
+// outputs per tile keeps the 16 independent VNNI accumulators in registers.
+using StarInputs  = std::array<const int8_t *, 4>;
+using StarOutputs = std::array<int8_t *, 4>;
+
+template <int OutSize>
+void linear4(int32_t (&result)[4][OutSize],
+             const StarInputs                  &input,
+             const FCWeight<OutSize, ValueDim> &w)
+{
+    constexpr int Width = Batch<OutSize, int32_t>::RegWidth;
+    constexpr int Tile  = 4 * Width;
+    static_assert(Tile == 64 && OutSize % Tile == 0);
+    for (int row = 0; row < OutSize; row += Tile) {
+        I32Op::R acc[4][4];
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k)
+                acc[k][j] = I32LS::load(w.bias + row + j * Width);
+
+        for (int i = 0; i < ValueDim; i += 4) {
+            I32Op::R x[4];
+            for (int k = 0; k < 4; ++k) {
+                int32_t word;
+                std::memcpy(&word, input[k] + i, sizeof(word));
+                x[k] = I32Op::set1(word);
+            }
+            for (int j = 0; j < 4; ++j) {
+                auto weight = I8LS::load(w.weight + i * OutSize + (row + j * Width) * 4);
+                for (int k = 0; k < 4; ++k)
+                    I8Op::dot4_u7i8_accum(acc[k][j], x[k], weight);
+            }
+        }
+        for (int k = 0; k < 4; ++k)
+            for (int j = 0; j < 4; ++j)
+                I32LS::store(result[k] + row + j * Width, acc[k][j]);
+    }
+}
+
+void starBlock4(const StarOutputs                         &output,
+                const StarInputs                          &input,
+                const StarBlockWeight<ValueDim, ValueDim> &w)
+{
+    constexpr int N = ValueDim;
+    static_assert(N == 64 && PrebiasStarDown);
+    StarInputs                 rows;
+    alignas(Alignment) int32_t up[4][N * 2], down[4][N];
+    alignas(Alignment) int8_t  a[4][N * 2], b[4][N * 2], dotsum[4][N];
+    linear4(up, input, w.value_corner_up1);
+    for (int q = 0; q < 4; ++q)
+        simd::crelu<N * 2, 128>(a[q], up[q]);
+    linear4(up, input, w.value_corner_up2);
+    for (int q = 0; q < 4; ++q) {
+        simd::crelu<N * 2, 128, true>(b[q], up[q]);
+        simd::dot2<N, 128>(dotsum[q], a[q], b[q]);
+        // The loader subtracted the matching offset from the down projection bias.
+        auto *bytes = reinterpret_cast<uint8_t *>(dotsum[q]);
+        for (int i = 0; i < N; ++i)
+            bytes[i] ^= 0x80;
+        rows[q] = dotsum[q];
+    }
+    linear4(down, rows, w.value_corner_down);
+    for (int q = 0; q < 4; ++q)
+        simd::crelu<N, 128>(output[q], down[q]);
+}
+#endif
+
 template <int OutSize, int InSize>
-inline void
-starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<OutSize, InSize> &w)
+inline void starBlock(int8_t                                  output[OutSize],
+                      const int8_t                            input[InSize],
+                      const StarBlockWeight<OutSize, InSize> &w)
 {
     alignas(Alignment) int8_t dotsum[OutSize];
     if constexpr (IT == simd::AVX2) {
@@ -742,16 +810,43 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
     simd::crelu<FeatureDim, 256, true>(layer0, valueSum.global.data());
 
     const bool sameBucket = cachedGroupBucket == &bucket;
-    auto evaluateGroup = [&](int y, int x, const StarBlockWeight<ValueDim, FeatureDim> &weights) {
+    auto       changed    = [&](int y, int x) {
         alignas(Alignment) int8_t input[FeatureDim];
         simd::crelu<FeatureDim, 32, true>(input, valueSum.group[y][x].data());
         auto &previous = groupInput[y][x];
         if (sameBucket && std::memcmp(input, previous, sizeof(input)) == 0)
-            return;
-
+            return false;
         std::memcpy(previous, input, sizeof(input));
-        starBlock<ValueDim, FeatureDim>(groupOutput[y][x], input, weights);
+        return true;
     };
+    auto evaluateGroup = [&](int y, int x, const StarBlockWeight<ValueDim, FeatureDim> &weights) {
+        if (changed(y, x))
+            starBlock<ValueDim, FeatureDim>(groupOutput[y][x], groupInput[y][x], weights);
+    };
+#if defined(USE_AVX512) && defined(USE_VNNI)
+    // Only batch groups with the same weights. Preserve the group cache on
+    // larger boards, where many moves leave some quantized inputs untouched.
+    auto evaluateGroups = [&](const StarBlockWeight<ValueDim, FeatureDim> &weights,
+                              std::array<int, 4>                           indices) {
+        StarInputs  inputs;
+        StarOutputs outputs;
+        int         count = 0;
+        for (int k : indices) {
+            const int y = k / 3, x = k % 3;
+            if (changed(y, x)) {
+                inputs[count]    = groupInput[y][x];
+                outputs[count++] = groupOutput[y][x];
+            }
+        }
+        if (count == 4)
+            starBlock4(outputs, inputs, weights);
+        else
+            for (int i = 0; i < count; ++i)
+                starBlock<ValueDim, FeatureDim>(outputs[i], inputs[i], weights);
+    };
+    evaluateGroups(bucket.value_corner, {0, 2, 6, 8});
+    evaluateGroups(bucket.value_edge, {1, 3, 5, 7});
+#else
     evaluateGroup(0, 0, bucket.value_corner);
     evaluateGroup(0, 2, bucket.value_corner);
     evaluateGroup(2, 0, bucket.value_corner);
@@ -760,6 +855,7 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
     evaluateGroup(1, 0, bucket.value_edge);
     evaluateGroup(1, 2, bucket.value_edge);
     evaluateGroup(2, 1, bucket.value_edge);
+#endif
     evaluateGroup(1, 1, bucket.value_center);
     cachedGroupBucket = &bucket;
 
@@ -789,6 +885,15 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
     }
 
     // quadrant linear layer
+#if defined(USE_AVX512) && defined(USE_VNNI)
+    StarInputs  inputs;
+    StarOutputs outputs;
+    for (int k = 0; k < 4; ++k) {
+        inputs[k]  = group2[k / 2][k % 2];
+        outputs[k] = layer0 + FeatureDim + k * ValueDim;
+    }
+    starBlock4(outputs, inputs, bucket.value_quad);
+#else
     starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 0 * ValueDim,
                                   group2[0][0],
                                   bucket.value_quad);
@@ -801,6 +906,7 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
     starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 3 * ValueDim,
                                   group2[1][1],
                                   bucket.value_quad);
+#endif
 
     // linear 1
     alignas(Alignment) int32_t layer1i32[ValueDim];
