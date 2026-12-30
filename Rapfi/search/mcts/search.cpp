@@ -394,6 +394,7 @@ template <bool Parallel, bool Root, bool Restricted>
 std::pair<Edge *, Node *> selectChild(Node                    &node,
                                       const AdmittedRootEdges *rootEdges,
                                       BoardPath               &path,
+                                      int                      ply,
                                       EdgePool                &pool)
 {
     assert(!node.isLeaf());
@@ -475,7 +476,7 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
     if (edgeIndex < numEdges) {
         float fpuUtility = fpuValue<Root>(parentQ, edges.utility, exploredPolicySum, path.blends);
 
-        float childPolicy = unexplored ? unexplored->getP() : edges.prior(edgeIndex).getP();
+        float childPolicy = unexplored ? unexplored->getP() : edges.tailPolicy(edgeIndex, *block);
         uint32_t childVisits        = 0;
         uint32_t childVirtualVisits = 0;
         float    selectionValue     = puctSelectionValue(fpuUtility,
@@ -488,7 +489,9 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
         if (selectionValue > bestSelectionValue) {
             bestSelectionValue = selectionValue;
             if (!unexplored) {
-                unexplored = &edges.extend(*block, pool)->slot(edgeIndex);
+                const Board *replay =
+                    edges.needsReplay(edgeIndex) ? &path.materialize(ply) : nullptr;
+                unexplored = &edges.extend(*block, pool, replay)->slot(edgeIndex);
             }
             bestEdge = unexplored;
             bestNode = nullptr;
@@ -512,7 +515,7 @@ bool expandNode(Node &node, const SearchOptions &options, const Board &board)
                           true,
                           RootPolicyTemperature,
                       });
-        bool       noValidMove = node.createEdges(mp, searcher.edgePool, Root);
+        bool       noValidMove = node.createEdges(mp, searcher.edgePool, Root, board);
         assert(!node.isLeaf());
         assert(!noValidMove);
         return false;
@@ -527,7 +530,7 @@ bool expandNode(Node &node, const SearchOptions &options, const Board &board)
                           PolicyTemperature,
                       });
 
-        bool noValidMove = node.createEdges(mp, searcher.edgePool, Root);
+        bool noValidMove = node.createEdges(mp, searcher.edgePool, Root, board);
         if (noValidMove) {
             Value terminalValue = board.p4Count(~board.sideToMove(), A_FIVE)
                                       ? mated_in(board.ply() + 2)
@@ -654,6 +657,7 @@ uint32_t searchNode(Node                    &node,
                 : selectChild<Parallel, Root, Restricted>(node,
                                                           rootEdges,
                                                           path,
+                                                          ply,
                                                           searcher.edgePool);
 
         // When no root edge is in the root move list, no playout can make
@@ -841,9 +845,13 @@ const RankedChild *rankChildren(const EdgeArray &edges, ChildSelection &selectio
     return &selection[best];
 }
 
-/// The policy list can be partially ordered, so compare every prior.
+/// A replayable prefix starts with a highest-prior move. Other lists can
+/// be partially ordered, so compare every prior without materializing edges.
 unsigned bestPolicyIndex(const EdgeArray &edges)
 {
+    if (edges.cached())
+        return 0;
+
     unsigned best    = 0;
     float    highest = edges.prior(0).getP();
     for (unsigned i = 1; i < edges.numEdges(); ++i) {
@@ -1233,7 +1241,7 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     while (last->following())
         last = last->following();
     if (last->end() < head->numEdges())
-        head->extend(*last, edgePool, true);
+        head->extend(*last, edgePool, head->cached() ? th.board.get() : nullptr, true);
 
     // Garbage collect old nodes (only when we go forward, and not with
     // singular root), or whenever the graph memory budget is exceeded.

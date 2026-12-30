@@ -72,13 +72,26 @@ struct alignas(uint32_t) ValueBound
 static_assert(std::atomic<ValueBound>::is_always_lock_free,
               "std::atomic<ValueBound> should be a lock free atomic variable");
 
-// A continuation only needs its range. The head owns all statistics and priors.
+// A continuation needs just its range and the next unexplored policy.
+// Only heads have a candidate count, statistics and a packed policy tail.
 struct alignas(Edge) EdgeBlock
 {
-    unsigned first, extent;
+    static_assert(MAX_MOVES < 512);
+    // A zero-length masked prefix is invalid. Use this code for continuations.
+    static constexpr uint8_t MaskFlag = 0x40;
 
-    unsigned begin() const { return first; }
+    uint32_t countOrFirst : 9;
+    uint32_t extent : 9;
+    uint32_t wide : 1;
+    uint32_t tag : 7;
+    union {
+        float utility;
+        float nextPolicy;
+    };
+
+    unsigned begin() const { return tag == MaskFlag ? countOrFirst : 0; }
     unsigned end() const { return extent; }
+    uint8_t  cached() const { return tag; }
 
     // The atomic link precedes each block, including the head.
     using Link = std::atomic<EdgeBlock *>;
@@ -111,9 +124,8 @@ struct alignas(Edge) EdgeBlock
 /// following its Edge slots. Indices always refer to the original policy order.
 struct EdgeArray : EdgeBlock
 {
-    unsigned                count;
-    unsigned                numEdges() const { return count; }
-    float                   utility = 0, drawRate = 0;
+    unsigned                numEdges() const { return countOrFirst; }
+    float                   drawRate = 0;
     std::atomic<float>      qSqr {0};
     std::atomic<float>      q {0}, d {0};
     std::atomic<uint32_t>   visits {0}, virtualVisits {0};
@@ -136,14 +148,35 @@ struct EdgeArray : EdgeBlock
         return (sample * weight + priorVar * priorWeight) / (weight + priorWeight - 1.0f);
     }
 
-    EdgeArray(unsigned count, unsigned limit) : EdgeBlock {0, limit}, count(count) {}
-
-    unsigned char *firstSlot() { return reinterpret_cast<unsigned char *>(this + 1); }
-    unsigned char *tailSlot(unsigned index)
+    EdgeArray(unsigned count, unsigned limit, bool large, uint8_t prefix)
+        : EdgeBlock {count, limit, large, prefix, {0}}
     {
-        assert(index >= end() && index < numEdges());
-        return firstSlot() + end() * sizeof(Edge) + (index - end()) * sizeof(Prior);
+        assert(prefix != MaskFlag);
     }
+    unsigned char       *firstSlot() { return reinterpret_cast<unsigned char *>(this + 1); }
+    const unsigned char *tailData() const
+    {
+        return reinterpret_cast<const unsigned char *>(this + 1) + end() * sizeof(Edge);
+    }
+
+    // For position-only networks cache a prefix including the next FPU
+    // candidate. Rebuild the rest only if that last candidate is chosen.
+    // The high bit records a path-dependent candidate mask after the prefix.
+    static unsigned storedCount(unsigned count, uint8_t cached)
+    {
+        return cached ? (cached & (MaskFlag - 1)) : count;
+    }
+    unsigned                  stored() const { return storedCount(numEdges(), cached()); }
+    static constexpr unsigned FirstPrefix = 4;
+    // The first narrow window ends in a policy-only candidate. Choosing
+    // it (or promoting this node to root) always replays its move before
+    // creating the slot. No other cached window uses this representation.
+    static bool scoreOnly(uint8_t prefix, bool wide) { return prefix == FirstPrefix && !wide; }
+    bool        scoreOnly(unsigned index) const
+    {
+        return index + 1 == FirstPrefix && scoreOnly(cached(), wide);
+    }
+    bool needsReplay(unsigned index) const { return cached() && index + 1 >= stored(); }
 
     const Edge *find(uint32_t index) const
     {
@@ -165,8 +198,18 @@ struct EdgeArray : EdgeBlock
     }
     Edge &operator[](uint32_t index) { return const_cast<Edge &>(std::as_const(*this)[index]); }
 
-    Prior      prior(uint32_t index) const;
-    EdgeBlock *extend(EdgeBlock &last, EdgePool &pool, bool all = false);
+    Prior prior(uint32_t index) const;
+    float tailPolicy(uint32_t index, const EdgeBlock &last) const
+    {
+        assert(!begin() && index == last.end());
+        if (index >= stored())
+            return last.nextPolicy;
+        uint16_t policy;
+        auto    *data = tailData();
+        std::memcpy(&policy, data + 2 * (index - end()), sizeof(policy));
+        return Prior::decode(policy);
+    }
+    EdgeBlock *extend(EdgeBlock &last, EdgePool &pool, const Board *replay, bool all = false);
     size_t     destroy();
 };
 
@@ -225,7 +268,7 @@ public:
     void setNonTerminal(float utility, float drawRate);
 
     /// Publish an expansion or return true if the node has no legal move.
-    bool createEdges(MovePicker &movePicker, EdgePool &pool, bool root);
+    bool createEdges(MovePicker &movePicker, EdgePool &pool, bool root, const Board &board);
 
     /// Returns the graph hash key of this node.
     HashKey getHash() const { return hash; }
