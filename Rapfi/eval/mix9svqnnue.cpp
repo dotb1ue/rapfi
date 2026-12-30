@@ -165,11 +165,16 @@ public:
     /// Init accumulator state to empty board.
     template <class Mapping>
     void clear(const Weight<Mapping> &w);
-    /// Incrementally update the network state for a stone of pieceColor placed at (x, y).
     template <class Mapping>
-    void move(const Weight<Mapping> &w, Color pieceColor, int x, int y, PoolMode mode);
-    using MixAccumulatorState::finishDeferred;
-    using MixAccumulatorState::reuseForSibling;
+    void applyMoves(Color side, std::vector<MoveCache> &cache, const Weight<Mapping> &w)
+    {
+        if (cache.empty())
+            return;
+        applyMoveCache(side, cache, *this, w);
+        finish(w.head.feature_dwconv_weight);
+    }
+    template <class Mapping>
+    void move(const Weight<Mapping> &w, Color pieceColor, int x, int y);
     using MixAccumulatorState::matchesRoot;
     using MixAccumulatorState::undo;
 
@@ -179,14 +184,16 @@ public:
     void evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer);
 
 private:
-    friend MixAccumulatorState;
+    // Every ply has line shapes and sums for undo. While deferred[v] has a box,
+    // the convolution and pooled sums can be recovered from the last completed base.
+    struct Pending
+    {
+        uint16_t base;
+        int8_t   x, y;
+    } pending[MAX_BOARD_SIZE * MAX_BOARD_SIZE + 1];
 
-    template <bool FinishConv, bool Exclude = false>
-    void poolBox(OutputBox   box,
-                 int         firstRow,
-                 int         fromVersion,
-                 GroupDelta &delta,
-                 OutputBox   exclude = {});
+    void finish(const Kernel &kernel);
+    void poolBox(OutputBox box, int firstRow, int fromVersion, GroupDelta &delta);
 
     // Each perspective owns its accumulator. All nine slots are populated together.
     const Head::HeadBucket *cachedGroupBucket = nullptr;
@@ -493,63 +500,81 @@ void Accumulator::clear(const Weight<Mapping> &w)
 }
 
 // New rows form a dense rectangle. Only the ancestor row needs an index lookup.
-template <bool FinishConv, bool Exclude>
-void Accumulator::poolBox(OutputBox   box,
-                          int         firstRow,
-                          int         fromVersion,
-                          GroupDelta &delta,
-                          OutputBox   exclude)
+void Accumulator::poolBox(OutputBox box, int firstRow, int fromVersion, GroupDelta &delta)
 {
     using ConvB            = Batch<FeatDWConvDim, int16_t>;
     const auto *oldIndices = versionOuterIndexTable + fromVersion * outerBoardSize * outerBoardSize;
+    auto *const conv       = mapConv;
     for (int y = box.y0; y < box.y1; ++y, firstRow += box.x1 - box.x0) {
-        const auto *indices  = oldIndices + y * outerBoardSize;
-        const int   gy       = groupIndex[y - 1];
-        auto        poolSpan = [&](int begin, int end) {
-            for (int x = begin; x < end; ++x) {
-                const auto &oldRow = mapConv[indices[x]];
-                auto       &newRow = mapConv[firstRow + x - box.x0];
-                auto       &group  = delta[gy][groupIndex[x - 1]];
-                for (int b = 0; b < ConvB::NumBatch; ++b) {
-                    const int offset = b * ConvB::RegWidth;
-                    auto      oldF   = I16LS::load(oldRow.data() + offset);
-                    auto      newF   = I16LS::load(newRow.data() + offset);
-                    if constexpr (FinishConv) {
-                        newF = I16Op::add(oldF, newF);
-                        I16LS::store(newRow.data() + offset, newF);
-                    }
-                    auto diff        = I16Op::sub(I16Op::max(newF, I16Op::setzero()),
-                                           I16Op::max(oldF, I16Op::setzero()));
-                    auto [lo, hi]    = Convert<int16_t, int32_t>::convert(diff);
-                    group[2 * b]     = I32Op::add(group[2 * b], lo);
-                    group[2 * b + 1] = I32Op::add(group[2 * b + 1], hi);
-                }
-            }
-        };
-        if constexpr (Exclude) {
-            if (y >= exclude.y0 && y < exclude.y1) {
-                poolSpan(box.x0, std::min(box.x1, exclude.x0));
-                poolSpan(std::max(box.x0, exclude.x1), box.x1);
-                continue;
+        const auto *indices = oldIndices + y * outerBoardSize;
+        const int   gy      = groupIndex[y - 1];
+        auto       *nextRow = conv + firstRow;
+        for (int x = box.x0; x < box.x1; ++x) {
+            const auto &oldRow = conv[indices[x]];
+            auto       &newRow = *nextRow++;
+            auto       &group  = delta[gy][groupIndex[x - 1]];
+            for (int b = 0; b < ConvB::NumBatch; ++b) {
+                const int offset = b * ConvB::RegWidth;
+                auto      oldF   = I16LS::load(oldRow.data() + offset);
+                auto      newF   = I16LS::load(newRow.data() + offset);
+
+                newF = I16Op::add(oldF, newF);
+                I16LS::store(newRow.data() + offset, newF);
+                auto diff        = I16Op::sub(I16Op::max(newF, I16Op::setzero()),
+                                       I16Op::max(oldF, I16Op::setzero()));
+                auto [lo, hi]    = Convert<int16_t, int32_t>::convert(diff);
+                group[2 * b]     = I32Op::add(group[2 * b], lo);
+                group[2 * b + 1] = I32Op::add(group[2 * b + 1], hi);
             }
         }
-        poolSpan(box.x0, box.x1);
     }
 }
 
 template <class Mapping>
-void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y, PoolMode mode)
+void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y)
 {
     assert(pieceColor == BLACK || pieceColor == WHITE);
+    assert(currentVersion >= 0 && currentVersion < boardSize * boardSize);
 
-    using FeatB = Batch<FeatureDim, int16_t>;
-    const auto maps = prepareMoveMaps(x, y, mode);
+    using FeatB           = Batch<FeatureDim, int16_t>;
+    const int       cells = boardSize * boardSize;
+    const OutputBox box {int8_t(std::max(x - 5, 1)),
+                         int8_t(std::max(y - 5, 1)),
+                         int8_t(std::min(x + 7, boardSize) + 1),
+                         int8_t(std::min(y + 7, boardSize) + 1)};
+    auto            area = [](OutputBox b) { return (b.x1 - b.x0) * (b.y1 - b.y0); };
+
+    // A deferred prefix can also be reached by undoing to a sibling. Merge nearby
+    // moves while the bounding rectangle fits in their separate row reservations.
+    int             base     = currentVersion;
+    OutputBox       combined = box;
+    const OutputBox prev     = deferred[currentVersion];
+    if (prev.x0) {
+        constexpr int   MaxBatch = 5;
+        const OutputBox merged {std::min(prev.x0, box.x0),
+                                std::min(prev.y0, box.y0),
+                                std::max(prev.x1, box.x1),
+                                std::max(prev.y1, box.y1)};
+        const int       ancestor = pending[currentVersion].base;
+        // Once an undo exposes a long prefix again, finish it before opening another
+        // branch. Otherwise every sibling would repeat the whole prefix's convolution.
+        const int  length = currentVersion - ancestor;
+        const bool share  = siblingUsed[currentVersion] && length >= 2;
+        if (!share && area(merged) <= area(prev) + area(box) && length < MaxBatch) {
+            siblingUsed[currentVersion] = true;
+            base                        = ancestor;
+            combined                    = merged;
+        }
+        else
+            finish(w.head.feature_dwconv_weight);
+    }
+    const auto start = versionChangeNumTable[currentVersion];
+    auto      *inner = versionInnerIndexTable + (currentVersion + 1) * cells;
+    std::copy_n(inner - cells, cells, inner);
 
     using RowIndex = typename Mapping::RowIndex;
     struct OnePointChange
     {
-        int8_t   x;
-        int8_t   y;
         int16_t  mappingIdx;
         int16_t  oldMapIdx;
         int16_t  newMapIdx;
@@ -561,115 +586,149 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
 
     // Update shape table and record changes
     const int boardSizeSub1 = boardSize - 1;
-    int       newMapIdx     = maps.start.inner;
-    const int center = y * boardSize + x;
-    const int oldCenter = maps.inner[center];
-    const int newCenter = maps.inner[center] = newMapIdx++;
-    RowIndex centerRow[4];
+    int       newMapIdx     = start.inner;
+    const int center        = y * boardSize + x;
+    const int oldCenter     = inner[center];
+    const int newCenter = inner[center] = newMapIdx++;
+    RowIndex  centerRow[4];
     for (int dir = 0; dir < 4; ++dir) {
         const uint32_t oldShape = indexTable[oldCenter][dir];
         const uint32_t newShape = oldShape + dPower3 * Power3[5];
         assert(newShape < ShapeNum);
         indexTable[newCenter][dir] = newShape;
         centerRow[dir]             = w.mapping.rowIndex(dir / 2, newShape);
+        multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[dir / 2][centerRow[dir]]);
     }
-    auto updateLines = [&](auto interior) {
-        for (int dir = 0; dir < 4; dir++) {
-            for (int dist = -5; dist <= 5; dist++) {
-                if (dist == 0)
-                    continue;
-                int xi = x + dist * DX[dir];
-                int yi = y + dist * DY[dir];
+    const int west       = std::min(5, x);
+    const int north      = std::min(5, y);
+    const int east       = std::min(5, boardSizeSub1 - x);
+    const int south      = std::min(5, boardSizeSub1 - y);
+    auto      updateLine = [&](int dir, int stride, int left, int right) {
+        for (int dist = -left; dist <= right; ++dist) {
+            if (!dist)
+                continue;
+            int             innerIdx = center + dist * stride;
+            OnePointChange &c        = changeTable[changeCount++];
+            c.mappingIdx             = dir / 2;  // 0,1 -> 0; 2,3 -> 1
+            c.oldMapIdx              = inner[innerIdx];
+            c.newMapIdx              = newMapIdx;
 
-                if constexpr (!decltype(interior)::value) {
-                    if ((xi | (boardSizeSub1 - xi) | yi | (boardSizeSub1 - yi)) < 0)
-                        continue;
-                }
+            uint32_t oldShape     = indexTable[c.oldMapIdx][dir];
+            indexTable[newMapIdx] = indexTable[c.oldMapIdx];
+            uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
+            assert(newShape < ShapeNum);
 
-                int             innerIdx = boardSize * yi + xi;
-                OnePointChange &c        = changeTable[changeCount++];
-                c.x                      = xi;
-                c.y                      = yi;
-                c.mappingIdx             = dir / 2;  // 0,1 -> 0; 2,3 -> 1
-                c.oldMapIdx              = maps.inner[innerIdx];
-                c.newMapIdx              = newMapIdx;
+            c.oldRowIdx = w.mapping.rowIndex(c.mappingIdx, oldShape);
+            c.newRowIdx = w.mapping.rowIndex(c.mappingIdx, newShape);
 
-                uint32_t oldShape     = indexTable[c.oldMapIdx][dir];
-                indexTable[newMapIdx] = indexTable[c.oldMapIdx];
-                uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
-                assert(newShape < ShapeNum);
-
-                c.oldRowIdx = w.mapping.rowIndex(c.mappingIdx, oldShape);
-                c.newRowIdx = w.mapping.rowIndex(c.mappingIdx, newShape);
-
-                maps.inner[innerIdx] = newMapIdx++;
-            }
+            // The old row was used by the parent. Prefetch the new row while
+            // computing the remaining line shapes.
+            multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[c.mappingIdx][c.newRowIdx]);
+            inner[innerIdx] = newMapIdx++;
         }
     };
-    if (x >= 5 && y >= 5 && x + 5 < boardSize && y + 5 < boardSize)
-        updateLines(std::true_type {});
-    else
-        updateLines(std::false_type {});
+    updateLine(0, 1, west, east);
+    updateLine(1, boardSize, north, south);
+    updateLine(2, 1 - boardSize, std::min(west, south), std::min(east, north));
+    updateLine(3, 1 + boardSize, std::min(west, north), std::min(east, south));
 
-    GroupDelta vSumGroup {};
-
-    // Visit the center once, then each off-center row, with a common convolution loop.
-    for (int i = -1; i < changeCount; ++i) {
-        I16Op::R oldFeats[FeatB::NumBatch], newFeats[FeatB::NumBatch];
-        int xi = x, yi = y;
-        if (i < 0) {
-            for (int b = 0; b < FeatB::NumBatch; ++b) {
-                const int offset = b * FeatB::RegWidth;
-                auto oldSum = I16LS::load(mapSum[oldCenter].data() + offset);
-                // All four directions change here, so the new rows form the entire sum.
-                auto newSum = I16LS::load(w.mapping.rows[0][centerRow[0]] + offset);
-                for (int dir = 1; dir < 4; ++dir) {
-                    const auto &rows = w.mapping.rows[dir / 2];
-                    newSum = I16Op::add(newSum, I16LS::load(rows[centerRow[dir]] + offset));
-                }
-                I16LS::store(mapSum[newCenter].data() + offset, newSum);
-                oldFeats[b] = I16Op::max(oldSum, I16Op::setzero());
-                newFeats[b] = I16Op::max(newSum, I16Op::setzero());
-            }
+    // All four directions change at the center.
+    for (int b = 0; b < FeatB::NumBatch; ++b) {
+        const int offset = b * FeatB::RegWidth;
+        auto      sum    = I16LS::load(w.mapping.rows[0][centerRow[0]] + offset);
+        for (int dir = 1; dir < 4; ++dir) {
+            const auto &rows = w.mapping.rows[dir / 2];
+            sum              = I16Op::add(sum, I16LS::load(rows[centerRow[dir]] + offset));
         }
-        else {
-            const OnePointChange &c = changeTable[i];
-            if (i + 1 < changeCount) {
-                const OnePointChange &cnext = changeTable[i + 1];
-                multiPrefetch<sizeof(int16_t) * FeatureDim>(
-                    w.mapping.rows[cnext.mappingIdx][cnext.oldRowIdx]);
-                multiPrefetch<sizeof(int16_t) * FeatureDim>(
-                    w.mapping.rows[cnext.mappingIdx][cnext.newRowIdx]);
-            }
+        I16LS::store(mapSum[newCenter].data() + offset, sum);
+    }
+    for (int i = 0; i < changeCount; ++i) {
+        const OnePointChange &c = changeTable[i];
 
-            // Update mapSum
-            for (int b = 0; b < FeatB::NumBatch; b++) {
-                auto oldMapFeat =
-                    I16LS::load(w.mapping.rows[c.mappingIdx][c.oldRowIdx] + b * FeatB::RegWidth);
-                auto newMapFeat =
-                    I16LS::load(w.mapping.rows[c.mappingIdx][c.newRowIdx] + b * FeatB::RegWidth);
-                oldFeats[b] = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
-                newFeats[b] = I16Op::sub(oldFeats[b], oldMapFeat);
-                newFeats[b] = I16Op::add(newFeats[b], newMapFeat);
-                I16LS::store(mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
-                oldFeats[b] = I16Op::max(oldFeats[b], I16Op::setzero());
-                newFeats[b] = I16Op::max(newFeats[b], I16Op::setzero());
-            }
-            xi = c.x;
-            yi = c.y;
+        // Update mapSum
+        for (int b = 0; b < FeatB::NumBatch; b++) {
+            auto oldMapFeat =
+                I16LS::load(w.mapping.rows[c.mappingIdx][c.oldRowIdx] + b * FeatB::RegWidth);
+            auto newMapFeat =
+                I16LS::load(w.mapping.rows[c.mappingIdx][c.newRowIdx] + b * FeatB::RegWidth);
+            auto sum = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
+            sum      = I16Op::add(I16Op::sub(sum, oldMapFeat), newMapFeat);
+            I16LS::store(mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, sum);
         }
-        this->accumulatePoint(w.head.feature_dwconv_weight,
-                              maps,
-                              xi,
-                              yi,
-                              oldFeats,
-                              newFeats,
-                              vSumGroup);
     }
 
     ++currentVersion;
-    versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), maps.outerEnd};
-    poolMove(mode, maps.box, vSumGroup);
+    siblingUsed[currentVersion]           = false;
+    pending[currentVersion]               = {uint16_t(base), int8_t(x), int8_t(y)};
+    deferred[currentVersion]              = combined;
+    const int nextOuter                   = versionChangeNumTable[base].outer + area(combined);
+    versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(nextOuter)};
+}
+
+void Accumulator::finish(const Kernel &kernel)
+{
+    const OutputBox box = deferred[currentVersion];
+    if (!box.x0)
+        return;
+
+    // Union of the four affected lines per stone. Pad the rows to avoid edge
+    // branches when tracing the vertical and diagonal lines.
+    static_assert(MAX_BOARD_SIZE + 10 <= 32);
+    const int base = pending[currentVersion].base;
+    uint32_t  changed[MAX_BOARD_SIZE + 10] {};
+    for (int v = base + 1; v <= currentVersion; ++v) {
+        const uint32_t bit = 1u << pending[v].x;
+        auto          *row = changed + pending[v].y + 5;
+        row[0] |= (bit * 0x7ffu) >> 5;
+        for (int d = 1; d <= 5; ++d) {
+            const auto mask = bit | (bit >> d) | (bit << d);
+            row[-d] |= mask;
+            row[d] |= mask;
+        }
+    }
+
+    // Only completed endpoints own convolution rows. The intervening versions'
+    // reserved rows can be reused after undo because all descendants are dead.
+    const int   cells     = boardSize * boardSize;
+    const int   outerSize = outerBoardSize * outerBoardSize;
+    const auto *oldInner  = versionInnerIndexTable + base * cells;
+    const auto *newInner  = versionInnerIndexTable + currentVersion * cells;
+    auto       *outer     = versionOuterIndexTable + currentVersion * outerSize;
+    std::copy_n(versionOuterIndexTable + base * outerSize, outerSize, outer);
+    const auto start = versionChangeNumTable[base];
+    int        next  = start.outer;
+    for (int y = box.y0; y < box.y1; ++y)
+        for (int x = box.x0; x < box.x1; ++x)
+            outer[y * outerBoardSize + x] = next++;
+    assert(next == versionChangeNumTable[currentVersion].outer);
+    std::fill_n(mapConv + start.outer, next - start.outer, std::array<int16_t, FeatDWConvDim> {});
+
+    // The difference of separately rounded products telescopes. Apply one
+    // difference per changed input, even when several moves touch that cell.
+    using FeatB = Batch<FeatureDim, int16_t>;
+    const MoveMaps maps {nullptr, outer, box, start, uint16_t(next)};
+    GroupDelta     delta {};
+    for (int y = 0; y < boardSize; ++y) {
+        uint64_t bits = changed[y + 5] & ((1u << boardSize) - 1);
+        while (bits) {
+            const int x  = pop_lsb(bits);
+            const int ij = y * boardSize + x;
+            I16Op::R  oldFeats[FeatB::NumBatch], newFeats[FeatB::NumBatch];
+            for (int b = 0; b < FeatB::NumBatch; ++b) {
+                const int  offset = b * FeatB::RegWidth;
+                const auto before = I16LS::load(mapSum[oldInner[ij]].data() + offset);
+                const auto after  = I16LS::load(mapSum[newInner[ij]].data() + offset);
+                oldFeats[b]       = I16Op::max(before, I16Op::setzero());
+                newFeats[b]       = I16Op::max(after, I16Op::setzero());
+            }
+            accumulatePoint(kernel, maps, x, y, oldFeats, newFeats, delta);
+        }
+    }
+    poolBox(box, start.outer, base, delta);
+    auto &sum = valueSumTable[currentVersion];
+    storeGroups<0, ValueBatch::NumBatch>(sum, valueSumTable[base], delta);
+    sumGroups(sum);
+    deferred[currentVersion] = {};
 }
 
 std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)

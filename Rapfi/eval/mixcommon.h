@@ -135,7 +135,7 @@ enum class PoolMode { Single, First, Second };
 ///
 /// Features are never updated in place. Instead, move() appends the changed rows to
 /// mapSum (per-cell feature sums) and mapConv (depthwise-convolved features) and
-/// bumps the version; each version keeps a full copy-on-write snapshot of which row
+/// bumps the version. Each evaluated version keeps a copy-on-write snapshot of which row
 /// every cell currently points to:
 ///   versionInnerIndexTable[v*H*W + cell]        -> row in mapSum/indexTable
 ///   versionOuterIndexTable[v*(H+2)*(W+2) + cell] -> row in mapConv
@@ -284,15 +284,15 @@ struct MixAccumulatorState
 
     using Kernel = int16_t[9][FeatDWConvDim];
 
-    template <class Index>
+    template <class Output>
     FORCE_INLINE void
-    scatter(const Kernel &kernel, const I16Op::R *before, const I16Op::R *after, Index index)
+    scatter(const Kernel &kernel, const I16Op::R *before, const I16Op::R *after, Output output)
     {
         using ConvB = Batch<FeatDWConvDim, int16_t>;
         for (int dy = 0; dy < 3; ++dy) {
             for (int dx = 0; dx < 3; ++dx) {
                 const auto *weights = kernel[8 - dy * 3 - dx];
-                auto       *out     = mapConv[index(dy, dx)].data();
+                auto       *out     = output(dy, dx)->data();
                 for (int b = 0; b < ConvB::NumBatch; ++b) {
                     const int  offset = b * ConvB::RegWidth;
                     const auto w      = I16LS::load(weights + offset);
@@ -320,16 +320,18 @@ struct MixAccumulatorState
             after[b]  = I16Op::slli<2>(after[b]);
         }
 
+        auto *const conv = mapConv;
         if (x > 0 && x < boardSize - 1 && y > 0 && y < boardSize - 1) {
             // Each interior tap is a fixed stride from the first output in the rectangle.
-            const int width = maps.box.x1 - maps.box.x0;
-            const int first = maps.start.outer + (y - maps.box.y0) * width + (x - maps.box.x0);
-            scatter(kernel, before, after, [&](int dy, int dx) { return first + dy * width + dx; });
+            const int   width = maps.box.x1 - maps.box.x0;
+            const int   first = maps.start.outer + (y - maps.box.y0) * width + (x - maps.box.x0);
+            auto *const start = conv + first;
+            scatter(kernel, before, after, [&](int dy, int dx) { return start + dy * width + dx; });
         }
         else {
             const auto *indices = maps.outer + y * outerBoardSize + x;
             scatter(kernel, before, after, [&](int dy, int dx) {
-                return indices[dy * outerBoardSize + dx];
+                return conv + indices[dy * outerBoardSize + dx];
             });
         }
 
@@ -887,7 +889,7 @@ void GroupedEvaluator<Concrete, Weight, Accumulator>::afterUndo(const Board &boa
 template <class Concrete, class Weight, class Accumulator>
 void GroupedEvaluator<Concrete, Weight, Accumulator>::flushMoveCache(Color side)
 {
-    applyPairedMoveCache(side, moveCache[side], *accumulator[side], *weight[side]);
+    accumulator[side]->applyMoves(side, moveCache[side], *weight[side]);
 }
 
 }  // namespace Evaluation::mixnet

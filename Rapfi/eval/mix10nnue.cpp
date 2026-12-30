@@ -239,6 +239,13 @@ public:
               int                                              x,
               int                                              y,
               PoolMode                                         mode);
+    template <bool VQ>
+    void applyMoves(Color                                            side,
+                    std::vector<MoveCache>                          &cache,
+                    const Weight<FeatureDim, VQ, ConvDim, ValueDim> &w)
+    {
+        applyPairedMoveCache(side, cache, *this, w);
+    }
     using State::finishDeferred;
     using State::matchesRoot;
     using State::reuseForSibling;
