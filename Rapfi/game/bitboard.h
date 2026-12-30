@@ -114,20 +114,24 @@ struct Bitboard
         }
     };
 
-    /// Compute the stencil's candidate neighbourhood, centred at `center`, and hand each
-    /// affected (wordIdx, bits) pair to `apply` — the caller owns the OR (and journaling).
+    /// Emit each affected word once. An odd first row starts in the high half
+    /// of a word, so the shift discards the second row of the first pair.
+    /// For an even start, only the last row belongs in the final word.
     template <typename ApplyFn>
-    static void forEachStencilWord(const Stencil &stencil, Pos center, ApplyFn &&apply)
+    static FORCE_INLINE void forEachStencilWord(const Stencil &stencil, Pos center, ApplyFn &&apply)
     {
-        const int cx = center.x() + BOARD_BOUNDARY;
-        const int ry = center.y() + BOARD_BOUNDARY;
-        for (int k = 0; k < 9; k++) {
-            uint32_t rowBits = stencil.row[k];
-            if (!rowBits)
-                continue;
-            int r = ry + k - 4;  // board row; r >> 1 selects the word, (r & 1) its half
-            apply(r >> 1, uint64_t(rowBits) << ((r & 1) * FULL_BOARD_SIZE + cx - 4));
-        }
+        static_assert(BOARD_BOUNDARY >= 4);
+        const unsigned shift = center.x() + BOARD_BOUNDARY - 4;
+        const unsigned first = center.y() + BOARD_BOUNDARY - 4;
+        const unsigned word = first / 2, odd = first & 1;
+        const auto     pair = [&](unsigned k) {
+            return stencil.row[k] | (uint64_t(stencil.row[k + 1]) << 32);
+        };
+
+        apply(word, pair(0) << (shift + 32 * odd));
+        for (unsigned i = 1; i < 4; ++i)
+            apply(word + i, pair(2 * i - odd) << shift);
+        apply(word + 4, (pair(7) >> (32 * (1 - odd))) << shift);
     }
 
     /// Forward cursor over the set bits, yielding positions in ascending `Pos` order. `next()`

@@ -86,7 +86,8 @@ struct StateInfo
     Pos lastPattern4Move[SIDE_NB][3];
     /// Count of empty cells holding each Pattern4, per side.
     uint16_t p4Count[SIDE_NB][PATTERN4_NB];
-    Value    valueBlack;  ///< Incremental classical evaluation from black's view.
+    bool     expandedCandidates;  ///< Extra opening candidates can depend on the path.
+    Value    valueBlack;          ///< Incremental classical evaluation from black's view.
 
     /// The most recent empty cell that reached the given Pattern4.
     /// @note p4 must be one of [C_BLOCK4_FLEX3, B_FLEX4, A_FIVE].
@@ -115,11 +116,12 @@ public:
     /// How much state move()/undo() should maintain. Cheaper modes skip work the caller does not
     /// need, and must be paired (the same MT in the matching undo()).
     enum class MoveType {
-        NORMAL,        ///< Update cell, pattern, score, classical eval, and external evaluator.
-        NO_EVALUATOR,  ///< As NORMAL but skip the external evaluator. Reserved for a future
-                       ///< search mode that relies on the classical eval only (no caller yet).
-        NO_EVAL,       ///< Update cell, pattern and score only (no eval at all).
-        NO_EVAL_MULTI  ///< As NO_EVAL, but do not flip the side to move.
+        NORMAL,         ///< Update cell, pattern, score, classical eval, and external evaluator.
+        NO_EVALUATOR,   ///< As NORMAL but skip the external evaluator. Reserved for a future
+                        ///< search mode that relies on the classical eval only (no caller yet).
+        NO_EVAL,        ///< Update cell, pattern and score only (no eval at all).
+        NO_EVAL_MULTI,  ///< As NO_EVAL, but do not flip the side to move.
+        NO_CLASSICAL    ///< Keep evaluator callbacks, but leave valueBlack at the root score.
     };
 
     /// Allocate a board of the given size using the configured default
@@ -172,9 +174,11 @@ public:
     /// A dynamic dispatch version of undo().
     void undo(Rule rule);
 
-    /// Replace the normal moves after rootPly, keeping the common ordered prefix.
-    /// The caller owns the root and must use the same rule throughout the suffix.
-    void setMoveSuffix(Rule rule, int rootPly, const Pos *moves, int count)
+    /// Replace moves after rootPly, keeping the common ordered prefix.
+    /// Use the same rule and update mode throughout the suffix. With NO_CLASSICAL,
+    /// neither the caller nor evaluator may read valueBlack until back at the root.
+    template <Rule R, MoveType MT>
+    void setMoveSuffix(int rootPly, const Pos *moves, int count)
     {
         assert(0 <= rootPly && rootPly <= ply() && count >= 0);
         const int current = ply() - rootPly;
@@ -183,9 +187,21 @@ public:
                && getHistoryMove(rootPly + common) == moves[common])
             ++common;
         for (int i = current; i > common; --i)
-            undo(rule);
+            undo<R, MT>();
         for (int i = common; i < count; ++i)
-            move(rule, moves[i]);
+            move<R, MT>(moves[i]);
+    }
+
+    template <MoveType MT = MoveType::NORMAL>
+    void setMoveSuffix(Rule rule, int rootPly, const Pos *moves, int count)
+    {
+        static_assert(MT == MoveType::NORMAL || MT == MoveType::NO_CLASSICAL);
+        switch (rule) {
+        case FREESTYLE: return setMoveSuffix<FREESTYLE, MT>(rootPly, moves, count);
+        case STANDARD: return setMoveSuffix<STANDARD, MT>(rootPly, moves, count);
+        case RENJU: return setMoveSuffix<RENJU, MT>(rootPly, moves, count);
+        default: assert(false && "invalid rule");
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -306,6 +322,11 @@ public:
 
     /// Bitboard of all currently-empty cells.
     const Bitboard &emptyCells() const { return emptyBB; }
+
+    CandidateRange getCandidateRange() const { return candidateRange; }
+
+    /// Rebuild the ordinary candidate set without any explicit opening expansions.
+    Bitboard stencilCandidates() const;
 
     /// The set of candidate cells to iterate this ply: in-range AND empty AND inside the candidate
     /// bounding box. Returned by value as a snapshot, so iteration is unaffected by a probing
@@ -440,7 +461,7 @@ private:
     /// A move walks at most 2*5 cells in each of four directions.
     static constexpr int MAX_CELL_RESTORES = 40;
 
-    /// Only cells whose directional pattern changed enter the restore list.
+    /// Temporary moves may log every visited cell, including unchanged patterns.
     struct MoveRestore
     {
         uint8_t     count;
@@ -476,9 +497,8 @@ private:
     HashKey currentZobristKey;   ///< Zobrist key of the position (side-to-move excluded).
     std::unique_ptr<StateInfo[]>   stateInfos;    ///< Per-ply state history, indexed by ply.
     std::unique_ptr<MoveRestore[]> moveRestores;  ///< Per-ply cell restore records.
-    const Direction *candidateRange;  ///< Offset table defining a move's candidate neighborhood.
-    uint32_t         candidateRangeSize;  ///< Number of offsets in `candidateRange`.
-    uint32_t         candAreaExpandDist;  ///< Candidate-area expansion distance per move.
+    CandidateRange                 candidateRange;
+    uint32_t candAreaExpandDist;  ///< Candidate-area expansion distance per move.
     /// `candidateRange` precomputed as per-row dx-masks, so move() marks a stone's candidate
     /// neighborhood with a few word-wide ORs instead of a per-offset scatter.
     Bitboard::Stencil candStencil;

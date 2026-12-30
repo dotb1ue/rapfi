@@ -28,12 +28,72 @@
 #include "scopedmove.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iomanip>
 #include <simde/x86/avx2.h>
 #include <sstream>
 
 namespace {
+
+// Pack empty neighbors in (signed distance, direction) order. This determines which
+// tactical move survives in lastPattern4 when several cells match on the same ply.
+template <int L>
+uint64_t emptyWindows(const uint64_t (&bitKey)[4])
+{
+    // A cell is empty iff both occupancy bits are set. Interleave the directions in
+    // nibbles, one per distance. The newly occupied center drops out automatically.
+    static_assert(L == 4 || L == 5);
+    constexpr uint64_t lane       = L == 4 ? 0x111111111ULL : 0x11111111111ULL;
+    uint64_t           candidates = 0;
+    for (int dir = 0; dir < 4; ++dir) {
+        const uint32_t cells = uint32_t(bitKey[dir] >> (2 * L));
+#if defined(USE_BMI2) && (defined(__x86_64__) || defined(_M_X64))
+        // Deposit each pair into a separate nibble and keep only its low bit.
+        candidates |= (_pdep_u64(cells & (cells >> 1), 3 * lane) & lane) << dir;
+#else
+        // Expand one bit per pair to one per nibble, from the largest groups down.
+        uint64_t empty = cells & (cells >> 1) & 0x555555U;
+        empty          = (empty | (empty << 16)) & 0x005500005555ULL;
+        empty          = (empty | (empty << 8)) & 0x005500550055ULL;
+        empty          = (empty | (empty << 4)) & 0x050505050505ULL;
+        candidates |= ((empty | (empty << 2)) & lane) << dir;
+#endif
+    }
+
+    return candidates;
+}
+
+#if defined(USE_BMI2)
+// One 16-entry PCODE row for the three unchanged directions. The changed direction
+// has been rotated to the low byte. Its nibble selects a column in operator[].
+template <Rule R, Color C>
+struct PCodeRow
+{
+    uint32_t offset;
+
+    explicit PCodeRow(uint32_t rotated)
+    {
+        static_assert(PATTERN_NB == 16 && DEAD == 0 && F5 == 15);
+        // Obtain the nibble mask from Pattern2x instead of assuming bit-field order.
+        constexpr Pattern2x fields = C == BLACK ? Pattern2x {F5, DEAD} : Pattern2x {DEAD, F5};
+        uint8_t             mask;
+        std::memcpy(&mask, &fields, sizeof(mask));
+        offset = _pext_u32(rotated, mask * 0x01010100U) * PATTERN_NB;
+    }
+
+    PatternConfig::PCodeP4 operator[](Pattern p) const
+    {
+        // Read the table's object representation at a linear index. Flattening an
+        // inner array via pointer arithmetic would run past that subarray.
+        const auto            &table = PatternConfig::pcodeTable<R, C>();
+        const auto            *bytes = reinterpret_cast<const unsigned char *>(&table);
+        PatternConfig::PCodeP4 result;
+        std::memcpy(&result, bytes + sizeof(result) * (offset + p), sizeof(result));
+        return result;
+    }
+};
+#endif
 
 // Compare the packed pair against all bins at once. The low half classifies black's low
 // nibble, and the high half classifies white's high nibble. A match contributes -1.
@@ -103,8 +163,6 @@ Board::Board(int boardSize, CandidateRange candRange)
     , passCount {0, 0}
     , currentSide(BLACK)
     , currentZobristKey(0)
-    , candidateRange(nullptr)
-    , candidateRangeSize(0)
     , evaluator_(nullptr)
     , thisThread_(nullptr)
 {
@@ -119,10 +177,9 @@ Board::Board(int boardSize, CandidateRange candRange)
     // Set candidate range of the board. FULL_BOARD yields a null table (every empty cell is a
     // candidate, seeded once in newGame).
     CandidateRangeInfo info = candidateRangeInfo(candRange);
-    candidateRange          = info.offsets;
-    candidateRangeSize      = info.offsetCount;
+    candidateRange          = info.offsetCount ? candRange : CandidateRange::FULL_BOARD;
     candAreaExpandDist      = info.expandDist;
-    candStencil.build(candidateRange, candidateRangeSize);
+    candStencil.build(info.offsets, info.offsetCount);
 }
 
 Board::Board(const Board &other, Search::SearchThread *thread)
@@ -159,7 +216,6 @@ void Board::copyPositionData(const Board &other)
     currentSide        = other.currentSide;
     currentZobristKey  = other.currentZobristKey;
     candidateRange     = other.candidateRange;
-    candidateRangeSize = other.candidateRangeSize;
     candAreaExpandDist = other.candAreaExpandDist;
     candStencil        = other.candStencil;
     std::memcpy(pattern2xs, other.pattern2xs, sizeof(pattern2xs));
@@ -245,7 +301,7 @@ void Board::newGame()
     st.candArea   = CandArea();
 
     // For full board candidate range, we manually set all empty cells to candidates.
-    if (candidateRangeSize == 0)
+    if (candidateRange == CandidateRange::FULL_BOARD)
         expandCandArea(centerPos(), size() / 2, 0);
 
     assert(checkP4(this));
@@ -262,6 +318,8 @@ template void Board::newGame<RENJU>();
 template <Rule R, Board::MoveType MT>
 void Board::move(Pos pos)
 {
+    constexpr bool UpdateEvaluator = MT == MoveType::NORMAL || MT == MoveType::NO_CLASSICAL;
+
     // A pass copies the previous ply unchanged apart from the side to move and pass counter.
     if (UNLIKELY(pos == Pos::PASS)) {
         assert(passMoveCount() < cellCount());
@@ -275,7 +333,7 @@ void Board::move(Pos pos)
         currentSide = ~currentSide;
 
         // after move evaluator update
-        if (MT == MoveType::NORMAL && evaluator_)
+        if (UpdateEvaluator && evaluator_)
             evaluator_->afterPass(*this);
         return;
     }
@@ -284,7 +342,7 @@ void Board::move(Pos pos)
     assert(isEmpty(pos));
 
     // before move evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
+    if (UpdateEvaluator && evaluator_)
         evaluator_->beforeMove(*this, pos);
 
     MoveRestore &restore = moveRestores[moveCount];
@@ -299,100 +357,105 @@ void Board::move(Pos pos)
     emptyBB.clear(pos);
 
     static_assert(8 * PatternConfig::HalfLineLen<R> + 1 <= INT8_MAX);
-    auto     histogram                  = simde_mm256_setzero_si256();
-    Value    deltaValueBlack            = VALUE_ZERO;
-    int      f4CountBeforeMove[SIDE_NB] = {p4Count(BLACK, B_FLEX4), p4Count(WHITE, B_FLEX4)};
-    int      restoreIdx                 = 0;
+    auto  histogram                  = simde_mm256_setzero_si256();
+    Value deltaValueBlack            = VALUE_ZERO;
+    int   f4CountBeforeMove[SIDE_NB] = {p4Count(BLACK, B_FLEX4), p4Count(WHITE, B_FLEX4)};
+    int   restoreIdx                 = 0;
 
-    // Placing a stone only changes the line patterns of the cells within L steps of `pos` along
-    // each of the 4 directions. We walk those cells from i=-L to i=+L (skipping i=0, the stone
-    // itself), and instead of recomputing a rotated line key per cell we keep `bitKey[dir]`
-    // pre-aligned to the i=-L cell and shift it one cell (2 bits) per step. Stepping past the
-    // center (i=-1 -> i=+1) skips two cells, hence the doubled increment and shift amount below.
-    constexpr int L         = PatternConfig::HalfLineLen<R>;
-    int           x         = pos.x() + BOARD_BOUNDARY;
-    int           y         = pos.y() + BOARD_BOUNDARY;
-    uint64_t      bitKey[4] = {
+    // Align each line to the window centered L cells before the new stone.
+    constexpr int  L         = PatternConfig::HalfLineLen<R>;
+    int            x         = pos.x() + BOARD_BOUNDARY;
+    int            y         = pos.y() + BOARD_BOUNDARY;
+    const uint64_t bitKey[4] = {
         rotr(bitKey0[y], 2 * (x - 2 * L)),
         rotr(bitKey1[x], 2 * (y - 2 * L)),
         rotr(bitKey2[x + y], 2 * (x - 2 * L)),
         rotr(bitKey3[FULL_BOARD_SIZE - 1 - x + y], 2 * (x - 2 * L)),
     };
 
-    for (int i = -L; i <= L; i += 1 + (i == -1)) {
-        for (int dir = 0; dir < 4; dir++) {
-            Pos posi = pos + DIRECTION[dir] * i;
-            // Current cell's 2-bit occupancy code sits at bit offset 2L of the pre-rotated
-            // window; 0b11 = empty. The debug check keeps the register test aligned with
-            // the empty-cell bitboard.
-            assert((((bitKey[dir] >> (2 * L)) & 0b11) == 0b11) == emptyBB.test(posi));
-            if (((bitKey[dir] >> (2 * L)) & 0b11) != 0b11)
-                continue;
+    static constexpr auto offsets = [] {
+        std::array<int, (2 * L + 1) * 4> result {};
+        for (int i = -L; i <= L; ++i)
+            for (int dir = 0; dir < 4; ++dir)
+                result[(i + L) * 4 + dir] = DIRECTION[dir] * i;
+        return result;
+    }();
 
-            Pattern2x      *p2x    = pattern2xs[posi];
-            const Pattern2x oldP2x = p2x[dir];
-            const Pattern2x newP2x = PatternConfig::lookupPattern<R>(bitKey[dir]);
-            const uint8_t   p4Pair = pattern4x2[posi];
+    uint64_t candidates = emptyWindows<L>(bitKey);
+    while (candidates) {
+        const int      index  = pop_lsb(candidates);
+        const int      dir    = index & 3;
+        const uint64_t window = bitKey[dir] >> (2 * (index / 4));
+        const Pos      posi {int16_t(int(pos) + offsets[index])};
+        assert(emptyBB.test(posi));
 
-            if (newP2x == oldP2x) {
-                // An unchanged two-color line pattern leaves pcode, Pattern4 and evaluation
-                // unchanged, so it needs no restore entry. Preserve the full path's
-                // lastPattern4Move refresh for tactical patterns.
-                if (UNLIKELY((p4Pair & 0xF) >= C_BLOCK4_FLEX3 || (p4Pair >> 4) >= C_BLOCK4_FLEX3)) {
-                    st.setLastPattern4(BLACK, Pattern4(p4Pair & 0xF), posi);
-                    st.setLastPattern4(WHITE, Pattern4(p4Pair >> 4), posi);
-                }
-                continue;
+        Pattern2x      *p2x    = pattern2xs[posi];
+        const Pattern2x oldP2x = p2x[dir];
+        const Pattern2x newP2x = PatternConfig::lookupPattern<R>(window);
+        const uint8_t   p4Pair = pattern4x2[posi];
+
+        // Without classical scoring, recomputing a matching line in temporary
+        // searches can cost less than branching on each pattern change.
+        if (MT != MoveType::NO_CLASSICAL && MT != MoveType::NO_EVAL && newP2x == oldP2x) {
+            // An unchanged two-color line pattern leaves pcode, Pattern4 and evaluation
+            // unchanged, so it needs no restore entry. Preserve the full path's
+            // lastPattern4Move refresh for tactical patterns.
+            if (UNLIKELY((p4Pair & 0xF) >= C_BLOCK4_FLEX3 || (p4Pair >> 4) >= C_BLOCK4_FLEX3)) {
+                st.setLastPattern4(BLACK, Pattern4(p4Pair & 0xF), posi);
+                st.setLastPattern4(WHITE, Pattern4(p4Pair >> 4), posi);
             }
-
-            // Save the destination with both old pattern bytes for a linear replay in undo.
-            static_assert(FULL_BOARD_CELL_COUNT * 4 <= 1u << 16);
-            restore.cells[restoreIdx++] = {uint16_t(int(posi) * 4 + dir), oldP2x, p4Pair};
-
-            p2x[dir] = newP2x;
-
-            // PCODE rows are order-independent, so index them with the changed direction
-            // last: the three unchanged directions give one base row per color, and the old
-            // and new entries are two loads from that same 16-entry row. The fused entries
-            // already carry their Pattern4, so no dependent PATTERN4-by-pcode load is needed
-            // (renju black reads the forbid-marking table variant).
-            const int d1 = (dir + 1) & 3, d2 = (dir + 2) & 3, d3 = (dir + 3) & 3;
-            const PatternConfig::PCodeP4 *rowBlack =
-                PatternConfig::pcodeTable<R, BLACK>()[p2x[d1].patBlack][p2x[d2].patBlack]
-                                                     [p2x[d3].patBlack];
-            const PatternConfig::PCodeP4 *rowWhite =
-                PatternConfig::pcodeTable<R, WHITE>()[p2x[d1].patWhite][p2x[d2].patWhite]
-                                                     [p2x[d3].patWhite];
-
-            PatternConfig::PCodeP4 cpBlack = rowBlack[newP2x.patBlack];
-            PatternConfig::PCodeP4 cpWhite = rowWhite[newP2x.patWhite];
-
-            if constexpr (MT == MoveType::NORMAL || MT == MoveType::NO_EVALUATOR) {
-                // Cell values are not cached: rebuild the pre-move value from the old
-                // pcodes (same-row loads) so the incremental sum stays bit-identical.
-                deltaValueBlack += Evaluation::getValueBlack(R, cpBlack.pcode(), cpWhite.pcode())
-                                   - Evaluation::getValueBlack(R,
-                                                               rowBlack[oldP2x.patBlack].pcode(),
-                                                               rowWhite[oldP2x.patWhite].pcode());
-            }
-
-            Pattern4 p4Black = cpBlack.pattern4();
-            Pattern4 p4White = cpWhite.pattern4();
-            const uint8_t newPair = packP4Pair(p4Black, p4White);
-            histogram             = simde_mm256_add_epi8(
-                histogram,
-                simde_mm256_sub_epi8(patternMatches(p4Pair), patternMatches(newPair)));
-            pattern4x2[posi] = newPair;
-
-            st.setLastPattern4(BLACK, p4Black, posi);
-            st.setLastPattern4(WHITE, p4White, posi);
+            continue;
         }
 
-        const int shamt = 2 + 2 * (i == -1);
-        bitKey[0] >>= shamt;
-        bitKey[1] >>= shamt;
-        bitKey[2] >>= shamt;
-        bitKey[3] >>= shamt;
+        // Save the destination with both old pattern bytes for a linear replay in undo.
+        static_assert(FULL_BOARD_CELL_COUNT * 4 <= 1u << 16);
+        restore.cells[restoreIdx++] = {uint16_t(int(posi) * 4 + dir), oldP2x, p4Pair};
+
+        // PCODE rows are order-independent, so index them with the changed direction
+        // last: the three unchanged directions give one base row per color, and the old
+        // and new entries are two loads from that same 16-entry row. The fused entries
+        // already carry their Pattern4, so no dependent PATTERN4-by-pcode load is needed
+        // (renju black reads the forbid-marking table variant).
+#if defined(USE_BMI2)
+        uint32_t packed;
+        std::memcpy(&packed, p2x, sizeof(packed));
+        const unsigned           shift   = 8 * dir;
+        const uint32_t           rotated = (packed >> shift) | (packed << ((32 - shift) & 31));
+        const PCodeRow<R, BLACK> rowBlack(rotated);
+        const PCodeRow<R, WHITE> rowWhite(rotated);
+#else
+        const int                     d1 = (dir + 1) & 3, d2 = (dir + 2) & 3, d3 = (dir + 3) & 3;
+        const PatternConfig::PCodeP4 *rowBlack =
+            PatternConfig::pcodeTable<R, BLACK>()[p2x[d1].patBlack][p2x[d2].patBlack]
+                                                 [p2x[d3].patBlack];
+        const PatternConfig::PCodeP4 *rowWhite =
+            PatternConfig::pcodeTable<R, WHITE>()[p2x[d1].patWhite][p2x[d2].patWhite]
+                                                 [p2x[d3].patWhite];
+#endif
+        p2x[dir] = newP2x;
+
+        PatternConfig::PCodeP4 cpBlack = rowBlack[newP2x.patBlack];
+        PatternConfig::PCodeP4 cpWhite = rowWhite[newP2x.patWhite];
+
+        if constexpr (MT == MoveType::NORMAL || MT == MoveType::NO_EVALUATOR) {
+            // Cell values are not cached: rebuild the pre-move value from the old
+            // pcodes (same-row loads) so the incremental sum stays bit-identical.
+            deltaValueBlack += Evaluation::getValueBlack(R, cpBlack.pcode(), cpWhite.pcode())
+                               - Evaluation::getValueBlack(R,
+                                                           rowBlack[oldP2x.patBlack].pcode(),
+                                                           rowWhite[oldP2x.patWhite].pcode());
+        }
+
+        Pattern4      p4Black = cpBlack.pattern4();
+        Pattern4      p4White = cpWhite.pattern4();
+        const uint8_t newPair = packP4Pair(p4Black, p4White);
+        histogram             = simde_mm256_add_epi8(
+            histogram,
+            simde_mm256_sub_epi8(patternMatches(p4Pair), patternMatches(newPair)));
+        pattern4x2[posi] = newPair;
+
+        st.setLastPattern4(BLACK, p4Black, posi);
+        st.setLastPattern4(WHITE, p4White, posi);
     }
     restore.count = uint8_t(restoreIdx);
 
@@ -432,20 +495,25 @@ void Board::move(Pos pos)
     }
 
     // after move evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
+    if (UpdateEvaluator && evaluator_)
         evaluator_->afterMove(*this, pos);
 }
 
 template void Board::move<FREESTYLE, Board::MoveType::NORMAL>(Pos pos);
+template void Board::move<FREESTYLE, Board::MoveType::NO_CLASSICAL>(Pos pos);
 template void Board::move<FREESTYLE, Board::MoveType::NO_EVAL>(Pos pos);
 template void Board::move<STANDARD, Board::MoveType::NORMAL>(Pos pos);
+template void Board::move<STANDARD, Board::MoveType::NO_CLASSICAL>(Pos pos);
 template void Board::move<STANDARD, Board::MoveType::NO_EVAL>(Pos pos);
 template void Board::move<RENJU, Board::MoveType::NORMAL>(Pos pos);
+template void Board::move<RENJU, Board::MoveType::NO_CLASSICAL>(Pos pos);
 template void Board::move<RENJU, Board::MoveType::NO_EVAL>(Pos pos);
 
 template <Rule R, Board::MoveType MT>
 void Board::undo()
 {
+    constexpr bool UpdateEvaluator = MT == MoveType::NORMAL || MT == MoveType::NO_CLASSICAL;
+
     assert(moveCount > 0);
     Pos lastPos = getLastMove();
 
@@ -467,13 +535,13 @@ void Board::undo()
         moveCount--;
 
         // after undo evaluator update
-        if (MT == MoveType::NORMAL && evaluator_)
+        if (UpdateEvaluator && evaluator_)
             evaluator_->afterUndoPass(*this);
         return;
     }
 
     // before undo evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
+    if (UpdateEvaluator && evaluator_)
         evaluator_->beforeUndo(*this, lastPos);
 
     if (MT != MoveType::NO_EVAL_MULTI)
@@ -500,15 +568,18 @@ void Board::undo()
     assert(journalTop == stateInfos[moveCount + 1].journalStart);
 
     // after undo evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
+    if (UpdateEvaluator && evaluator_)
         evaluator_->afterUndo(*this, lastPos);
 }
 
 template void Board::undo<FREESTYLE, Board::MoveType::NORMAL>();
+template void Board::undo<FREESTYLE, Board::MoveType::NO_CLASSICAL>();
 template void Board::undo<FREESTYLE, Board::MoveType::NO_EVAL>();
 template void Board::undo<STANDARD, Board::MoveType::NORMAL>();
+template void Board::undo<STANDARD, Board::MoveType::NO_CLASSICAL>();
 template void Board::undo<STANDARD, Board::MoveType::NO_EVAL>();
 template void Board::undo<RENJU, Board::MoveType::NORMAL>();
+template void Board::undo<RENJU, Board::MoveType::NO_CLASSICAL>();
 template void Board::undo<RENJU, Board::MoveType::NO_EVAL>();
 
 bool Board::checkForbiddenPoint(Pos pos) const
@@ -601,10 +672,34 @@ Pos Board::getLastActualMoveOfSide(Color side) const
     return Pos::NONE;
 }
 
+Bitboard Board::stencilCandidates() const
+{
+    if (candidateRange == CandidateRange::FULL_BOARD)
+        return emptyBB;
+
+    Bitboard candidates {};
+    CandArea area;
+    for (int i = 0; i < ply(); ++i) {
+        Pos pos = getHistoryMove(i);
+        if (pos == Pos::PASS)
+            continue;
+        area.expand(pos, boardSize, candAreaExpandDist);
+        Bitboard::forEachStencilWord(candStencil, pos, [&](int w, uint64_t bits) {
+            candidates.words[w] |= bits;
+        });
+    }
+    // SQUARE3_LINE4 can mark cells outside the ordinary bounding box.
+    Bitboard result;
+    result.buildCandSet(candidates, emptyBB, area);
+    return result;
+}
+
 void Board::expandCandArea(Pos pos, int fillDist, int lineDist)
 {
-    StateInfo &st = stateInfos[moveCount];
-    int        x = pos.x(), y = pos.y();
+    StateInfo     &st     = stateInfos[moveCount];
+    const CandArea before = st.candArea;
+    const uint32_t start  = journalTop;
+    int            x = pos.x(), y = pos.y();
 
     // Grow the bounding box too: FOR_EVERY_CAND_POS masks iteration by candArea, so candidate
     // bits set outside the box would never be visited.
@@ -626,6 +721,14 @@ void Board::expandCandArea(Pos pos, int fillDist, int lineDist)
         for (int yi = -fillDist; yi <= fillDist; yi++)
             markCandidate(Pos {x + xi, y + yi});
     }
+
+    // A larger box alone can expose previously clipped stencil bits. Both
+    // this flag and the box are inherited by move/pass and restored by undo.
+    const CandArea &after = st.candArea;
+    if (candidateRange != CandidateRange::FULL_BOARD
+        && (journalTop != start || before.x0 != after.x0 || before.y0 != after.y0
+            || before.x1 != after.x1 || before.y1 != after.y1))
+        st.expandedCandidates = true;
 }
 
 std::string Board::positionString() const
