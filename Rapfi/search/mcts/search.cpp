@@ -331,18 +331,6 @@ inline float puctSelectionValue(float    childUtility,
     return Q + U;
 }
 
-constexpr size_t NodeBytes = sizeof(Node) + NodeTableEntryOverhead;
-
-std::pair<Node *, bool> allocateOrFindNode(MCTSSearcher &searcher, HashKey hash)
-{
-    if (Node *node = searcher.nodeTable->findNode(hash))
-        return {node, false};
-    auto result = searcher.nodeTable->tryEmplaceNode(hash);
-    if (result.second)
-        searcher.nodeBytes.fetch_add(NodeBytes, std::memory_order_relaxed);
-    return result;
-}
-
 /// Admitted edges in the policy order of the root's published array.
 struct AdmittedRootEdges
 {
@@ -682,7 +670,7 @@ uint32_t searchNode(Node                    &node,
             // Most lookups create a leaf. Overlap the first VCF bucket
             // load with the graph lookup and the immediate win check.
             TT.prefetch(hash);
-            std::tie(childNode, allocatedNode) = allocateOrFindNode(searcher, hash);
+            std::tie(childNode, allocatedNode) = searcher.nodeTable->tryEmplaceNode<Parallel>(hash);
 
             // Remember this child node in the edge
             childEdge->setChild(childNode);
@@ -895,7 +883,7 @@ void processAllShards(NodeTable &nodeTable, std::atomic<size_t> &nextShardIndex,
         if (shardIdx >= nodeTable.getNumShards())
             return;
 
-        NodeTable::Shard shard = nodeTable.getShardByShardIndex(shardIdx);
+        auto            &shard = nodeTable.getShardByShardIndex(shardIdx);
         std::unique_lock lock(shard.mutex);
         f(shard);
     }
@@ -946,11 +934,21 @@ size_t markReachable(Node *const *nodes, unsigned count)
     return marked;
 }
 
+// Keep small budgets usable. Each additional shard can retain a partially
+// occupied page, a hash index and its lock even after the graph is swept.
+unsigned shardPower(size_t memoryKB)
+{
+    unsigned power = SearchCfg.numNodeTableShardsPowerOfTwo;
+    while (memoryKB && power && NodeTable::shardCount(power) > memoryKB / 32)
+        --power;
+    return power;
+}
+
 }  // namespace
 
 MCTSSearcher::MCTSSearcher() : Searcher(false)
 {
-    nodeTable = std::make_unique<NodeTable>(SearchCfg.numNodeTableShardsPowerOfTwo);
+    nodeTable = std::make_unique<NodeTable>(shardPower(memoryLimitKB));
 }
 
 void MCTSSearcher::setMemoryLimit(size_t memorySizeKB)
@@ -978,6 +976,9 @@ void MCTSSearcher::setMemoryLimit(size_t memorySizeKB)
                                : std::numeric_limits<size_t>::max();
     }
     TT.resize(vcfTTSizeKB);
+    if (!graph.populated
+        && nodeTable->getNumShards() != NodeTable::shardCount(shardPower(memoryLimitKB)))
+        nodeTable = std::make_unique<NodeTable>(shardPower(memoryLimitKB));
 }
 
 size_t MCTSSearcher::getMemoryLimit() const
@@ -1009,12 +1010,11 @@ void MCTSSearcher::clearGraph(SearchThread &th)
             });
         },
         true);
-    nodeBytes.store(0, std::memory_order_relaxed);
     edgePool.clear();
 
     // Reset node table num shards if needed
-    if (nodeTable->getNumShards() != (size_t(1) << SearchCfg.numNodeTableShardsPowerOfTwo))
-        nodeTable = std::make_unique<NodeTable>(SearchCfg.numNodeTableShardsPowerOfTwo);
+    if (nodeTable->getNumShards() != NodeTable::shardCount(shardPower(memoryLimitKB)))
+        nodeTable = std::make_unique<NodeTable>(shardPower(memoryLimitKB));
 }
 
 const RootMove *MCTSSearcher::searchMain(SearchThread &th)
@@ -1229,7 +1229,8 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     SearchOptions &opts = th.options();
 
     // Initialize the root node to expanded state
-    std::tie(graph.root, std::ignore) = allocateOrFindNode(*this, th.board->zobristKey());
+    std::tie(graph.root, std::ignore) =
+        nodeTable->tryEmplaceNode<false>(th.board->zobristKey());
     if (graph.root->getVisits() == 0)
         evaluateNode<true>(*graph.root, opts, *th.board, 0);
     if (graph.root->isLeaf())
@@ -1304,34 +1305,48 @@ void MCTSSearcher::recycleOldNodes(SearchThread &th)
             markBranches(th);
     }
 
-    // All marking workers have returned. Each shard now has one owner.
-    std::atomic<size_t> nextShard {0};
-    auto sweep = [&](SearchThread &) {
-        processAllShards(*nodeTable, nextShard, [&](NodeTable::Shard &shard) {
-            size_t freed = 0, erased = 0;
-            for (auto it = shard.table.begin(); it != shard.table.end();) {
-                // The hash key used by the set never changes.
-                if (const_cast<Node &>(*it).sweep(freed)) {
-                    it = shard.table.erase(it);
-                    ++erased;
-                }
-                else
-                    ++it;
-            }
-            if (freed)
-                edgePool.heapBytes.fetch_sub(freed, std::memory_order_relaxed);
-            if (erased)
-                numRecycledNodes.fetch_add(erased, std::memory_order_relaxed);
-        });
+    // Return from each phase is the barrier for all cross-shard pointers.
+    auto forEachShard = [&](auto visit) {
+        if (parallel) {
+            std::atomic<size_t> nextShard {0};
+            th.engine.runOnAllThreads(
+                [&](SearchThread &) { processAllShards(*nodeTable, nextShard, visit); },
+                true);
+        }
+        else {
+            for (size_t i = 0; i < nodeTable->getNumShards(); ++i)
+                visit(nodeTable->getShardByShardIndex(i));
+        }
     };
-    if (parallel)
-        th.engine.runOnAllThreads(sweep, true);
-    else
-        sweep(th);
+
+    std::atomic<bool> moved {false};
+    // Remove all unreachable nodes.
+    forEachShard([&](NodeTable::Shard &shard) {
+        size_t freed     = 0;
+        bool   relocated = false;
+        size_t erased =
+            shard.table.eraseIf([&](Node &node) { return node.sweep(freed); }, &relocated);
+        if (relocated)
+            moved.store(true, std::memory_order_relaxed);
+        if (freed)
+            edgePool.heapBytes.fetch_sub(freed, std::memory_order_relaxed);
+        if (erased)
+            numRecycledNodes.fetch_add(erased, std::memory_order_relaxed);
+    });
 
     const size_t reachable = numReachableNodes.load(std::memory_order_relaxed);
     const size_t recycled  = numRecycledNodes.load(std::memory_order_relaxed);
-    nodeBytes.fetch_sub(recycled * NodeBytes, std::memory_order_relaxed);
+    const bool   redirect  = moved.load(std::memory_order_relaxed) && reachable > 1;
+    if (recycled)
+        graph.root = graph.root->resolve();
+
+    if (redirect)
+        forEachShard(
+            [&](NodeTable::Shard &shard) { nodeTable->redirectChildren(shard.table); });
+
+    // The last possible reader of a forwarding address has now returned.
+    if (recycled)
+        forEachShard([](NodeTable::Shard &shard) { shard.table.finishSweep(); });
     MESSAGEL("Reachable nodes: " << reachable << ", Recycled nodes: " << recycled
                                  << ", Root visit: " << graph.root->getVisits());
 }

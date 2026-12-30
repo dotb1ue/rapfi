@@ -107,6 +107,10 @@ The sample's `max_search_depth` caps alpha-beta depth. A GUI can impose tighter 
 
 In `[search]`, `max_num_visits_per_playout` limits the number of visits a worker can request in one batch. The default is 100. The engine treats values below 1 as 1.
 
+For a positive `INFO HASH_SIZE` budget in KiB, Rapfi reserves one sixteenth by default for the VCF transposition table, with a minimum of 1 KiB and a maximum of 8192 KiB. The search graph uses the remainder. Allocations in progress can briefly exceed the target. Allow additional memory for network weights and worker boards.
+
+In `[search]`, `num_node_table_shards_power_of_two` accepts integers from 0 to 16. The default of 6 gives 64 independently locked shards. Rapfi may use fewer shards for small budgets. Changes take effect when the graph is rebuilt.
+
 ### Candidate range
 
 `[general] default_candidate_range` controls how broadly Rapfi generates candidate moves. The GUI may override it with `INFO CAUTION_FACTOR`.

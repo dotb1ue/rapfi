@@ -124,6 +124,21 @@ size_t EdgeBlock::heapBytes() const
     return allocationSize(countOrFirst, begin(), end(), wide, cached()) + HeapOverhead;
 }
 
+void Node::redirectChildren()
+{
+    for (EdgeBlock *b = getEdges(); b; b = b->following()) {
+        auto view = b->slots();
+        for (unsigned i = view.first; i < view.end; ++i) {
+            Edge &edge = view[i];
+            if (Node *child = edge.getChild()) {
+                Node *moved = child->resolve();
+                if (child != moved)
+                    edge.setChild(moved);
+            }
+        }
+    }
+}
+
 Prior EdgeArray::prior(uint32_t index) const
 {
     assert(begin() == 0 && index < numEdges());
@@ -237,9 +252,21 @@ EdgeBlock *EdgeArray::extend(EdgeBlock &last, EdgePool &pool, const Board *repla
 
 Node::Node(HashKey hash) : hash(hash), edges(uint64_t(Empty) << 32) {}
 
+void Node::relocateTo(void *destination)
+{
+    static_assert(alignof(Node) >= 16);
+    assert(resolve() == this);
+    Node *moved = new (destination) Node(hash);
+    moved->edges.store(edges.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    edges.store(address(moved) | Mark, std::memory_order_relaxed);
+}
+
 Node::~Node()
 {
     auto state = edges.load(std::memory_order_relaxed);
+    // During the sweep the marked word belongs to a forwarding record.
+    if (state & Mark)
+        return;
     if (auto *head = headOf(state))
         head->destroy();
 }

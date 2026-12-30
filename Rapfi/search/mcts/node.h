@@ -240,7 +240,7 @@ public:
     explicit Node(HashKey hash);
     ~Node();
 
-    // Disallow copy and move.
+    // Disallow copy and move. Only the collector can relocate a node.
     Node(const Node &rhs)            = delete;
     Node &operator=(const Node &rhs) = delete;
     Node(Node &&rhs)                 = delete;
@@ -266,6 +266,8 @@ public:
     /// @param utility The raw utility value of this node.
     /// @param drawRate The raw draw probability of this node.
     void setNonTerminal(float utility, float drawRate);
+
+    void redirectChildren();
 
     /// Publish an expansion or return true if the node has no legal move.
     bool createEdges(MovePicker &movePicker, EdgePool &pool, bool root, const Board &board);
@@ -334,7 +336,7 @@ public:
     }
 
     // Only the collector uses the top bit of the state word.
-    // Workers are stopped during marking and sweeping.
+    // Workers are stopped. Only the winning marker may prune the expansion.
     template <bool Parallel>
     bool mark()
     {
@@ -346,7 +348,8 @@ public:
         edges.store(link | Mark, std::memory_order_relaxed);
         return true;
     }
-    // Release unmarked expansions and return their heap usage.
+    // No worker can touch a discarded expansion after marking. Release
+    // it even if the retired Node still shares a page with forwarding records.
     bool sweep(size_t &freed)
     {
         auto value = edges.load(std::memory_order_relaxed);
@@ -359,6 +362,16 @@ public:
             edges.store(uint64_t(Empty) << 32, std::memory_order_relaxed);
         }
         return true;
+    }
+
+    // Quiescent sweep only. The evacuated slot remains alive until every
+    // incoming pointer has been repaired, even in other shards.
+    void  relocateTo(void *destination);
+    Node *resolve()
+    {
+        uint64_t state = edges.load(std::memory_order_relaxed);
+        // All marks have been consumed by the sweep before resolution.
+        return (state & Mark) ? reinterpret_cast<Node *>(uintptr_t(state << 2)) : this;
     }
 
     ValueBound getBound() const { return boundOf(edges.load(std::memory_order_acquire)); }

@@ -437,8 +437,14 @@ void Config::readSearch(const cpptoml::table &t, PendingConfig &pending)
         t.get_as<int>("max_non_pv_rootmoves_to_print").value_or(cfg.maxNonPVRootmovesToPrint);
     cfg.numNodesAfterSingularRoot =
         t.get_as<int>("num_nodes_after_singular_root").value_or(cfg.numNodesAfterSingularRoot);
-    cfg.numNodeTableShardsPowerOfTwo = t.get_as<int>("num_node_table_shards_power_of_two")
-                                           .value_or(cfg.numNodeTableShardsPowerOfTwo);
+    if (t.contains("num_node_table_shards_power_of_two")) {
+        // Shard metadata is allocated before the graph budget can stop a search.
+        auto exponent = t.get_as<int64_t>("num_node_table_shards_power_of_two");
+        if (!exponent || *exponent < 0 || *exponent > 16)
+            throw std::runtime_error(
+                "search.num_node_table_shards_power_of_two must be an integer between 0 and 16");
+        cfg.numNodeTableShardsPowerOfTwo = static_cast<int>(*exponent);
+    }
     cfg.drawUtilityPenalty =
         t.get_as<double>("draw_utility_penalty").value_or(cfg.drawUtilityPenalty);
     cfg.mctsVCFTTMaxSizeKB =

@@ -57,7 +57,7 @@ struct SearchConfig
     /// New visits before stopping at a single root move. Non-positive disables this limit.
     int numNodesAfterSingularRoot = 100;
     /// The power of two number of shards that the node table has.
-    int numNodeTableShardsPowerOfTwo = 10;
+    int numNodeTableShardsPowerOfTwo = 6;
     /// The ratio to decrase utility when child draw rate is high.
     float drawUtilityPenalty = 0.35f;
     /// Maximum size of the VCF TT slice carved from the MCTS memory budget, in KiB.

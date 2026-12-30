@@ -81,11 +81,7 @@ public:
     /// is signalled by memoryLimitKB == 0, never by this field.
     size_t graphMemoryLimit = 0;
 
-    std::atomic<size_t> nodeBytes {0};
-    size_t graphBytes() const
-    {
-        return nodeBytes.load(std::memory_order_relaxed) + edgePool.memoryBytes();
-    }
+    size_t graphBytes() const { return nodeTable->memoryBytes() + edgePool.memoryBytes(); }
 
     MCTSSearcher();
     ~MCTSSearcher() = default;
