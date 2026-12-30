@@ -18,6 +18,7 @@
 
 #include "../../core/iohelper.h"
 #include "../../eval/eval.h"
+#include "../../eval/evalconfig.h"
 #include "../../eval/evaluator.h"
 #include "../../game/wincheck.h"
 #include "../hashtable.h"
@@ -1057,31 +1058,32 @@ size_t MCTSSearcher::getMemoryLimit() const
 
 void MCTSSearcher::clear(SearchEngine &pool, bool clearAllMemory)
 {
-    // Note: previousPosition is deliberately NOT reset here (preserved
-    // semantics; see GraphState's lifecycle comment).
     graph.root = nullptr;
     if (!clearAllMemory)
         return;
 
     TT.clear();  // The VCF search also caches bounds outside the graph.
-    graph.globalNodeAge = 0;
-
-    // Clear the node table using all threads, and wait for finish
-    pool.main()->runTask([this](SearchThread &th) {
-        std::atomic<size_t> numShardsProcessed = 0;
-        th.engine.runOnAllThreads(
-            [this, &numShardsProcessed](SearchThread &t) {
-                processAllShards(*this->nodeTable, numShardsProcessed, [](NodeTable::Shard &shard) {
-                    shard.table.clear();
-                });
-            },
-            true);
-    });
+    pool.main()->runTask([this](SearchThread &th) { clearGraph(th); });
     pool.waitForIdle();
+}
+
+void MCTSSearcher::clearGraph(SearchThread &th)
+{
+    graph.root          = nullptr;
+    graph.populated     = false;
+    graph.globalNodeAge = 0;
+    graph.previousPosition.clear();
+    std::atomic<size_t> numShardsProcessed = 0;
+    th.engine.runOnAllThreads(
+        [this, &numShardsProcessed](SearchThread &) {
+            processAllShards(*nodeTable, numShardsProcessed, [](NodeTable::Shard &shard) {
+                shard.table.clear();
+            });
+        },
+        true);
     graphMemoryUsed.store(0, std::memory_order_relaxed);
 
-    // Reset node table num shards if needed
-    if (nodeTable->getNumShards() != SearchCfg.numNodeTableShardsPowerOfTwo)
+    if (nodeTable->getNumShards() != (size_t(1) << SearchCfg.numNodeTableShardsPowerOfTwo))
         nodeTable = std::make_unique<NodeTable>(SearchCfg.numNodeTableShardsPowerOfTwo);
 }
 
@@ -1249,9 +1251,22 @@ bool MCTSSearcher::checkTimeupCondition(const TimeControl &timectl)
 
 void MCTSSearcher::setupRootNode(SearchThread &th)
 {
-    // Clear the searcher if we have not initialized yet
-    if (!nodeTable)
-        clear(th.engine, true);
+    // Stored values include the draw adjustment. The protocol can change it
+    // without reloading the model. At ratio one the win rate is unused.
+    const auto &eval = Evaluation::EvalCfg;
+    if (graph.populated
+        && (graph.evaluatorVersion != th.engine.evaluatorGeneration()
+            || graph.boardSize != th.board->size() || graph.rule != th.options().rule
+            || graph.candidateRange != th.board->getCandidateRange()
+            || graph.drawRatio != eval.drawRatio
+            || (eval.drawRatio < 1.0f && graph.drawBlackWinRate != eval.drawBlackWinRate)))
+        clearGraph(th);
+    graph.evaluatorVersion = th.engine.evaluatorGeneration();
+    graph.boardSize        = th.board->size();
+    graph.rule             = th.options().rule;
+    graph.candidateRange   = th.board->getCandidateRange();
+    graph.drawRatio        = eval.drawRatio;
+    graph.drawBlackWinRate = eval.drawBlackWinRate;
 
     // Get the current root position
     std::vector<Pos> rootPosition;
@@ -1287,9 +1302,12 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     overBudget = overBudget
                  || (memoryLimitKB
                      && graphMemoryUsed.load(std::memory_order_relaxed) >= graphMemoryLimit);
-    if ((rootPosition.size() >= graph.previousPosition.size() && th.rootMoves.size() > 1)
+    if ((graph.populated && rootPosition.size() >= graph.previousPosition.size()
+         && th.rootMoves.size() > 1)
         || overBudget)
         recycleOldNodes(th);
+
+    graph.populated = true;
 
     // Update previous Position
     graph.previousPosition = std::move(rootPosition);

@@ -318,6 +318,7 @@ void SearchEngine::setupEvaluator(EvaluatorMaker maker)
     }
 
     evaluatorMaker = maker;
+    ++evaluatorVersion;
 }
 
 Board &SearchEngine::prepareTraceBoard(const Board &position, const SearchOptions &options)

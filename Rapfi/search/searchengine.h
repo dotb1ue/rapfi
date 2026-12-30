@@ -157,6 +157,7 @@ private:
     std::atomic<StopReason>                    stopReason {StopReason::Running};
     bool                                       completedRootSearch = false;
     EvaluatorMaker                             evaluatorMaker;
+    uint64_t                                   evaluatorVersion = 0;
     std::unique_ptr<Searcher>                  searcherPtr;
     std::unique_ptr<Database::DBStorage>       dbStoragePtr;
 #ifdef POLICY_TRAINING
@@ -223,6 +224,7 @@ public:
     std::unique_ptr<SearchThread>       &operator[](size_t i) { return threads_[i]; }
     const std::unique_ptr<SearchThread> &operator[](size_t i) const { return threads_[i]; }
 
+    uint64_t             evaluatorGeneration() const { return evaluatorVersion; }
     SearchThread        *main() const { return threads_.front().get(); }
     Searcher            *searcher() const { return searcherPtr.get(); }
     Database::DBStorage *dbStorage() const { return dbStoragePtr.get(); }

@@ -39,10 +39,7 @@ public:
 
     /// Cross-search graph-reuse state. The node table is transposition-aware,
     /// so this is a Monte-Carlo search *graph*, not a tree.
-    /// Lifecycle (preserved semantics): clear() nulls root only; globalNodeAge
-    /// resets only with clearAllMemory; previousPosition is never reset - a
-    /// stale one can skip recycleOldNodes on the first search of a new game
-    /// (documented quirk, queued as a behavior-change candidate).
+    /// Soft clears detach the root. Full clears also release the graph and its history.
     struct GraphState
     {
         /// The root node of the MCTS search graph
@@ -51,6 +48,14 @@ public:
         std::vector<Pos> previousPosition;
         /// The global node age to synchronize the node table
         uint32_t globalNodeAge = 0;
+        // Reuse cached priors and values only in the same evaluation context.
+        uint64_t       evaluatorVersion = 0;
+        int            boardSize        = 0;
+        CandidateRange candidateRange   = CandidateRange::FULL_BOARD;
+        float          drawRatio        = 1.0f;
+        float          drawBlackWinRate = 0.5f;
+        Rule           rule             = FREESTYLE;
+        bool           populated        = false;
     } graph;
 
     /// Per-search scratch, reset at the top of searchMain.
@@ -112,6 +117,7 @@ public:
 private:
     /// Setup root node for the search
     void setupRootNode(SearchThread &th);
+    void clearGraph(SearchThread &th);
 
     /// Garbage collect all old nodes in the node table
     void recycleOldNodes(SearchThread &th);
