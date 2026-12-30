@@ -33,7 +33,7 @@ namespace Search::MCTS {
 class MCTSSearcher : public Searcher
 {
 public:
-    EdgePool edgePool;
+    EdgePool edgePool;  // Outlives nodes referring to its pages.
     /// The node table for storing and finding all transposition nodes.
     /// Per-game memory: fully cleared only by clear(clearAllMemory=true).
     std::unique_ptr<NodeTable> nodeTable;

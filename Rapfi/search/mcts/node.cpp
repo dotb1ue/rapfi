@@ -21,6 +21,7 @@
 #include "../../eval/scoretables.h"
 #include "../../game/board.h"
 #include "../searchconfig.h"
+#include "nodetable.h"
 
 #include <type_traits>
 
@@ -29,9 +30,16 @@ namespace Search::MCTS {
 namespace {
 
     // Cumulative capacities. Clip each allocation to the actual number of moves.
+    // A small private head on a narrow board fits in 48 bytes with one
+    // slot, two complete priors and the next selection score.
+    constexpr unsigned FirstPrefix        = EdgeArray::Windows[1];
+    constexpr unsigned FullPrefix         = EdgeArray::Windows[2];
     constexpr unsigned SharedPrefix       = 6;
     constexpr unsigned SharedCapacities[] = {3, 5, 9, 16, 24, 40, 64, MAX_MOVES};
-    static_assert(SharedPrefix > SharedCapacities[0] && SharedPrefix < EdgeArray::MaskFlag);
+    constexpr unsigned Capacities[]       = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,  12,
+                                             15, 18, 21, 24, 30, 36, 42, 48, 64, 96, 160, MAX_MOVES};
+    static_assert(SharedPrefix >= SharedCapacities[0] + 3 && SharedPrefix < EdgeArray::MaskFlag);
+    static_assert(FirstPrefix == 4 && FullPrefix == 6);
 
     unsigned packedBytes(unsigned n, bool wide, uint8_t cached)
     {
@@ -45,39 +53,90 @@ namespace {
         return sizeof(EdgeBlock) + (end - first) * sizeof(Edge);
     }
 
-    size_t tailBytes(unsigned count, unsigned end, bool wide, uint8_t cached)
+    size_t
+    tailBytes(unsigned count, unsigned end, bool wide, uint8_t cached, bool sharedPool = false)
     {
         unsigned stored = EdgeArray::storedCount(count, cached);
-        return packedBytes(stored - end, wide, cached)
+        return packedBytes(stored - EdgeArray::tailBegin(end, stored, sharedPool), wide, cached)
                + ((cached & EdgeArray::MaskFlag) ? MovePicker::policyMaskSize(wide) : 0);
     }
 
-    size_t allocationSize(unsigned count, unsigned begin, unsigned end, bool wide, uint8_t cached)
+    size_t
+    allocationSize(unsigned count, unsigned begin, unsigned end, bool wide, uint8_t cached = 0)
     {
         if (begin)
             return continuationSize(begin, end);
-        return sizeof(EdgeArray) + end * sizeof(Edge) + tailBytes(count, end, wide, cached);
+        return sizeof(EdgeArray) + sizeof(EdgeArray::Extra) + end * sizeof(Edge)
+               + sizeof(EdgeArray::Counter) + tailBytes(count, end, wide, cached);
+    }
+
+    size_t pooledSize(unsigned count,
+                      unsigned end,
+                      bool     wide,
+                      uint8_t  cached,
+                      bool     shared,
+                      bool     small = true)
+    {
+        size_t extra = shared ? sizeof(EdgeArray::Counter) : 0;
+        if (shared && end != count)
+            extra += sizeof(EdgeArray::Link);
+        if (shared || !small)
+            extra += sizeof(EdgeArray::Extra);
+        return sizeof(EdgeArray) + end * sizeof(Edge) + tailBytes(count, end, wide, cached, shared)
+               + extra;
     }
 
     constexpr size_t HeapOverhead = EdgeArrayAllocOverhead + sizeof(EdgeArray::Link);
 
-    EdgeArray *allocateBlock(unsigned count, unsigned end, bool wide, uint8_t cached)
+    EdgeArray *allocateBlock(unsigned         count,
+                             unsigned         end,
+                             bool             wide,
+                             uint8_t          cached = 0,
+                             EdgePool        *pool   = nullptr,
+                             bool             shared = false,
+                             bool             small = true)
     {
-        using Link = EdgeArray::Link;
-        static_assert(sizeof(Link) % alignof(EdgeArray) == 0);
-        const size_t size = allocationSize(count, 0, end, wide, cached);
-        auto        *link = new (::operator new(sizeof(Link) + size)) Link(nullptr);
-        return new (link + 1) EdgeArray {count, end, wide, cached};
+        uint8_t slot = 0;
+        using Link   = EdgeArray::Link;
+        void *mem    = nullptr;
+        if (pool && (shared || (end < 32 && EdgeArray::windowCode(cached) < 16))) {
+            size_t bytes = pooledSize(count, end, wide, cached, shared, small);
+            mem          = pool->allocate(bytes, slot, shared);
+            if (mem && shared && count != end)
+                mem = new (mem) Link() + 1;
+        }
+        if (!mem) {
+            static_assert(sizeof(Link) % alignof(EdgeArray) == 0);
+            const size_t size = allocationSize(count, 0, end, wide, cached);
+            auto        *link = new (::operator new(sizeof(Link) + size)) Link();
+            mem               = link + 1;
+        }
+        return new (mem) EdgeArray {uint16_t(count), uint16_t(end), wide, slot, cached, small};
     }
 
-    EdgeBlock *allocateContinuation(unsigned first, unsigned end, bool wide)
+    EdgeBlock *allocateContinuation(EdgePool        &pool,
+                                    unsigned         first,
+                                    unsigned         end,
+                                    bool             wide)
     {
-        using Link        = EdgeBlock::Link;
-        size_t size       = sizeof(Link) + continuationSize(first, end);
-        auto  *link       = new (::operator new(size)) Link(nullptr);
-        auto  *block      = new (link + 1) EdgeBlock {first, end, wide, EdgeBlock::MaskFlag, {0}};
+        using Link   = EdgeBlock::Link;
+        size_t  size = sizeof(Link) + continuationSize(first, end);
+        uint8_t slot = 0;
+        void   *mem  = pool.allocate(size, slot, true);
+        auto *link  = new (mem ? mem : ::operator new(size)) Link();
+        auto *block = new (link + 1) EdgeBlock {first, end, wide, slot, EdgeBlock::MaskFlag, {0}};
         block->nextPolicy = 0;
         return block;
+    }
+
+    void copySlots(EdgeBlock &dst, const EdgeBlock &src)
+    {
+        for (unsigned i = src.begin(); i < src.end(); ++i) {
+            auto &old  = src.slot(i);
+            auto &edge = dst.init(i, old.getPrior());
+            edge.setChild(old.getChild());
+            edge.addVisits<false>(old.getVisits());
+        }
     }
 
     unsigned char *tail(EdgeArray *head)
@@ -87,7 +146,8 @@ namespace {
 
     unsigned char *replayMask(EdgeArray &head)
     {
-        return tail(&head) + packedBytes(head.stored() - head.end(), head.wide, head.cached());
+        return tail(&head)
+               + packedBytes(head.stored() - head.tailBegin(), head.wide, head.cached());
     }
 
     // Keep every prior bit. Moves fit in one byte on 15x15. Larger boards
@@ -95,7 +155,11 @@ namespace {
     static_assert(MAX_BOARD_SIZE * MAX_BOARD_SIZE < 511);
     void storeTail(EdgeArray *head, const Prior *values)
     {
-        unsigned n        = head->stored() - head->end();
+        if (head->tailBegin() != head->end()) {
+            head->link().setPriors(values);
+            values += 2;
+        }
+        unsigned n        = head->stored() - head->tailBegin();
         auto    *policies = tail(head);
         auto    *moves    = policies + 2 * n;
         auto    *high     = head->wide ? moves + n : nullptr;
@@ -121,13 +185,326 @@ namespace {
 
 size_t EdgeBlock::heapBytes() const
 {
+    if (poolSlot)
+        return 0;
     return allocationSize(countOrFirst, begin(), end(), wide, cached()) + HeapOverhead;
+}
+
+// A slot number and the allocation's own shape identify its page, so the
+// common case pays neither a per-head allocator header nor a next pointer.
+struct alignas(EdgeArray) EdgePool::Page
+{
+    // Most size classes are rare on a small search graph. Allocate four
+    // slots first, then use the full bitmap for subsequent pages.
+    static constexpr unsigned First = 4, Slots = EdgeArray::SharedSlot - 1;
+    Page                     *next, *available;
+    Bin                      *bin;
+    std::atomic<uint32_t>     used {0};
+    uint8_t                   slots;
+    bool                      evacuate = false;
+    uint32_t                  full() const { return UINT32_MAX >> (32 - slots); }
+
+    static size_t stride(size_t size) { return (size + Alignment - 1) / Alignment * Alignment; }
+    static size_t bytes(size_t stride, unsigned slots) { return sizeof(Page) + slots * stride; }
+    static Page  *owner(EdgeBlock &block)
+    {
+        assert(block.poolSlot);
+        size_t size;
+        if (block.begin())
+            size = sizeof(EdgeBlock::Link) + continuationSize(block.begin(), block.end());
+        else
+            size = pooledSize(block.countOrFirst,
+                              block.end(),
+                              block.wide,
+                              block.cached(),
+                              !block.isPrivate(),
+                              block.small());
+        auto *data = !block.hasLink()
+                         ? reinterpret_cast<unsigned char *>(static_cast<EdgeArray *>(&block))
+                         : reinterpret_cast<unsigned char *>(&block.link());
+        return std::launder(reinterpret_cast<Page *>(data - (block.slotNumber() - 1) * stride(size)
+                                                     - sizeof(Page)));
+    }
+
+    // The pool lock or a sole worker owns the free list. A page joins
+    // it only on the transition from full to partially occupied.
+    void giveBack(uint32_t bits)
+    {
+        auto before = used.load(std::memory_order_relaxed);
+        assert((before & bits) == bits);
+        used.store(before & ~bits, std::memory_order_relaxed);
+        if (before == full() && !evacuate)
+            offer();
+    }
+
+    void offer()
+    {
+        available      = bin->available;
+        bin->available = this;
+    }
+};
+
+void *EdgePool::allocate(size_t size, uint8_t &slot, bool shared)
+{
+    static_assert(Alignment % alignof(EdgeArray) == 0);
+    if (!enabled || size > MaxBytes)
+        return nullptr;
+    const size_t stride  = Page::stride(size);
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (parallel)
+        lock.lock();
+    Bin  &bin  = bins[stride / Alignment - 1];
+    Page *page = bin.available;
+    if (!page) {
+        uint8_t slots = bin.pages ? Page::Slots : Page::First;
+        size_t  bytes = Page::bytes(stride, slots);
+        page          = new (::operator new(bytes)) Page {bin.pages, nullptr, &bin, {0}, slots};
+        bin.pages = bin.available = page;
+        reserved.fetch_add(bytes + EdgeArrayAllocOverhead, std::memory_order_relaxed);
+    }
+    uint32_t used = page->used.load(std::memory_order_relaxed);
+    unsigned i    = lsb(~used);
+    assert(i < page->slots);
+    used |= 1u << i;
+    page->used.store(used, std::memory_order_relaxed);
+    if (used == page->full())
+        bin.available = page->available;
+    slot = (i + 1) | (shared ? EdgeArray::SharedSlot : 0);
+    return reinterpret_cast<unsigned char *>(page + 1) + i * stride;
+}
+
+void EdgePool::discard(EdgeBlock &block)
+{
+    // The publisher lost the race. Synchronize all writes to its unpublished
+    // slot with the next allocator, including reuse in the same search.
+    assert(!block.following());
+    if (block.poolSlot) {
+        std::lock_guard lock(mutex);
+        release(block, true);
+    }
+    else
+        ::operator delete(&block.link());
+}
+
+void EdgePool::release(EdgeBlock &block, bool exclusive)
+{
+    Page      *page = Page::owner(block);
+    const auto bit  = 1u << (block.slotNumber() - 1);
+    // Multiple shards can destroy blocks in the same page during a clear.
+    // A sole growing worker can immediately reuse a newly freed slot.
+    if (exclusive)
+        page->giveBack(bit);
+    else {
+        [[maybe_unused]] auto before = page->used.fetch_and(~bit, std::memory_order_relaxed);
+        assert(before & bit);
+    }
+}
+
+void EdgePool::clear()
+{
+    for (auto &bin : bins) {
+        while (auto *page = bin.pages) {
+            bin.pages = page->next;
+            ::operator delete(page);
+        }
+        bin.available = nullptr;
+    }
+    reserved = 0;
+    heapBytes.store(0, std::memory_order_relaxed);
+}
+
+// Between searches only. A private head has neither a link nor a
+// virtual visit counter. Retain all existing shared chains unchanged.
+void EdgePool::promote(NodeTable &table)
+{
+    for (size_t i = 0; i < table.getNumShards(); ++i)
+        table.getShardByShardIndex(i).table.forEach([&](Node &node) {
+            if (auto *head = node.getEdges(); head && head->isPrivate())
+                node.moveHead(*this, Node::HeadMove::Promote);
+        });
+    compact(table);
+}
+
+void EdgePool::compact(NodeTable &table, bool redirect)
+{
+    if (!reserved && !redirect)
+        return;
+    // Reserve just enough old pages to hold the live slots. Copy only the
+    // remaining blocks, using holes in those pages. No second arena is needed.
+    bool move = false;
+    for (auto &bin : bins) {
+        if (!bin.pages)
+            continue;
+        // A bin has at most one short starter page. Prefer it when the
+        // last few live slots would otherwise require another full page.
+        // Of the full-size pages keep those with the most occupied slots.
+        size_t occupancy[Page::Slots + 1] {};
+        size_t live    = 0;
+        Page  *starter = nullptr;
+        for (auto *p = bin.pages; p; p = p->next) {
+            unsigned used = popcount(p->used.load(std::memory_order_relaxed));
+            live += used;
+            if (p->slots == Page::Slots)
+                ++occupancy[used];
+            else
+                starter = p;
+        }
+
+        const size_t remainder   = live % Page::Slots;
+        const bool   keepStarter = starter && remainder && remainder <= Page::First;
+        size_t       quota       = live / Page::Slots + (remainder && !keepStarter);
+        unsigned     cutoff      = Page::Slots;
+        while (cutoff && quota > occupancy[cutoff]) {
+            quota -= occupancy[cutoff];
+            --cutoff;
+        }
+        // Only pages tied at the cutoff need a quota. Rebuild the free
+        // list before evacuating anything, including an empty starter.
+        bin.available = nullptr;
+        for (auto *p = bin.pages; p; p = p->next) {
+            auto     used   = p->used.load(std::memory_order_relaxed);
+            unsigned n      = popcount(used);
+            bool     retain = p == starter ? keepStarter : n > cutoff || (n == cutoff && quota);
+            if (retain) {
+                if (p != starter && n == cutoff)
+                    --quota;
+                if (used != p->full())
+                    p->offer();
+            }
+            else {
+                p->evacuate = true;
+                move |= used != 0;
+            }
+        }
+        assert(!quota);
+    }
+    if (move || redirect)
+        for (size_t i = 0; i < table.getNumShards(); ++i)
+            table.getShardByShardIndex(i).table.forEach<true>([&](Node &node) {
+                // During serial collection, resolve children while the head
+                // is hot. Forwarding records outlive this entire pass.
+                if (redirect)
+                    node.redirectChildren();
+                auto *head = node.getEdges();
+                if (!move || !head)
+                    return;
+                if (head->poolSlot && Page::owner(*head)->evacuate) {
+                    node.moveHead(*this, Node::HeadMove::Relocate);
+                    head = node.getEdges();
+                }
+                // A chain may mix heap blocks with pooled blocks. Each
+                // continuation has exactly one predecessor to repair.
+                EdgeBlock *prev = head;
+                while (auto *old = prev->following()) {
+                    if (old->poolSlot && Page::owner(*old)->evacuate) {
+                        auto *block =
+                            allocateContinuation(*this, old->begin(), old->end(), old->wide);
+                        assert(block->poolSlot);
+                        copySlots(*block, *old);
+                        block->nextPolicy = old->nextPolicy;
+                        block->link().store(old->following());
+                        prev->link().store(block);
+                        release(*old, true);
+                        prev = block;
+                    }
+                    else
+                        prev = old;
+                }
+            });
+
+    for (auto &bin : bins) {
+        const size_t stride = (&bin - bins + 1) * Alignment;
+        auto       **link   = &bin.pages;
+        while (auto *page = *link) {
+            if (page->evacuate) {
+                assert(!page->used.load(std::memory_order_relaxed));
+                *link = page->next;
+                reserved -= Page::bytes(stride, page->slots) + EdgeArrayAllocOverhead;
+                ::operator delete(page);
+            }
+            else
+                link = &page->next;
+        }
+    }
+}
+
+// A promoted head may still have shared continuations. Walk each
+// source block once, including when merging a chain for one worker.
+static EdgeArray *copyPrefix(EdgeArray &old,
+                             unsigned   n,
+                             unsigned   end,
+                             uint8_t    cached,
+                             EdgePool  &pool,
+                             bool       shared,
+                             bool       fullStats = false)
+{
+    auto *head = allocateBlock(old.numEdges(),
+                               end,
+                               old.wide,
+                               cached,
+                               &pool,
+                               shared,
+                               old.small() && !fullStats);
+
+    EdgeBlock *block = &old;
+    for (unsigned i = 0; i < n; ++i) {
+        if (i == block->end()) {
+            block = block->following();
+            assert(block);
+        }
+        auto &src = block->slot(i);
+        auto &dst = head->init(i, src.getPrior());
+        dst.setChild(src.getChild());
+        dst.addVisits<false>(src.getVisits());
+    }
+    return head;
+}
+
+void Node::moveHead(EdgePool &pool, HeadMove mode)
+{
+    EdgeArray *old = getEdges();
+    assert(old->poolSlot && !old->begin());
+    auto *head = copyPrefix(*old,
+                            old->end(),
+                            old->end(),
+                            old->cached(),
+                            pool,
+                            mode == HeadMove::Promote || !old->isPrivate(),
+                            mode == HeadMove::ExpandStats);
+    head->copyStats(*old);
+    // A promotion can move priors into the link, and a heap fallback
+    // can move them back into the ordinary packed tail.
+    const bool sameLayout = old->tailBegin() == head->tailBegin();
+    if (!sameLayout) {
+        Prior values[MAX_MOVES];
+        for (unsigned i = old->end(); i < old->stored(); ++i)
+            values[i - old->end()] = old->prior(i);
+        storeTail(head, values);
+        if (old->cached() & EdgeArray::MaskFlag)
+            std::memcpy(replayMask(*head), replayMask(*old), MovePicker::policyMaskSize(old->wide));
+    }
+    else {
+        std::memcpy(tail(head),
+                    tail(old),
+                    tailBytes(old->numEdges(),
+                              old->end(),
+                              old->wide,
+                              old->cached(),
+                              old->poolSlot & EdgeBlock::SharedSlot));
+    }
+    if (old->hasLink() && (sameLayout || old->following()))
+        head->link().take(old->link());
+    // Only the head changes ownership. Its continuation chain is unchanged.
+    edges.store(address(head), std::memory_order_relaxed);
+    old->destroy(true);
+    if (!head->poolSlot)
+        pool.heapBytes.fetch_add(head->heapBytes(), std::memory_order_relaxed);
 }
 
 void Node::redirectChildren()
 {
     for (EdgeBlock *b = getEdges(); b; b = b->following()) {
-        auto view = b->slots();
+        const auto view = b->slots();
         for (unsigned i = view.first; i < view.end; ++i) {
             Edge &edge = view[i];
             if (Node *child = edge.getChild()) {
@@ -146,14 +523,17 @@ Prior EdgeArray::prior(uint32_t index) const
         return slot(index).getPrior();
     if (index >= stored())
         return (*this)[index].getPrior();
-    unsigned    n        = stored() - end();
-    unsigned    i        = index - end();
+    if (index < tailBegin())
+        return link().prior(index, end());
+    unsigned    n        = stored() - tailBegin();
+    unsigned    i        = index - tailBegin();
     const auto *policies = tailData();
     const auto *moves    = policies + 2 * n;
     Prior       p;
     std::memcpy(&p.policy, policies + 2 * i, 2);
     if (scoreOnly(index)) {
-        // Only a materialized edge has the complete move.
+        // A materialized edge still has the complete move. During
+        // exclusive growth only the policy of the frontier is copied.
         const Edge *edge = find(index);
         p.move           = edge ? edge->getMove() : Pos::NONE;
         return p;
@@ -168,15 +548,28 @@ Prior EdgeArray::prior(uint32_t index) const
     return p;
 }
 
-size_t EdgeArray::destroy()
+size_t EdgeArray::footprint() const
+{
+    size_t bytes = 0;
+    // The pool already charges complete pages, including empty slots.
+    for (const EdgeBlock *b = this; b; b = b->following())
+        bytes += b->heapBytes();
+    return bytes;
+}
+
+size_t EdgeArray::destroy(bool exclusive)
 {
     size_t freed = 0;
     static_assert(std::is_trivially_destructible_v<Edge>
                   && std::is_trivially_destructible_v<EdgeArray>);
     for (EdgeBlock *b = this; b;) {
         auto *nextBlock = b->following();
-        freed += b->heapBytes();
-        ::operator delete(&b->link());
+        if (b->poolSlot)
+            EdgePool::release(*b, exclusive);
+        else {
+            freed += b->heapBytes();
+            ::operator delete(&b->link());
+        }
         b = nextBlock;
     }
     return freed;
@@ -221,14 +614,19 @@ static unsigned nextCapacity(unsigned end, unsigned limit, const unsigned (&capa
 
 // Append without moving slots that another worker may still be updating.
 // A losing publisher uses the winning block, never its own private slots.
-EdgeBlock *EdgeArray::extend(EdgeBlock &last, EdgePool &pool, const Board *replay, bool all)
+EdgeBlock *EdgeArray::extend(EdgeBlock       &last,
+                             EdgePool        &pool,
+                             const Board     *replay,
+                             bool             all)
 {
     assert(begin() == 0 && last.end() < numEdges());
     unsigned limit = all ? numEdges()
                          : nextCapacity(last.end(),
                                         cached() && !replay ? stored() - 1 : numEdges(),
                                         SharedCapacities);
-    auto    *block = allocateContinuation(last.end(), limit, wide);
+    // Even a promoted private head can start between capacity steps.
+    limit       = std::max(limit, tailBegin());
+    auto *block = allocateContinuation(pool, last.end(), limit, wide);
     if (replay) {
         ScoredMove moves[MAX_MOVES];
         replayTail(*replay, *this, moves, std::min<unsigned>(numEdges(), limit + 1));
@@ -241,13 +639,54 @@ EdgeBlock *EdgeArray::extend(EdgeBlock &last, EdgePool &pool, const Board *repla
         for (unsigned i = last.end(); i < limit; ++i)
             block->init(i, prior(i));
 
-    EdgeBlock *winner = nullptr;
-    if (!last.link().compare_exchange_strong(winner, block, std::memory_order_acq_rel)) {
-        ::operator delete(&block->link());
+    if (auto *winner = last.link().publish(block)) {
+        pool.discard(*block);
         return winner;
     }
-    pool.heapBytes.fetch_add(block->heapBytes(), std::memory_order_relaxed);
+    if (!block->poolSlot)
+        pool.heapBytes.fetch_add(block->heapBytes(), std::memory_order_relaxed);
     return block;
+}
+
+// Only a sole worker may move existing edges. A playout strictly adds stones,
+// so no ancestor has cached a slot in this node. Root slots are always fully
+// materialized before workers start, including after root promotion.
+Edge &Node::growExclusive(unsigned index, EdgePool &pool, const Board *board)
+{
+    EdgeArray *old   = getEdges();
+    unsigned   count = old->numEdges();
+    assert(index < count && !old->find(index));
+    uint8_t cached = old->cached();
+    Prior   candidates[MAX_MOVES];
+    if (board) {
+        // Keep the next frontier packed as well. Do not materialize hundreds
+        // of slots the first time a prefix is exhausted.
+        ScoredMove moves[MAX_MOVES];
+        unsigned   prefix = nextCapacity(index + 1, count, EdgeArray::Windows);
+        cached            = prefix < count ? prefix | (cached & EdgeArray::MaskFlag) : 0;
+        replayTail(*board, *old, moves, prefix);
+        for (unsigned i = index; i < EdgeArray::storedCount(count, cached); ++i)
+            candidates[i] = Prior(moves[i].pos, moves[i].policy);
+    }
+    else
+        for (unsigned i = index; i < old->stored(); ++i)
+            candidates[i] = old->prior(i);
+
+    unsigned end =
+        nextCapacity(index, cached ? EdgeArray::storedCount(count, cached) - 1 : count, Capacities);
+    auto *head = copyPrefix(*old, index, end, cached, pool, !old->isPrivate());
+    for (unsigned i = index; i < end; ++i)
+        head->init(i, candidates[i]);
+    if (end < head->stored())
+        storeTail(head, candidates + end);
+    if (cached & EdgeArray::MaskFlag)
+        std::memcpy(replayMask(*head), replayMask(*old), MovePicker::policyMaskSize(old->wide));
+    head->copyStats(*old);
+    edges.store(address(head), std::memory_order_release);
+    size_t released = old->destroy(true);
+    if (released || !head->poolSlot)
+        pool.heapBytes.fetch_add(head->footprint() - released, std::memory_order_relaxed);
+    return head->slot(index);
 }
 
 Node::Node(HashKey hash) : hash(hash), edges(uint64_t(Empty) << 32) {}
@@ -331,12 +770,15 @@ void Node::setNonTerminal(float utility, float drawRate)
     edges.store(mark | (uint64_t(high) << 32) | low, std::memory_order_release);
 }
 
-bool Node::createEdges(MovePicker &movePicker, EdgePool &pool, bool root, const Board &board)
+bool Node::createEdges(MovePicker      &movePicker,
+                       EdgePool        &pool,
+                       bool             root,
+                       const Board     &board)
 {
+    const bool     parallel = pool.parallel;
     const bool     wide     = board.size() > 15;
     const bool     saveMask = board.stateInfo().expandedCandidates;
-    const unsigned prefix =
-        pool.parallel || wide || saveMask ? SharedPrefix : EdgeArray::FirstPrefix;
+    const unsigned prefix = parallel ? SharedPrefix : (wide || saveMask ? FullPrefix : FirstPrefix);
     const auto [moves, finish] =
         movePicker.takeNormalizedMoves(!root && !SearchCfg.expandWhenFirstEvaluate ? prefix : 0);
     const unsigned count = finish - moves;
@@ -351,8 +793,9 @@ bool Node::createEdges(MovePicker &movePicker, EdgePool &pool, bool root, const 
     for (unsigned i = 0; i < EdgeArray::storedCount(count, cached); ++i)
         candidates[i] = Prior(moves[i].pos, moves[i].policy);
 
-    unsigned end  = root ? count : std::min(count, pool.parallel ? SharedCapacities[0] : 1u);
-    auto    *head = allocateBlock(count, end, wide, cached);
+    unsigned end = root ? count : std::min(count, parallel ? SharedCapacities[0] : Capacities[0]);
+    auto *head =
+        allocateBlock(count, end, wide, cached, root ? nullptr : &pool, parallel);
     for (unsigned i = 0; i < end; ++i)
         head->init(i, candidates[i]);
     if (end < count)
@@ -378,11 +821,12 @@ bool Node::createEdges(MovePicker &movePicker, EdgePool &pool, bool root, const 
     if (!(state & Expanded) && (root || leafCode(state) < Empty)) {
         head->initializeStats(leafVisits(state), rawBound(state));
         if (edges.compare_exchange_strong(state, address(head), std::memory_order_acq_rel)) {
-            pool.heapBytes.fetch_add(head->heapBytes(), std::memory_order_relaxed);
+            if (!head->poolSlot)
+                pool.heapBytes.fetch_add(head->heapBytes(), std::memory_order_relaxed);
             return false;
         }
     }
-    head->destroy();
+    pool.discard(*head);
     return !(state & Expanded);
 }
 
@@ -400,7 +844,7 @@ float Node::getQVar() const
 }
 
 template <bool Parallel>
-void Node::updateStats(uint32_t completed)
+void Node::updateStats(EdgePool &pool, uint32_t completed)
 {
     // Concurrency note: child visit counts and values are read with relaxed
     // atomics while other threads may be updating them. The aggregation is
@@ -458,7 +902,20 @@ finish:
     edgeArray->qSqr.store(qSqrSum * norm, std::memory_order_relaxed);
     edgeArray->d.store(dSum * norm, std::memory_order_relaxed);
 
-    auto &stats = *edgeArray;
+    // All slot references have been consumed. A sole worker can now
+    // upgrade the head without invalidating a caller's in-flight edge.
+    if constexpr (!Parallel) {
+        if (edgeArray->small()) {
+            uint32_t n = edgeArray->tag + completed;
+            if (EdgeArray::fits(n, maxBound)) {
+                edgeArray->tag = n;
+                return;
+            }
+            moveHead(pool, HeadMove::ExpandStats);
+            edgeArray = getEdges();
+        }
+    }
+    auto &stats = edgeArray->extra();
     if (stats.bound.load(std::memory_order_relaxed).lower != VALUE_NONE)
         stats.bound.store(maxBound, std::memory_order_relaxed);
     if constexpr (Parallel)
@@ -467,7 +924,7 @@ finish:
         stats.visits.store(stats.visits.load(std::memory_order_relaxed) + completed,
                            std::memory_order_relaxed);
 }
-template void Node::updateStats<false>(uint32_t);
-template void Node::updateStats<true>(uint32_t);
+template void Node::updateStats<false>(EdgePool &, uint32_t);
+template void Node::updateStats<true>(EdgePool &, uint32_t);
 
 }  // namespace Search::MCTS

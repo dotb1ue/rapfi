@@ -64,11 +64,11 @@ struct Prior
 };
 
 /// A materialized candidate owns a visit count and a link to its child.
-class Edge
+class alignas(8) Edge
 {
-    Prior                 prior;
-    std::atomic<uint32_t> edgeVisits {0};
-    std::atomic<Node *>   child {nullptr};
+    Prior                   prior;
+    std::atomic<uint32_t>   edgeVisits {0};
+    std::atomic<Node *>     child {nullptr};
 
 public:
     explicit Edge(Prior p) : prior(p) {}

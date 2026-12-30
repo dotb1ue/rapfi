@@ -479,7 +479,11 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
             if (!unexplored) {
                 const Board *replay =
                     edges.needsReplay(edgeIndex) ? &path.materialize(ply) : nullptr;
-                unexplored = &edges.extend(*block, pool, replay)->slot(edgeIndex);
+                if constexpr (Parallel)
+                    unexplored =
+                        &edges.extend(*block, pool, replay)->slot(edgeIndex);
+                else
+                    unexplored = &node.growExclusive(edgeIndex, pool, replay);
             }
             bestEdge = unexplored;
             bestNode = nullptr;
@@ -700,7 +704,7 @@ uint32_t searchNode(Node                    &node,
 
         if (completed) {
             childEdge->template addVisits<Parallel>(completed);
-            node.updateStats<Parallel>(completed);
+            node.updateStats<Parallel>(searcher.edgePool, completed);
             actualNewVisits += completed;
             newVisits -= completed;
         }
@@ -1208,7 +1212,12 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     graph.drawRatio        = eval.drawRatio;
     graph.drawBlackWinRate = eval.drawBlackWinRate;
 
-    edgePool.parallel = th.engine.size() > 1;
+    // Keep old pages usable during collection. In particular, never
+    // promote an entire obsolete graph just to discard it on a budget cut.
+    const bool parallel = th.engine.size() > 1;
+    const bool migrate  = parallel && !edgePool.parallel && edgePool.hasPages();
+    edgePool.enabled    = edgePool.hasPages() || !memoryLimitKB || memoryLimitKB >= 1024;
+    edgePool.parallel   = parallel;
 
     // Get the current root position
     std::vector<Pos> rootPosition;
@@ -1223,7 +1232,7 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     bool overBudget = memoryLimitKB && graphBytes() >= graphMemoryLimit;
 
     // If the root position has not changed, we do not need to update the root node
-    if (graph.root && rootPosition == graph.previousPosition && !overBudget)
+    if (graph.root && rootPosition == graph.previousPosition && !overBudget && !migrate)
         return;
 
     SearchOptions &opts = th.options();
@@ -1238,6 +1247,10 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     // A former internal node can become a restricted root with holes in the
     // visited prefix. Materialize all slots before workers cache their addresses.
     EdgeArray *head = graph.root->getEdges();
+    if (head->isPrivate()) {
+        graph.root->moveHead(edgePool, Node::HeadMove::Promote);
+        head = graph.root->getEdges();
+    }
     EdgeBlock *last = head;
     while (last->following())
         last = last->following();
@@ -1253,6 +1266,10 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
          && th.rootMoves.size() > 1)
         || overBudget)
         recycleOldNodes(th);
+
+    // Convert retained private blocks before starting shared search.
+    if (migrate)
+        edgePool.promote(*nodeTable);
 
     graph.populated = true;
 
@@ -1340,9 +1357,12 @@ void MCTSSearcher::recycleOldNodes(SearchThread &th)
     if (recycled)
         graph.root = graph.root->resolve();
 
-    if (redirect)
+    // Serial repair and compaction can share one scan of the surviving
+    // heads. Parallel repair must finish before the pool can move a block.
+    if (parallel && redirect)
         forEachShard(
             [&](NodeTable::Shard &shard) { nodeTable->redirectChildren(shard.table); });
+    edgePool.compact(*nodeTable, !parallel && redirect);
 
     // The last possible reader of a forwarding address has now returned.
     if (recycled)
