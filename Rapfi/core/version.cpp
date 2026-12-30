@@ -23,7 +23,7 @@
 
 #define RAPFI_MAJOR_VER    0
 #define RAPFI_MINOR_VER    45
-#define RAPFI_REVISION_VER 2
+#define RAPFI_REVISION_VER 3
 
 // Two-step stringify so macro arguments are themselves expanded before becoming text. Used to
 // format compiler version macros like __clang_major__.
