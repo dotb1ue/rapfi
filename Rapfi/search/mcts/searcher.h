@@ -56,6 +56,9 @@ public:
     /// Per-search scratch, reset at the top of searchMain.
     struct SearchScratch
     {
+        /// Completed visits plus reservations plus this counter equal maxNodes.
+        /// Used only for parallel searches with a fixed visit limit.
+        std::atomic<uint64_t> unclaimedVisits;
         /// The number of selectable root moves, set by updateRootMovesData().
         uint32_t numSelectableRootMoves;
         /// The last number of nodes that we have printed search outputs

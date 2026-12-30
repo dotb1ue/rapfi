@@ -1103,6 +1103,7 @@ const RootMove *MCTSSearcher::searchMain(SearchThread &th)
     }
 
     // Initialize per-search scratch state
+    scratch.unclaimedVisits.store(th.options().maxNodes, std::memory_order_relaxed);
     scratch.numSelectableRootMoves = 0;
     scratch.lastOutputNodes        = 0;
     scratch.lastOutputTime         = now();
@@ -1115,11 +1116,30 @@ const RootMove *MCTSSearcher::searchMain(SearchThread &th)
     setupRootNode(th);  // Setup root node and other stuffs
     th.engine.runOnAllThreads([this](SearchThread &t) { search(t); }, true);
 
+    // The main worker may have exhausted its share before another worker
+    // completed the final batch. Preserve the normal handoff to pondering.
+    if (th.options().maxNodes && th.engine.size() > 1 && !th.engine.isTerminating()
+        && th.engine.nodesSearched() >= th.options().maxNodes)
+        ctx.checkExit(std::numeric_limits<uint32_t>::max());
+
     // Rank root moves and record best move
     updateRootMovesData(th);
     ctx.printer.printRootMoves(th, ctx.timectl, scratch.numSelectableRootMoves);
 
     return &th.rootMoves[0];
+}
+
+// Reserve visits before entering a batch. The counter only apportions work,
+// so it need not synchronize accesses to the graph or to individual nodes.
+static uint32_t reserveVisits(std::atomic<uint64_t> &remaining, uint32_t requested)
+{
+    uint64_t left = remaining.load(std::memory_order_relaxed);
+    while (left) {
+        uint64_t claim = std::min<uint64_t>(requested, left);
+        if (remaining.compare_exchange_weak(left, left - claim, std::memory_order_relaxed))
+            return uint32_t(claim);
+    }
+    return 0;
 }
 
 void MCTSSearcher::search(SearchThread &th)
@@ -1136,29 +1156,48 @@ void MCTSSearcher::search(SearchThread &th)
 
     // Main search loop
     BoardPath path {board, options.rule, board.ply(), {}, {}};
+    // An empty batch would spin forever without a time limit, or end a
+    // parallel search before a single worker has reserved a visit.
+    const uint32_t batchSize = std::max(1, SearchCfg.maxNumVisitsPerPlayout);
+    // The engine changes its worker count only when idle.
+    const bool parallel = th.engine.size() > 1;
     while (!th.engine.isTerminating()) {
         // Stop when the graph memory budget is exhausted
         if (memoryLimitKB
             && graphMemoryUsed.load(std::memory_order_relaxed) >= graphMemoryLimit)
             break;
 
-        uint32_t newNumPlayouts = SearchCfg.maxNumVisitsPerPlayout;
+        uint32_t newNumPlayouts = batchSize;
 
-        // Cap new number of playouts to the maximum num nodes to visit
         if (options.maxNodes) {
-            uint64_t nodesSearched = th.engine.nodesSearched();
-            if (nodesSearched >= options.maxNodes)
-                break;
-
-            uint64_t maxNodesToVisit = options.maxNodes - nodesSearched;
-            if (maxNodesToVisit < newNumPlayouts)
-                newNumPlayouts = maxNodesToVisit;
+            if (parallel) {
+                // Avoid tying up the entire allowance in one fresh root's
+                // first visit. searchNode also applies this cap at each ply.
+                uint32_t cap = uint32_t(graph.root->getVisits() * MaxNewVisitsProp) + 1;
+                newNumPlayouts =
+                    reserveVisits(scratch.unclaimedVisits, std::min(newNumPlayouts, cap));
+                if (!newNumPlayouts)
+                    break;
+            }
+            else {
+                uint64_t completed = th.numNodes.load(std::memory_order_relaxed);
+                if (completed >= options.maxNodes)
+                    break;
+                newNumPlayouts =
+                    uint32_t(std::min<uint64_t>(newNumPlayouts, options.maxNodes - completed));
+            }
         }
 
         uint32_t newNumNodes =
             restricted ? searchNode<true, true>(*graph.root, path, 0, newNumPlayouts, &admitted)
                        : searchNode<true>(*graph.root, path, 0, newNumPlayouts);
         th.numNodes.fetch_add(newNumNodes, std::memory_order_relaxed);
+
+        // An in-flight evaluation may stop this batch early. The worker
+        // returning unused visits can claim them again even if all others left.
+        if (parallel && options.maxNodes && newNumNodes < newNumPlayouts)
+            scratch.unclaimedVisits.fetch_add(newNumPlayouts - newNumNodes,
+                                              std::memory_order_relaxed);
 
         if (th.isMainThread()) {
             th.engine.ctx.checkExit(std::max(newNumNodes, 64u));

@@ -103,6 +103,10 @@ In `[search]`, `default_searcher = "alphabeta"` selects the usual depth-based se
 
 The sample's `max_search_depth` caps alpha-beta depth. A GUI can impose tighter limits. Keep the supplied `[search.timectl]` settings unless you are testing a time-management change.
 
+### MCTS settings
+
+In `[search]`, `max_num_visits_per_playout` limits the number of visits a worker can request in one batch. The default is 100. The engine treats values below 1 as 1.
+
 ### Candidate range
 
 `[general] default_candidate_range` controls how broadly Rapfi generates candidate moves. The GUI may override it with `INFO CAUTION_FACTOR`.
