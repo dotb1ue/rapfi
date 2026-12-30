@@ -393,7 +393,8 @@ struct BoardPath
 template <bool Parallel, bool Root, bool Restricted>
 std::pair<Edge *, Node *> selectChild(Node                    &node,
                                       const AdmittedRootEdges *rootEdges,
-                                      BoardPath               &path)
+                                      BoardPath               &path,
+                                      EdgePool                &pool)
 {
     assert(!node.isLeaf());
 
@@ -423,51 +424,60 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
     float exploredPolicySum  = 0.0f;
 
     // Iterate through all expanded children to find the best selection value
-    const uint32_t numEdges = Restricted ? rootEdges->count : edges.numEdges();
-    auto           edgeAt   = [&](uint32_t i) -> Edge & {
-        if constexpr (Restricted)
-            return *rootEdges->edges[i];
-        else
-            return edges[i];
-    };
-    uint32_t edgeIndex;
-    for (edgeIndex = 0; edgeIndex < numEdges; edgeIndex++) {
-        Edge &childEdge = edgeAt(edgeIndex);
+    const uint32_t numEdges   = Restricted ? rootEdges->count : edges.numEdges();
+    EdgeBlock     *block      = &edges;
+    Edge          *unexplored = nullptr;
+    uint32_t       edgeIndex  = 0;
+    for (;;) {
+        const auto     slots = block->slots();
+        const uint32_t limit = Restricted ? numEdges : slots.end;
+        for (; edgeIndex < limit; ++edgeIndex) {
+            Edge &childEdge = Restricted ? *rootEdges->edges[edgeIndex] : slots[edgeIndex];
 
-        auto view = childEdge.read();
-        if (!view.child)
-            break;
+            auto  view      = childEdge.read();
+            Node *childNode = view.child;
+            // Only the first unlinked move competes with the explored prefix.
+            if (!childNode) {
+                unexplored = &childEdge;
+                break;
+            }
 
-        float childPolicy = view.policy;
-        exploredPolicySum += childPolicy;
-        uint32_t childVisits        = view.visits;
-        uint32_t childVirtualVisits = 0;
-        auto [childQ, childDraw]    = view.child->selectionMeans<Parallel>(childVirtualVisits);
-        float childUtility          = -childQ;
-        float    selectionValue     = puctSelectionValue(childUtility,
-                                                  childDraw,
-                                                  parentDraw,
-                                                  childPolicy,
-                                                  childVisits,
-                                                  childVirtualVisits,
-                                                  cpuctExploration);
-        if (selectionValue > bestSelectionValue) {
-            bestSelectionValue = selectionValue;
-            bestEdge           = &childEdge;
-            bestNode           = view.child;
+            float childPolicy = view.policy;
+            exploredPolicySum += childPolicy;
+
+            uint32_t childVisits        = view.visits;
+            uint32_t childVirtualVisits = 0;
+            auto [childQ, childDraw]    = childNode->selectionMeans<Parallel>(childVirtualVisits);
+            float childUtility          = -childQ;
+            float selectionValue        = puctSelectionValue(childUtility,
+                                                      childDraw,
+                                                      parentDraw,
+                                                      childPolicy,
+                                                      childVisits,
+                                                      childVirtualVisits,
+                                                      cpuctExploration);
+            if (selectionValue > bestSelectionValue) {
+                bestSelectionValue = selectionValue;
+                bestEdge           = &childEdge;
+                bestNode           = childNode;
+            }
         }
+
+        if (unexplored || edgeIndex == numEdges)
+            break;
+        auto *next = block->following();
+        if (!next)
+            break;
+        block = next;
     }
 
-    // Compute selection value of the first unexplored child (which will have the highest
-    // policy among the rest unexplored children)
+    // A new move has no visits or virtual losses. Allocate a slot only if it wins.
     if (edgeIndex < numEdges) {
-        float fpuUtility =
-            fpuValue<Root>(parentQ, edges.utility, exploredPolicySum, path.blends);
+        float fpuUtility = fpuValue<Root>(parentQ, edges.utility, exploredPolicySum, path.blends);
 
-        Edge    &childEdge          = edgeAt(edgeIndex);
-        float    childPolicy        = childEdge.getP();
-        uint32_t childVisits        = 0;  // Unexplored edge must has zero edge visit
-        uint32_t childVirtualVisits = 0;  // Unexplored edge must has zero virtual visit
+        float childPolicy = unexplored ? unexplored->getP() : edges.prior(edgeIndex).getP();
+        uint32_t childVisits        = 0;
+        uint32_t childVirtualVisits = 0;
         float    selectionValue     = puctSelectionValue(fpuUtility,
                                                   parentDraw,
                                                   parentDraw,
@@ -477,8 +487,11 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
                                                   cpuctExploration);
         if (selectionValue > bestSelectionValue) {
             bestSelectionValue = selectionValue;
-            bestEdge           = &childEdge;
-            bestNode           = nullptr;  // No child node
+            if (!unexplored) {
+                unexplored = &edges.extend(*block, pool)->slot(edgeIndex);
+            }
+            bestEdge = unexplored;
+            bestNode = nullptr;
         }
     }
 
@@ -637,8 +650,11 @@ uint32_t searchNode(Node                    &node,
         // only the first prior can win. Subsequent visits use PUCT.
         auto [childEdge, childNode] =
             !Parallel && !Root && leaf && !actualNewVisits
-                ? std::pair<Edge *, Node *> {&(*node.getEdges())[0], nullptr}
-                : selectChild<Parallel, Root, Restricted>(node, rootEdges, path);
+                ? std::pair<Edge *, Node *> {&node.getEdges()->slot(0), nullptr}
+                : selectChild<Parallel, Root, Restricted>(node,
+                                                          rootEdges,
+                                                          path,
+                                                          searcher.edgePool);
 
         // When no root edge is in the root move list, no playout can make
         // any progress, so stop the search gracefully and let the bestmove
@@ -797,22 +813,23 @@ const RankedChild *rankChildren(const EdgeArray &edges, ChildSelection &selectio
     selection.clear();
     unsigned   best = 0;
     ValueBound maxBound {-VALUE_INFINITE};
-    for (unsigned i = 0; i < edges.numEdges(); ++i) {
-        const Edge &edge  = edges[i];
-        const Node *child = edge.getChild();
-        if (!child)
-            continue;
+    for (const EdgeBlock *block = &edges; block; block = block->following()) {
+        for (unsigned i = block->begin(); i < block->end(); ++i) {
+            const auto view = block->slot(i).read();
+            if (!view.child)
+                continue;
 
-        // A child can be published before its first visit completes.
-        // Preserve the original floating-point visit discount.
-        float value = 2.0f * edge.getP();
-        if (uint32_t visits = edge.getVisits())
-            value += visits * float(visits - 1) / float(visits);
+            // A child can be published before its first visit completes.
+            // Preserve the original floating-point visit discount.
+            float value = 2.0f * view.policy;
+            if (view.visits)
+                value += view.visits * float(view.visits - 1) / float(view.visits);
 
-        if (selection.empty() || value > selection[best].value)
-            best = selection.size();
-        selection.push_back({i, value});
-        maxBound |= child->getBound();
+            if (selection.empty() || value > selection[best].value)
+                best = selection.size();
+            selection.push_back({i, value});
+            maxBound |= view.child->getBound();
+        }
     }
 
     if (selection.empty())
@@ -828,9 +845,9 @@ const RankedChild *rankChildren(const EdgeArray &edges, ChildSelection &selectio
 unsigned bestPolicyIndex(const EdgeArray &edges)
 {
     unsigned best    = 0;
-    float    highest = edges[0].getP();
+    float    highest = edges.prior(0).getP();
     for (unsigned i = 1; i < edges.numEdges(); ++i) {
-        const float policy = edges[i].getP();
+        const float policy = edges.prior(i).getP();
         if (policy > highest) {
             highest = policy;
             best    = i;
@@ -852,9 +869,9 @@ void extractPVOfChildNode(const Node       &node,
             break;
         const RankedChild *best  = rankChildren(*edges, selection);
         const unsigned     index = best ? best->index : bestPolicyIndex(*edges);
-        const Edge        &edge  = (*edges)[index];
-        pv.push_back(edge.getMove());
-        current = edge.getChild();
+        pv.push_back(edges->prior(index).move);
+        const Edge *edge = edges->find(index);
+        current          = edge ? edge->getChild() : nullptr;
     }
 }
 
@@ -904,15 +921,18 @@ size_t markReachable(Node *const *nodes, unsigned count)
     Node    *children[MarkBatchSize];
     unsigned pending = 0;
     for (unsigned i = 0; i < expanded; ++i)
-        for (unsigned j = 0; j < heads[i]->numEdges(); ++j)
-            if (Node *child = (*heads[i])[j].getChild()) {
-                prefetch(child);
-                children[pending++] = child;
-                if (pending == MarkBatchSize) {
-                    marked += markReachable<Parallel>(children, pending);
-                    pending = 0;
+        for (EdgeBlock *b = heads[i]; b; b = b->following()) {
+            const auto slots = b->slots();
+            for (unsigned j = slots.first; j < slots.end; ++j)
+                if (Node *child = slots[j].getChild()) {
+                    prefetch(child);
+                    children[pending++] = child;
+                    if (pending == MarkBatchSize) {
+                        marked += markReachable<Parallel>(children, pending);
+                        pending = 0;
+                    }
                 }
-            }
+        }
     if (pending)
         marked += markReachable<Parallel>(children, pending);
     return marked;
@@ -1180,6 +1200,8 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     graph.drawRatio        = eval.drawRatio;
     graph.drawBlackWinRate = eval.drawBlackWinRate;
 
+    edgePool.parallel = th.engine.size() > 1;
+
     // Get the current root position
     std::vector<Pos> rootPosition;
     for (int moveIndex = 0; moveIndex < th.board->ply(); moveIndex++) {
@@ -1204,6 +1226,14 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
         evaluateNode<true>(*graph.root, opts, *th.board, 0);
     if (graph.root->isLeaf())
         expandNode<true>(*graph.root, opts, *th.board);
+    // A former internal node can become a restricted root with holes in the
+    // visited prefix. Materialize all slots before workers cache their addresses.
+    EdgeArray *head = graph.root->getEdges();
+    EdgeBlock *last = head;
+    while (last->following())
+        last = last->following();
+    if (last->end() < head->numEdges())
+        head->extend(*last, edgePool, true);
 
     // Garbage collect old nodes (only when we go forward, and not with
     // singular root), or whenever the graph memory budget is exceeded.
@@ -1235,10 +1265,10 @@ void MCTSSearcher::recycleOldNodes(SearchThread &th)
 
     Node    *children[MAX_MOVES];
     unsigned count = 0;
-    const EdgeArray &edges = *graph.root->getEdges();
-    for (unsigned i = 0; i < edges.numEdges(); ++i)
-        if (Node *child = edges[i].getChild())
-            children[count++] = child;
+    for (EdgeBlock *b = graph.root->getEdges(); b; b = b->following())
+        for (unsigned i = b->begin(); i < b->end(); ++i)
+            if (Node *child = b->slot(i).getChild())
+                children[count++] = child;
 
     std::atomic<unsigned> next {0};
     std::atomic<size_t>   numReachableNodes {1};

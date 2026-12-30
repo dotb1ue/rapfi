@@ -34,11 +34,14 @@
 
 namespace Search::MCTS {
 
+struct EdgeArray;
+
 // Only the winner of a publication race charges its allocation to the graph.
 class EdgePool
 {
 public:
     std::atomic<size_t> heapBytes {0};
+    bool                parallel = false;
     size_t              memoryBytes() const { return heapBytes.load(std::memory_order_relaxed); }
     void                clear() { heapBytes.store(0, std::memory_order_relaxed); }
 };
@@ -69,14 +72,48 @@ struct alignas(uint32_t) ValueBound
 static_assert(std::atomic<ValueBound>::is_always_lock_free,
               "std::atomic<ValueBound> should be a lock free atomic variable");
 
-/// An expansion owns the statistics and all edges in policy order. Leaf
-/// evaluations live in Node until this allocation is ready to publish.
-struct alignas(Edge) EdgeArray
+// A continuation only needs its range. The head owns all statistics and priors.
+struct alignas(Edge) EdgeBlock
+{
+    unsigned first, extent;
+
+    unsigned begin() const { return first; }
+    unsigned end() const { return extent; }
+
+    // The atomic link precedes each block, including the head.
+    using Link = std::atomic<EdgeBlock *>;
+    Link      &link() const;
+    EdgeBlock *following() const { return link().load(std::memory_order_acquire); }
+
+    struct Slots
+    {
+        unsigned char *data;
+        unsigned       first, end;
+
+        void *storage(unsigned index) const
+        {
+            assert(first <= index && index < end);
+            return data + (index - first) * sizeof(Edge);
+        }
+        Edge &operator[](unsigned index) const
+        {
+            return *std::launder(static_cast<Edge *>(storage(index)));
+        }
+    };
+    Slots       slots();
+    size_t      heapBytes() const;
+    Edge       &init(unsigned index, Prior p) { return *new (slots().storage(index)) Edge(p); }
+    Edge       &slot(uint32_t index) { return slots()[index]; }
+    const Edge &slot(uint32_t index) const { return const_cast<EdgeBlock *>(this)->slot(index); }
+};
+
+/// A chain of non-moving blocks. The head also owns the immutable policy tail,
+/// following its Edge slots. Indices always refer to the original policy order.
+struct EdgeArray : EdgeBlock
 {
     unsigned                count;
     unsigned                numEdges() const { return count; }
-    float                   utility  = 0;
-    float                   drawRate = 0;
+    float                   utility = 0, drawRate = 0;
     std::atomic<float>      qSqr {0};
     std::atomic<float>      q {0}, d {0};
     std::atomic<uint32_t>   visits {0}, virtualVisits {0};
@@ -99,19 +136,56 @@ struct alignas(Edge) EdgeArray
         return (sample * weight + priorVar * priorWeight) / (weight + priorWeight - 1.0f);
     }
 
-    explicit EdgeArray(unsigned count) : count(count) {}
-    static size_t allocationSize(unsigned n) { return sizeof(EdgeArray) + n * sizeof(Edge); }
-    size_t        heapBytes() const { return allocationSize(count) + EdgeArrayAllocOverhead; }
-    void         *storage(unsigned index)
+    EdgeArray(unsigned count, unsigned limit) : EdgeBlock {0, limit}, count(count) {}
+
+    unsigned char *firstSlot() { return reinterpret_cast<unsigned char *>(this + 1); }
+    unsigned char *tailSlot(unsigned index)
     {
-        assert(index < count);
-        return reinterpret_cast<unsigned char *>(this + 1) + index * sizeof(Edge);
+        assert(index >= end() && index < numEdges());
+        return firstSlot() + end() * sizeof(Edge) + (index - end()) * sizeof(Prior);
     }
-    Edge &init(unsigned index, Prior p) { return *new (storage(index)) Edge(p); }
-    Edge &operator[](unsigned index) { return *std::launder(static_cast<Edge *>(storage(index))); }
-    const Edge &operator[](unsigned index) const { return (*const_cast<EdgeArray *>(this))[index]; }
-    size_t      destroy();
+
+    const Edge *find(uint32_t index) const
+    {
+        assert(index < numEdges());
+        const EdgeBlock *block = this;
+        while (index >= block->end()) {
+            block = block->following();
+            if (!block)
+                return nullptr;
+        }
+        return &block->slot(index);
+    }
+
+    const Edge &operator[](uint32_t index) const
+    {
+        const Edge *edge = find(index);
+        assert(edge);
+        return *edge;
+    }
+    Edge &operator[](uint32_t index) { return const_cast<Edge &>(std::as_const(*this)[index]); }
+
+    Prior      prior(uint32_t index) const;
+    EdgeBlock *extend(EdgeBlock &last, EdgePool &pool, bool all = false);
+    size_t     destroy();
 };
+
+inline EdgeBlock::Link &EdgeBlock::link() const
+{
+    auto *block = const_cast<EdgeBlock *>(this);
+    void *allocation =
+        begin() ? static_cast<void *>(block) : static_cast<void *>(static_cast<EdgeArray *>(block));
+    return *std::launder(
+        reinterpret_cast<Link *>(static_cast<unsigned char *>(allocation) - sizeof(Link)));
+}
+
+inline EdgeBlock::Slots EdgeBlock::slots()
+{
+    unsigned first = begin();
+    void    *data  = first ? static_cast<void *>(this + 1)
+                           : static_cast<void *>(static_cast<EdgeArray *>(this)->firstSlot());
+    return {static_cast<unsigned char *>(data), first, end()};
+}
 
 /// A node in the MCTS graph.
 /// It contains the edges, children, and statistics of this node.
@@ -229,7 +303,7 @@ public:
         edges.store(link | Mark, std::memory_order_relaxed);
         return true;
     }
-    // Consume a mark or release the storage of an unreachable node.
+    // Release unmarked expansions and return their heap usage.
     bool sweep(size_t &freed)
     {
         auto value = edges.load(std::memory_order_relaxed);

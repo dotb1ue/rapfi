@@ -26,20 +26,108 @@
 
 namespace Search::MCTS {
 
+namespace {
+
+    // Cumulative capacities. Clip each allocation to the actual number of moves.
+    constexpr unsigned SharedCapacities[] = {3, 5, 9, 16, 24, 40, 64, MAX_MOVES};
+
+    size_t continuationSize(unsigned first, unsigned end)
+    {
+        assert(first && first < end);
+        return sizeof(EdgeBlock) + (end - first) * sizeof(Edge);
+    }
+
+    size_t allocationSize(unsigned count, unsigned end)
+    {
+        return sizeof(EdgeArray) + end * sizeof(Edge) + (count - end) * sizeof(Prior);
+    }
+
+    constexpr size_t HeapOverhead = EdgeArrayAllocOverhead + sizeof(EdgeArray::Link);
+
+    EdgeArray *allocateBlock(unsigned count, unsigned end)
+    {
+        using Link = EdgeArray::Link;
+        static_assert(sizeof(Link) % alignof(EdgeArray) == 0);
+        const size_t size = allocationSize(count, end);
+        auto        *link = new (::operator new(sizeof(Link) + size)) Link(nullptr);
+        return new (link + 1) EdgeArray {count, end};
+    }
+
+    EdgeBlock *allocateContinuation(unsigned first, unsigned end)
+    {
+        using Link  = EdgeBlock::Link;
+        size_t size = sizeof(Link) + continuationSize(first, end);
+        auto  *link = new (::operator new(size)) Link(nullptr);
+        return new (link + 1) EdgeBlock {first, end};
+    }
+
+}  // namespace
+
+size_t EdgeBlock::heapBytes() const
+{
+    if (begin())
+        return continuationSize(begin(), end()) + HeapOverhead;
+    return allocationSize(static_cast<const EdgeArray *>(this)->numEdges(), end()) + HeapOverhead;
+}
+
+Prior EdgeArray::prior(uint32_t index) const
+{
+    assert(begin() == 0 && index < numEdges());
+    if (index < end())
+        return slot(index).getPrior();
+    auto *slot = const_cast<EdgeArray *>(this)->tailSlot(index);
+    return *std::launder(reinterpret_cast<const Prior *>(slot));
+}
+
 size_t EdgeArray::destroy()
 {
-    static_assert(std::is_trivially_destructible_v<Edge>
+    size_t freed = 0;
+    static_assert(std::is_trivially_destructible_v<Prior>
+                  && std::is_trivially_destructible_v<Edge>
                   && std::is_trivially_destructible_v<EdgeArray>);
-    const size_t bytes = heapBytes();
-    ::operator delete(this);
-    return bytes;
+    for (EdgeBlock *b = this; b;) {
+        auto *nextBlock = b->following();
+        freed += b->heapBytes();
+        ::operator delete(&b->link());
+        b = nextBlock;
+    }
+    return freed;
+}
+
+template <size_t N>
+static unsigned nextCapacity(unsigned end, unsigned limit, const unsigned (&capacities)[N])
+{
+    for (unsigned capacity : capacities)
+        if (capacity > end)
+            return std::min(limit, capacity);
+    return limit;
+}
+
+// Append without moving slots that another worker may still be updating.
+// A losing publisher uses the winning block, never its own private slots.
+EdgeBlock *EdgeArray::extend(EdgeBlock &last, EdgePool &pool, bool all)
+{
+    assert(begin() == 0 && last.end() < numEdges());
+    unsigned limit = all ? numEdges() : nextCapacity(last.end(), numEdges(), SharedCapacities);
+    auto    *block = allocateContinuation(last.end(), limit);
+    for (unsigned i = last.end(); i < limit; ++i)
+        block->init(i, prior(i));
+
+    EdgeBlock *winner = nullptr;
+    if (!last.link().compare_exchange_strong(winner, block, std::memory_order_acq_rel)) {
+        ::operator delete(&block->link());
+        return winner;
+    }
+    pool.heapBytes.fetch_add(block->heapBytes(), std::memory_order_relaxed);
+    return block;
 }
 
 Node::Node(HashKey hash) : hash(hash), edges(uint64_t(Empty) << 32) {}
 
 Node::~Node()
 {
-    if (auto *head = getEdges())
+    auto state = edges.load(std::memory_order_relaxed);
+    if (auto *head = headOf(state))
         head->destroy();
 }
 
@@ -99,23 +187,25 @@ void Node::setNonTerminal(float utility, float drawRate)
     std::memcpy(&high, &drawRate, sizeof(high));
     if (high == 0x80000000u)
         high = NegZero;
-    edges.store((uint64_t(high) << 32) | low, std::memory_order_release);
+    auto mark = edges.load(std::memory_order_relaxed) & Mark;
+    edges.store(mark | (uint64_t(high) << 32) | low, std::memory_order_release);
 }
 
 bool Node::createEdges(MovePicker &movePicker, EdgePool &pool, bool root)
 {
-    Prior    candidates[MAX_MOVES];
-    unsigned count = 0;
-    while (Pos move = movePicker()) {
-        assert(movePicker.hasNormalizedPolicy());
-        candidates[count++] = Prior(move, movePicker.curMoveNormalizePolicy());
-    }
+    const auto [moves, finish] = movePicker.takeNormalizedMoves();
+    const unsigned count       = finish - moves;
     if (!count)
         return true;
 
-    auto *head = new (::operator new(EdgeArray::allocationSize(count))) EdgeArray(count);
-    for (unsigned i = 0; i < count; ++i)
-        head->init(i, candidates[i]);
+    // The root exposes every slot. Internal nodes keep only immutable priors
+    // after the initial block until those moves are selected.
+    unsigned end  = root ? count : std::min(count, pool.parallel ? SharedCapacities[0] : 1u);
+    auto    *head = allocateBlock(count, end);
+    for (unsigned i = 0; i < end; ++i)
+        head->init(i, Prior(moves[i].pos, moves[i].policy));
+    for (unsigned i = end; i < count; ++i)
+        new (head->tailSlot(i)) Prior(moves[i].pos, moves[i].policy);
 
     // Until publication the means are immutable. A racing publisher may
     // see newer stats, but then its CAS loses and the copy is discarded.
@@ -166,32 +256,44 @@ void Node::updateStats(uint32_t completed)
     float      qSqrSum  = qSum * qSum;
     float      dSum     = edgeArray->drawRate;
     ValueBound maxBound = ValueBound {-VALUE_INFINITE};
-    for (uint32_t i = 0; i < edgeArray->numEdges(); ++i) {
-        const Edge &edge   = (*edgeArray)[i];
-        auto        view   = edge.read();
-        uint32_t    childN = view.visits;
+    for (EdgeBlock *block = edgeArray; block;) {
+        const auto slots = block->slots();
+        for (uint32_t i = slots.first; i < slots.end; ++i) {
+            const Edge &edge   = slots[i];
+            auto        view   = edge.read();
+            uint32_t    childN = view.visits;
 
-        // No need to read from child node if it has zero edge visits
-        if (childN == 0) {
-            // All unvisited children all have uninitialized bound (-inf, inf)
+            // No need to read from child node if it has zero edge visits
+            if (childN == 0) {
+                // All unvisited children all have uninitialized bound (-inf, inf)
+                maxBound |= ValueBound {};
+                goto finish;
+            }
+
+            Node *childNode = view.child;
+            assert(childNode);  // child node should be guaranteed to be non-null
+
+            auto        childState = childNode->edges.load(std::memory_order_acquire);
+            const auto *child      = headOf(childState);
+            auto [childQ, childD]  = meansOf(childState);
+            float childQSqr = child ? child->qSqr.load(std::memory_order_relaxed) : childQ * childQ;
+            nSum += childN;
+            qSum += childN * (-childQ);  // Flip side for child's utility
+            qSqrSum += childN * childQSqr;
+            dSum += childN * childD;
+            maxBound |= boundOf(childState);
+        }
+
+        // A missing block is also an unvisited child with unconstrained bounds.
+        if (slots.end == edgeArray->numEdges())
+            break;
+        block = block->following();
+        if (!block) {
             maxBound |= ValueBound {};
             break;
         }
-
-        Node *childNode = view.child;
-        assert(childNode);  // child node should be guaranteed to be non-null
-
-        auto        childState = childNode->edges.load(std::memory_order_acquire);
-        const auto *child      = headOf(childState);
-        auto [childQ, childD]  = meansOf(childState);
-        float childQSqr = child ? child->qSqr.load(std::memory_order_relaxed) : childQ * childQ;
-        nSum += childN;
-        qSum += childN * (-childQ);  // Flip side for child's utility
-        qSqrSum += childN * childQSqr;
-        dSum += childN * childD;
-        maxBound |= boundOf(childState);
     }
-
+finish:
     float norm = 1.0f / nSum;
     edgeArray->q.store(qSum * norm, std::memory_order_relaxed);
     edgeArray->qSqr.store(qSqrSum * norm, std::memory_order_relaxed);
