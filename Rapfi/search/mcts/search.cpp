@@ -355,6 +355,7 @@ struct BoardPath
     int             rootPly;
     Pos             moves[MAX_MOVES];
     FpuBlends       blends;
+    EdgePool::Batch batch;
     bool            checkBudget = false;
 
     // Only the stock Mix9svq implementation is known to ignore the running
@@ -481,7 +482,7 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
                     edges.needsReplay(edgeIndex) ? &path.materialize(ply) : nullptr;
                 if constexpr (Parallel)
                     unexplored =
-                        &edges.extend(*block, pool, replay)->slot(edgeIndex);
+                        &edges.extend(*block, pool, replay, false, &path.batch)->slot(edgeIndex);
                 else
                     unexplored = &node.growExclusive(edgeIndex, pool, replay);
             }
@@ -496,7 +497,10 @@ std::pair<Edge *, Node *> selectChild(Node                    &node,
 
 /// Publish the policy and return true if there is no legal move.
 template <bool Root = false>
-bool expandNode(Node &node, const SearchOptions &options, const Board &board)
+bool expandNode(Node                &node,
+                const SearchOptions &options,
+                const Board         &board,
+                EdgePool::Batch     *batch = nullptr)
 {
     MCTSSearcher &searcher = static_cast<MCTSSearcher &>(*board.thisThread()->engine.searcher());
 
@@ -522,7 +526,7 @@ bool expandNode(Node &node, const SearchOptions &options, const Board &board)
                           PolicyTemperature,
                       });
 
-        bool noValidMove = node.createEdges(mp, searcher.edgePool, Root, board);
+        bool noValidMove = node.createEdges(mp, searcher.edgePool, Root, board, batch);
         if (noValidMove) {
             Value terminalValue = board.p4Count(~board.sideToMove(), A_FIVE)
                                       ? mated_in(board.ply() + 2)
@@ -623,7 +627,7 @@ uint32_t searchNode(Node                    &node,
     if (leaf) {
         Board &board = path.materialize(ply);
         assert(node.getHash() == board.zobristKey());
-        bool noValidMove = expandNode<Root>(node, options, board);
+        bool noValidMove = expandNode<Root>(node, options, board, Parallel ? &path.batch : nullptr);
 
         // Expansion marks a leaf without legal moves as terminal.
         if (noValidMove) {
@@ -1102,7 +1106,7 @@ void MCTSSearcher::search(SearchThread &th)
     const bool        restricted = admitted.count < edges.numEdges();
 
     // Main search loop
-    BoardPath path {board, options.rule, board.ply(), {}, {}};
+    BoardPath path {board, options.rule, board.ply(), {}, {}, EdgePool::Batch(edgePool)};
     // An empty batch would spin forever without a time limit, or end a
     // parallel search before a single worker has reserved a visit.
     const uint32_t batchSize   = std::max(1, SearchCfg.maxNumVisitsPerPlayout);
@@ -1115,6 +1119,9 @@ void MCTSSearcher::search(SearchThread &th)
             if (used >= graphMemoryLimit)
                 break;
             path.checkBudget = graphMemoryLimit - used <= checkWindow;
+            // Consume existing reserves near the limit without claiming more.
+            if (parallel && path.checkBudget)
+                path.batch.stopRefilling();
         }
 
         uint32_t newNumPlayouts = batchSize;

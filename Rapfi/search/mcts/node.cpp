@@ -94,14 +94,15 @@ namespace {
                              uint8_t          cached = 0,
                              EdgePool        *pool   = nullptr,
                              bool             shared = false,
-                             bool             small = true)
+                             bool             small  = true,
+                             EdgePool::Batch *batch  = nullptr)
     {
         uint8_t slot = 0;
         using Link   = EdgeArray::Link;
         void *mem    = nullptr;
         if (pool && (shared || (end < 32 && EdgeArray::windowCode(cached) < 16))) {
             size_t bytes = pooledSize(count, end, wide, cached, shared, small);
-            mem          = pool->allocate(bytes, slot, shared);
+            mem          = pool->allocate(bytes, slot, shared, batch);
             if (mem && shared && count != end)
                 mem = new (mem) Link() + 1;
         }
@@ -117,13 +118,14 @@ namespace {
     EdgeBlock *allocateContinuation(EdgePool        &pool,
                                     unsigned         first,
                                     unsigned         end,
-                                    bool             wide)
+                                    bool             wide,
+                                    EdgePool::Batch *batch = nullptr)
     {
         using Link   = EdgeBlock::Link;
         size_t  size = sizeof(Link) + continuationSize(first, end);
         uint8_t slot = 0;
         void   *mem =
-            pool.allocate(sizeof(Link) + continuationSize(first, end, true), slot, true);
+            pool.allocate(sizeof(Link) + continuationSize(first, end, true), slot, true, batch);
         auto *link  = new (mem ? mem : ::operator new(size)) Link();
         auto *block = new (link + 1) EdgeBlock {first, end, wide, slot, EdgeBlock::MaskFlag, {0}};
         block->nextPolicy = 0;
@@ -315,12 +317,32 @@ struct alignas(EdgeArray) EdgePool::Page
     }
 };
 
-void *EdgePool::allocate(size_t size, uint8_t &slot, bool shared)
+EdgePool::Batch::~Batch()
+{
+    std::unique_lock lock(pool.mutex, std::defer_lock);
+    for (auto &slot : slots) {
+        if (!slot.bits)
+            continue;
+        if (!lock.owns_lock())
+            lock.lock();
+        slot.page->giveBack(slot.bits);
+    }
+}
+
+void *EdgePool::allocate(size_t size, uint8_t &slot, bool shared, Batch *batch)
 {
     static_assert(Alignment % alignof(EdgeArray) == 0);
     if (!enabled || size > MaxBytes)
         return nullptr;
     const size_t stride  = Page::stride(size);
+    auto        *reserve = shared && batch ? batch->forSize(stride) : nullptr;
+    assert(!batch || &batch->pool == this);
+    if (reserve && reserve->bits) {
+        unsigned i = lsb(reserve->bits);
+        reserve->bits &= reserve->bits - 1;
+        slot = (i + 1) | EdgeArray::SharedSlot;
+        return reinterpret_cast<unsigned char *>(reserve->page + 1) + i * stride;
+    }
     std::unique_lock lock(mutex, std::defer_lock);
     if (parallel)
         lock.lock();
@@ -337,6 +359,17 @@ void *EdgePool::allocate(size_t size, uint8_t &slot, bool shared)
     unsigned i    = lsb(~used);
     assert(i < page->slots);
     used |= 1u << i;
+    if (reserve && batch->allowRefill && page->slots == Page::Slots) {
+        // Reserve at most seven further slots in this already charged page.
+        uint32_t           available = page->full() & ~used;
+        auto               rest      = available;
+        constexpr unsigned BatchSize = 8;
+        for (unsigned j = 1; j < BatchSize; ++j)
+            rest &= rest - 1;
+        reserve->page = page;
+        reserve->bits = available ^ rest;
+        used |= reserve->bits;
+    }
     page->used.store(used, std::memory_order_relaxed);
     if (used == page->full())
         bin.available = page->available;
@@ -741,7 +774,8 @@ static unsigned nextCapacity(unsigned end, unsigned limit, const unsigned (&capa
 EdgeBlock *EdgeArray::extend(EdgeBlock       &last,
                              EdgePool        &pool,
                              const Board     *replay,
-                             bool             all)
+                             bool             all,
+                             EdgePool::Batch *batch)
 {
     assert(begin() == 0 && last.end() < numEdges());
     unsigned limit = all ? numEdges()
@@ -750,7 +784,7 @@ EdgeBlock *EdgeArray::extend(EdgeBlock       &last,
                                         SharedCapacities);
     // Even a promoted private head can start between capacity steps.
     limit       = std::max(limit, tailBegin());
-    auto *block = allocateContinuation(pool, last.end(), limit, wide);
+    auto *block = allocateContinuation(pool, last.end(), limit, wide, batch);
     if (replay) {
         ScoredMove moves[MAX_MOVES];
         replayTail(*replay, *this, moves, std::min<unsigned>(numEdges(), limit + 1));
@@ -901,7 +935,8 @@ void Node::setNonTerminal(float utility, float drawRate)
 bool Node::createEdges(MovePicker      &movePicker,
                        EdgePool        &pool,
                        bool             root,
-                       const Board     &board)
+                       const Board     &board,
+                       EdgePool::Batch *batch)
 {
     const bool     parallel = pool.parallel;
     const bool     wide     = board.size() > 15;
@@ -923,7 +958,7 @@ bool Node::createEdges(MovePicker      &movePicker,
 
     unsigned end = root ? count : std::min(count, parallel ? SharedCapacities[0] : Capacities[0]);
     auto *head =
-        allocateBlock(count, end, wide, cached, root ? nullptr : &pool, parallel);
+        allocateBlock(count, end, wide, cached, root ? nullptr : &pool, parallel, true, batch);
     for (unsigned i = 0; i < end; ++i)
         head->init(i, candidates[i]);
     if (end < count)

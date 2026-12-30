@@ -66,9 +66,40 @@ public:
         return reserved.load(std::memory_order_relaxed) + heapBytes.load(std::memory_order_relaxed);
     }
 
+    // Reserve small shared heads and continuations by size class. The
+    // bitmap of each charged page includes the worker's unused slots.
+    class Batch
+    {
+        friend class EdgePool;
+        static constexpr unsigned MinStride = 32, MaxStride = 80;
+        struct Reserve
+        {
+            Page    *page = nullptr;
+            uint32_t bits = 0;
+        };
+
+        EdgePool &pool;
+        Reserve   slots[(MaxStride - MinStride) / Alignment + 1];
+        bool      allowRefill = true;
+
+        Reserve *forSize(size_t stride)
+        {
+            return stride >= MinStride && stride <= MaxStride
+                       ? &slots[(stride - MinStride) / Alignment]
+                       : nullptr;
+        }
+
+    public:
+        explicit Batch(EdgePool &pool) : pool(pool) {}
+        ~Batch();
+        void stopRefilling() { allowRefill = false; }
+        Batch(const Batch &)            = delete;
+        Batch &operator=(const Batch &) = delete;
+    };
+
     void          clear();
     void          compact(NodeTable &table, bool redirect = false);
-    void         *allocate(size_t size, uint8_t &slot, bool shared);
+    void         *allocate(size_t size, uint8_t &slot, bool shared, Batch *batch);
     void          promote(NodeTable &table);
     void          discard(EdgeBlock &block);
     static size_t release(EdgeBlock &block, bool exclusive);
@@ -411,7 +442,8 @@ struct EdgeArray : EdgeBlock
     EdgeBlock *extend(EdgeBlock       &last,
                       EdgePool        &pool,
                       const Board     *replay,
-                      bool             all = false);
+                      bool             all   = false,
+                      EdgePool::Batch *batch = nullptr);
     size_t     footprint() const;
     size_t     destroy(bool exclusive = false);
 };
@@ -486,7 +518,8 @@ public:
     bool createEdges(MovePicker      &movePicker,
                      EdgePool        &pool,
                      bool             root,
-                     const Board     &board);
+                     const Board     &board,
+                     EdgePool::Batch *batch = nullptr);
 
     /// Between searches only. Collapse a lightly searched, unproven subtree
     /// to a single evaluated leaf. Incoming edge counts remain historical.
