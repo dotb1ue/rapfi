@@ -20,6 +20,7 @@
 #include "../../eval/eval.h"
 #include "../../eval/evalconfig.h"
 #include "../../eval/evaluator.h"
+#include "../../eval/mix9svqnnue.h"
 #include "../../game/wincheck.h"
 #include "../hashtable.h"
 #include "../opening.h"
@@ -29,9 +30,11 @@
 #include "searcher.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <typeinfo>
 
 using namespace Search;
 using namespace Search::MCTS;
@@ -258,6 +261,15 @@ inline float cpuctExplorationFactor(uint32_t parentVisits)
     return cpuct * std::sqrt(parentVisits + 1e-2f);
 }
 
+// The base term depends only on visits. Keep the same floating-point
+// operations as the fallback and apply the live variance correction below.
+const auto explorationFactors = [] {
+    std::array<float, 1024> factors;
+    for (uint32_t i = 0; i < factors.size(); ++i)
+        factors[i] = cpuctExplorationFactor(i);
+    return factors;
+}();
+
 // Revisiting the same expanded prefix repeats the power with the same policy sum.
 // Each worker keeps its own table and checks the full input before reusing a result.
 struct FpuBlends
@@ -355,20 +367,49 @@ struct AdmittedRootEdges
     }
 };
 
-/// select: select the best child node according to the selection value
-/// @param node The node to select child from, must be already expanded
-/// @return A pair of (the best child edge pointer, the child node pointer)
-///   The child node pointer is nullptr if the edge is unexplored (has zero visit).
-///   At root, the edge pointer is nullptr if no edge is in the root move list.
-template <bool Root, bool Restricted>
-std::pair<Edge *, Node *>
-selectChild(Node &node, const AdmittedRootEdges *rootEdges, FpuBlends &blends)
+// The graph can reach one node through different move orders. Reuse only the
+// ordered prefix of the selected history that is already on the worker board.
+struct BoardPath
+{
+    Board    &board;
+    Rule      rule;
+    int       rootPly;
+    Pos       moves[MAX_MOVES];
+    FpuBlends blends;
+
+    // Only the stock Mix9svq implementation is known to ignore the running
+    // classical value. Other evaluators, including subclasses, get full updates.
+    const bool skipClassical = canSkipClassical(board.evaluator());
+
+    static bool canSkipClassical(const Evaluation::Evaluator *ev)
+    {
+        return ev && typeid(*ev) == typeid(Evaluation::mix9svq::Evaluator);
+    }
+
+    Board &materialize(int ply)
+    {
+        if (skipClassical)
+            board.setMoveSuffix<Board::MoveType::NO_CLASSICAL>(rule, rootPly, moves, ply);
+        else
+            board.setMoveSuffix(rule, rootPly, moves, ply);
+        return board;
+    }
+};
+
+/// Choose an edge from an expanded node. Its child is null until linked.
+/// A restricted root can also return a null edge if no move is admitted.
+template <bool Parallel, bool Root, bool Restricted>
+std::pair<Edge *, Node *> selectChild(Node                    &node,
+                                      const AdmittedRootEdges *rootEdges,
+                                      BoardPath               &path)
 {
     assert(!node.isLeaf());
 
     uint32_t parentVisits     = node.getVisits();
     float    parentDraw       = node.getD();
-    float    cpuctExploration = cpuctExplorationFactor(parentVisits);
+    float    cpuctExploration = parentVisits < explorationFactors.size()
+                                    ? explorationFactors[parentVisits]
+                                    : cpuctExplorationFactor(parentVisits);
 
     // Apply dynamic cpuct scaling based on parent utility variance if needed
     if (CpuctUtilityStdevScale > 0) {
@@ -409,7 +450,7 @@ selectChild(Node &node, const AdmittedRootEdges *rootEdges, FpuBlends &blends)
 
         // Compute selection value and update the best selection value
         uint32_t childVisits        = childEdge.getVisits();
-        uint32_t childVirtualVisits = childNode->getVirtualVisits();
+        uint32_t childVirtualVisits = Parallel ? childNode->getVirtualVisits() : 0;
         float    childUtility       = -childNode->getQ();
         float    childDraw          = childNode->getD();
         float    selectionValue     = puctSelectionValue(childUtility,
@@ -430,7 +471,7 @@ selectChild(Node &node, const AdmittedRootEdges *rootEdges, FpuBlends &blends)
     // policy among the rest unexplored children)
     if (edgeIndex < numEdges) {
         float fpuUtility =
-            fpuValue<Root>(node.getQ(), node.getEvalUtility(), exploredPolicySum, blends);
+            fpuValue<Root>(node.getQ(), node.getEvalUtility(), exploredPolicySum, path.blends);
 
         Edge    &childEdge          = edgeAt(edgeIndex);
         float    childPolicy        = childEdge.getP();
@@ -450,17 +491,13 @@ selectChild(Node &node, const AdmittedRootEdges *rootEdges, FpuBlends &blends)
         }
     }
 
-    // At root, every edge may be excluded from the root move list (e.g. when
-    // all generated moves are blocked), in which case no edge is selectable
-    // and a null edge is returned. For non-root nodes the edge is non-null.
     assert(Root || bestEdge);
     return {bestEdge, bestNode};
 }
 
-/// expand: generate edges and evaluate the policy of this node
-/// @return Whether this node has no valid move, which means this node is a terminal node.
+/// Publish the policy and return true if there is no legal move.
 template <bool Root = false>
-bool expandNode(Node &node, const SearchOptions &options, const Board &board, int ply)
+bool expandNode(Node &node, const SearchOptions &options, const Board &board)
 {
     MCTSSearcher &searcher = static_cast<MCTSSearcher &>(*board.thisThread()->engine.searcher());
 
@@ -550,33 +587,14 @@ void evaluateNode(Node &node, const SearchOptions &options, Board &board, int pl
 
     // If ExpandWhenFirstEvaluate mode is enabled, we expand the node immediately
     if (SearchCfg.expandWhenFirstEvaluate)
-        expandNode<Root>(node, options, board, ply);
+        expandNode<Root>(node, options, board);
 }
 
-// The graph can reach one node through different move orders. Reuse only the
-// ordered prefix of the selected history that is already on the worker board.
-struct BoardPath
-{
-    Board    &board;
-    Rule      rule;
-    int       rootPly;
-    Pos       moves[MAX_MOVES];
-    FpuBlends blends;
-
-    Board &materialize(int ply)
-    {
-        board.setMoveSuffix(rule, rootPly, moves, ply);
-        return board;
-    }
-};
-
-/// select and backpropagate: select the best child node and backpropagate the statistics
-/// @param node The node to search, must been already allocated.
-/// @param path The selected moves and the board at the last position consumed.
-/// @param ply The current search ply. Root node is zero.
-/// @param visits The number of new visits for this playout.
-/// @return The number of actual new visits added to this node.
-template <bool Root = false, bool Restricted = false>
+/// Complete up to newVisits playouts and back up their statistics.
+/// The selected moves in path can be ahead of its materialized board.
+/// Only a restricted root supplies rootEdges. The return value excludes
+/// visits interrupted by another worker evaluating the same leaf.
+template <bool Parallel, bool Root = false, bool Restricted = false>
 uint32_t searchNode(Node                    &node,
                     BoardPath               &path,
                     int                      ply,
@@ -587,7 +605,7 @@ uint32_t searchNode(Node                    &node,
     SearchOptions &options    = thisThread->options();
     MCTSSearcher  &searcher   = static_cast<MCTSSearcher &>(*thisThread->engine.searcher());
 
-    // Discard visits in this node if it is unevaluated
+    // A linked node can still be waiting for its first evaluation.
     uint32_t parentVisits = node.getVisits();
     if (parentVisits == 0)
         return 0;
@@ -595,25 +613,23 @@ uint32_t searchNode(Node                    &node,
     if (Root)
         thisThread->selDepth = 0;
 
-    // Cap new visits so that we dont do too much at one time
+    // Cap each batch relative to the visits already completed at this node.
     newVisits = std::min(newVisits, uint32_t(parentVisits * MaxNewVisitsProp) + 1);
 
-    // Return directly if this node is a terminal node and not at root
     if (!Root && node.isTerminal()) {
-        node.incrementVisits(newVisits);
+        node.incrementVisits<Parallel>(newVisits);
         return newVisits;
     }
 
-    // Make sure the parent node is expanded before we select a child
-    if (node.isLeaf()) {
+    const bool leaf = node.isLeaf();
+    if (leaf) {
         Board &board = path.materialize(ply);
         assert(node.getHash() == board.zobristKey());
-        bool noValidMove = expandNode<Root>(node, options, board, ply);
+        bool noValidMove = expandNode<Root>(node, options, board);
 
-        // If we found that there is no valid move, we mark this node as terminal
-        // node the finish this visit.
+        // Expansion marks a leaf without legal moves as terminal.
         if (noValidMove) {
-            node.incrementVisits(newVisits);
+            node.incrementVisits<Parallel>(newVisits);
             return newVisits;
         }
     }
@@ -621,8 +637,12 @@ uint32_t searchNode(Node                    &node,
     bool     stopThisPlayout = false;
     uint32_t actualNewVisits = 0;
     while (!stopThisPlayout && newVisits > 0) {
-        // Select the best edge to explore
-        auto [childEdge, childNode] = selectChild<Root, Restricted>(node, rootEdges, path.blends);
+        // A newly expanded private node has no linked children, so
+        // only the first prior can win. Subsequent visits use PUCT.
+        auto [childEdge, childNode] =
+            !Parallel && !Root && leaf && !actualNewVisits
+                ? std::pair<Edge *, Node *> {&(*node.getEdges())[0], nullptr}
+                : selectChild<Parallel, Root, Restricted>(node, rootEdges, path);
 
         // When no root edge is in the root move list, no playout can make
         // any progress, so stop the search gracefully and let the bestmove
@@ -643,60 +663,47 @@ uint32_t searchNode(Node                    &node,
         bool allocatedNode = false;
         if (!childNode) {
             HashKey hash = path.materialize(ply + 1).zobristKey();
+            // Most lookups create a leaf. Overlap the first VCF bucket
+            // load with the graph lookup and the immediate win check.
+            TT.prefetch(hash);
             std::tie(childNode, allocatedNode) = allocateOrFindNode(searcher, hash);
 
             // Remember this child node in the edge
             childEdge->setChild(childNode);
         }
 
-        // Evaluate the new child node if we are the one who really allocated the node
+        // Only a parent reads its child's virtual losses, so the root never
+        // needs one. A transposition with enough samples needs no descent.
+        constexpr bool VirtualLoss = Parallel && !Root;
+        uint32_t       reserved    = 0;
+        uint32_t       completed   = 1;
         if (allocatedNode) {
-            // Mark that we are now starting to visit this node
-            node.beginVisit(1);
+            reserved = 1;
+            node.beginVisit<VirtualLoss>(reserved);
             evaluateNode(*childNode, options, path.board, ply + 1);
-
-            // Increment child edge visit count
-            childEdge->addVisits(1);
-            node.updateStats();
-            node.finishVisit(1, 1);
-            actualNewVisits++;
-            newVisits--;
         }
         else {
-            // When transposition happens, we stop the playout if the child node has been
-            // visited more times than the parent node. Only continue the playout if the
-            // child node has been visited less times than the edge visits, or the absolute
-            // child node visits is less than the given threshold.
-            uint32_t childEdgeVisits = childEdge->getVisits();
-            uint32_t childNodeVisits = childNode->getVisits();
-            if (childEdgeVisits >= childNodeVisits
-                || childNodeVisits < MinTranspositionSkipVisits) {
-                node.beginVisit(newVisits);
-                uint32_t actualChildNewVisits = searchNode(*childNode, path, ply + 1, newVisits);
-                assert(actualChildNewVisits <= newVisits);
-
-                if (actualChildNewVisits > 0) {
-                    childEdge->addVisits(actualChildNewVisits);
-                    node.updateStats();
-                    actualNewVisits += actualChildNewVisits;
-                }
-                // Discard this playout if we can not make new visits to the best child,
-                // since some other thread is evaluating it
-                else
-                    stopThisPlayout = true;
-
-                node.finishVisit(newVisits, actualChildNewVisits);
-                newVisits -= actualChildNewVisits;
-            }
-            else {
-                // Increment edge visits without search the node
-                childEdge->addVisits(1);
-                node.updateStats();
-                node.incrementVisits(1);
-                actualNewVisits++;
-                newVisits--;
+            const uint32_t edgeVisits  = childEdge->getVisits();
+            const uint32_t childVisits = childNode->getVisits();
+            if (edgeVisits >= childVisits || childVisits < MinTranspositionSkipVisits) {
+                reserved = newVisits;
+                node.beginVisit<VirtualLoss>(reserved);
+                completed = searchNode<Parallel>(*childNode, path, ply + 1, reserved);
+                assert(completed <= reserved);
             }
         }
+
+        if (completed) {
+            childEdge->template addVisits<Parallel>(completed);
+            node.updateStats();
+            node.incrementVisits<Parallel>(completed);
+            actualNewVisits += completed;
+            newVisits -= completed;
+        }
+        else
+            stopThisPlayout = true;  // Another worker is evaluating this leaf.
+        if (reserved)
+            node.finishVisit<VirtualLoss>(reserved);
 
         // Record root move's seldepth
         if constexpr (Root) {
@@ -1091,9 +1098,16 @@ void MCTSSearcher::search(SearchThread &th)
             }
         }
 
-        uint32_t newNumNodes =
-            restricted ? searchNode<true, true>(*graph.root, path, 0, newNumPlayouts, &admitted)
-                       : searchNode<true>(*graph.root, path, 0, newNumPlayouts);
+        auto playout = [&](auto mode) {
+            constexpr bool Parallel = decltype(mode)::value;
+            return restricted ? searchNode<Parallel, true, true>(*graph.root,
+                                                                 path,
+                                                                 0,
+                                                                 newNumPlayouts,
+                                                                 &admitted)
+                              : searchNode<Parallel, true>(*graph.root, path, 0, newNumPlayouts);
+        };
+        uint32_t newNumNodes = parallel ? playout(std::true_type {}) : playout(std::false_type {});
         th.numNodes.fetch_add(newNumNodes, std::memory_order_relaxed);
 
         // An in-flight evaluation may stop this batch early. The worker
@@ -1193,7 +1207,7 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
     if (graph.root->getVisits() == 0)
         evaluateNode<true>(*graph.root, opts, *th.board, 0);
     if (graph.root->isLeaf())
-        expandNode<true>(*graph.root, opts, *th.board, 0);
+        expandNode<true>(*graph.root, opts, *th.board);
     assert(graph.root->getEdges()->numEdges > 0);
 
     // Garbage collect old nodes (only when we go forward, and not with

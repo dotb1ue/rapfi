@@ -68,12 +68,13 @@ public:
     /// Get the number of edge visits of this edge.
     uint32_t getVisits() const { return edgeVisits.load(std::memory_order_acquire); }
 
-    /// Increment the number of edge visits by delta atomically.
-    /// @param delta The number of edge visits to change.
-    /// @return The number of edge visits after change.
-    uint32_t addVisits(uint32_t delta)
+    template <bool Parallel>
+    void addVisits(uint32_t delta)
     {
-        return edgeVisits.fetch_add(delta, std::memory_order_acq_rel);
+        if constexpr (Parallel)
+            edgeVisits.fetch_add(delta, std::memory_order_acq_rel);
+        else
+            edgeVisits.store(getVisits() + delta, std::memory_order_relaxed);
     }
 
     /// Get the child node of this edge.
@@ -237,28 +238,33 @@ public:
     /// Returns if this node is terminal.
     bool isTerminal() const { return terminalValue.load(std::memory_order_relaxed) != VALUE_NONE; }
 
-    /// Update the average utility and the average draw rate from childrens.
-    /// @param board The corresponding board of this node.
-    /// @param nodeTable The node table for finding children nodes.
+    /// Recompute the value statistics from the visited children.
     void updateStats();
 
-    /// Begin the visit of this node.
-    void beginVisit(uint32_t newVisits)
+    // A worker cannot revisit a position on its own path. Virtual losses
+    // only influence concurrent playouts.
+    template <bool Parallel>
+    void beginVisit(uint32_t count)
     {
-        nVirtual.fetch_add(newVisits, std::memory_order_acq_rel);
+        if constexpr (Parallel)
+            nVirtual.fetch_add(count, std::memory_order_acq_rel);
     }
 
-    /// Finish the visit of this node by incrementing the total visits of this node.
-    void finishVisit(uint32_t newVisits, uint32_t actualNewVisits)
+    template <bool Parallel>
+    void finishVisit(uint32_t count)
     {
-        if (actualNewVisits)
-            n.fetch_add(actualNewVisits, std::memory_order_acq_rel);
-        nVirtual.fetch_add(-newVisits, std::memory_order_release);
+        if constexpr (Parallel)
+            nVirtual.fetch_sub(count, std::memory_order_release);
     }
 
-    /// Directly increment the total visits of this node by delta.
-    /// Usually used for visiting a terminal node.
-    void incrementVisits(uint32_t delta) { n.fetch_add(delta, std::memory_order_acq_rel); }
+    template <bool Parallel>
+    void incrementVisits(uint32_t delta)
+    {
+        if constexpr (Parallel)
+            n.fetch_add(delta, std::memory_order_acq_rel);
+        else
+            n.store(getVisits() + delta, std::memory_order_relaxed);
+    }
 
 private:
     /// The graph hash of this node.
