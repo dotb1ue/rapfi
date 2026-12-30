@@ -30,22 +30,35 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 using namespace Search;
 using namespace Search::MCTS;
 
 namespace SimpleVCF {
 
-struct SearchStack
+// The shared TT also writes generation bits on a hit. Serialize access
+// to the same physical bucket for MCTS workers, never across recursion.
+struct alignas(64) BucketLock
 {
-    Pattern4 moveP4[2];
+    std::mutex mutex;
+};
+
+static BucketLock bucketLocks[64];
+
+// Each attack is followed by exactly one reply before another attack.
+// Only the attacker's two previous patterns affect QVCF move generation.
+struct AttackHistory
+{
+    Pattern4 last;
+    Pattern4 previous;
 };
 
 // forward declaration
 template <Rule Rule>
-Value vcfsearch(Board &board, SearchStack *ss, int ply, Value alpha, Value beta, Depth depth);
+Value vcfsearch(Board &board, AttackHistory history, int ply, Value alpha, Value beta, Depth depth);
 template <Rule Rule>
-Value vcfdefend(Board &board, SearchStack *ss, int ply, Value alpha, Value beta, Depth depth);
+Value vcfdefend(Board &board, AttackHistory history, int ply, Value alpha, Value beta, Depth depth);
 
 Value vcf(Rule rule, Board &board, int ply)
 {
@@ -53,26 +66,19 @@ Value vcf(Rule rule, Board &board, int ply)
     Value beta  = VALUE_EVAL_MAX;
     Depth depth = 0;
 
-    SearchStack  stack[MAX_MOVES + 4];
-    SearchStack *ss = stack - ply + 4;
-    for (int i : {1, 2, 3, 4}) {
-        ss[ply - i].moveP4[BLACK] = NONE;
-        ss[ply - i].moveP4[WHITE] = NONE;
-    }
-
     if (board.p4Count(~board.sideToMove(), A_FIVE)) {
         switch (rule) {
-        case FREESTYLE: return vcfdefend<FREESTYLE>(board, ss, ply, alpha, beta, depth);
-        case STANDARD: return vcfdefend<STANDARD>(board, ss, ply, alpha, beta, depth);
-        case RENJU: return vcfdefend<RENJU>(board, ss, ply, alpha, beta, depth);
+        case FREESTYLE: return vcfdefend<FREESTYLE>(board, {}, ply, alpha, beta, depth);
+        case STANDARD: return vcfdefend<STANDARD>(board, {}, ply, alpha, beta, depth);
+        case RENJU: return vcfdefend<RENJU>(board, {}, ply, alpha, beta, depth);
         default: break;
         }
     }
     else {
         switch (rule) {
-        case FREESTYLE: return vcfsearch<FREESTYLE>(board, ss, ply, alpha, beta, depth);
-        case STANDARD: return vcfsearch<STANDARD>(board, ss, ply, alpha, beta, depth);
-        case RENJU: return vcfsearch<RENJU>(board, ss, ply, alpha, beta, depth);
+        case FREESTYLE: return vcfsearch<FREESTYLE>(board, {}, ply, alpha, beta, depth);
+        case STANDARD: return vcfsearch<STANDARD>(board, {}, ply, alpha, beta, depth);
+        case RENJU: return vcfsearch<RENJU>(board, {}, ply, alpha, beta, depth);
         default: break;
         }
     }
@@ -81,7 +87,7 @@ Value vcf(Rule rule, Board &board, int ply)
 }
 
 template <Rule Rule>
-Value vcfsearch(Board &board, SearchStack *ss, int ply, Value alpha, Value beta, Depth depth)
+Value vcfsearch(Board &board, AttackHistory history, int ply, Value alpha, Value beta, Depth depth)
 {
     Color                self = board.sideToMove();
     SearchThread        *thisThread = board.thisThread();
@@ -119,7 +125,17 @@ Value vcfsearch(Board &board, SearchStack *ss, int ply, Value alpha, Value beta,
     Bound   ttBound = BOUND_NONE;
     Pos     ttMove  = Pos::NONE;
     int     ttDepth = (int)DEPTH_LOWER_BOUND;
-    bool    ttHit   = TT.probe(posKey, ttValue, ttEval, ttIsPv, ttBound, ttMove, ttDepth, 0);
+    std::mutex *mutex      = thisThread->engine.size() > 1
+                                 ? &bucketLocks[TT.bucketIndex(posKey) % std::size(bucketLocks)].mutex
+                                 : nullptr;
+    auto        withBucket = [mutex](auto operation) {
+        if (!mutex)
+            return operation();
+        std::lock_guard guard(*mutex);
+        return operation();
+    };
+    bool ttHit = withBucket(
+        [&] { return TT.probe(posKey, ttValue, ttEval, ttIsPv, ttBound, ttMove, ttDepth, 0); });
 
     // Check for an early TT cutoff (for all types of nodes)
     if (ttHit && ttDepth >= depth) {
@@ -136,23 +152,21 @@ Value vcfsearch(Board &board, SearchStack *ss, int ply, Value alpha, Value beta,
     if (bestValue > alpha)
         alpha = bestValue;
 
-    MovePicker mp(Rule,
-                  board,
-                  MovePicker::ExtraArgs<MovePicker::QVCF> {
-                      Pos::NONE,
-                      depth,
-                      {ss[ply - 2].moveP4[self], ss[ply - 4].moveP4[self]}});
+    MctsVcfPicker mp(Rule,
+                     board,
+                     MovePicker::ExtraArgs<MovePicker::QVCF> {Pos::NONE,
+                                                              depth,
+                                                              {history.last, history.previous}});
 
     while (Pos move = mp()) {
         assert(board.isLegal(move));
-        ss[ply].moveP4[BLACK] = board.pattern4(move, BLACK);
-        ss[ply].moveP4[WHITE] = board.pattern4(move, WHITE);
+        AttackHistory next {board.pattern4(move, self), history.last};
 
         // Make and search the move
         board.move<Rule, Board::MoveType::NO_EVAL>(move);
 
         // Call defence-side vcf search
-        Value value = -vcfdefend<Rule>(board, ss, ply + 1, -beta, -alpha, depth - 1);
+        Value value = -vcfdefend<Rule>(board, next, ply + 1, -beta, -alpha, depth - 1);
 
         board.undo<Rule, Board::MoveType::NO_EVAL>();
 
@@ -172,23 +186,25 @@ Value vcfsearch(Board &board, SearchStack *ss, int ply, Value alpha, Value beta,
     }
 
     // Save TT entry for this position
-    TT.store(posKey,
-             bestValue,
-             VALUE_NONE,
-             true,
-             bestValue >= beta      ? BOUND_LOWER
-             : bestValue > oldAlpha ? BOUND_EXACT
-                                    : BOUND_UPPER,
-             bestMove,
-             (int)std::max(depth, DEPTH_QVCF),
-             0);
+    withBucket([&] {
+        TT.store(posKey,
+                 bestValue,
+                 VALUE_NONE,
+                 true,
+                 bestValue >= beta      ? BOUND_LOWER
+                 : bestValue > oldAlpha ? BOUND_EXACT
+                                        : BOUND_UPPER,
+                 bestMove,
+                 (int)std::max(depth, DEPTH_QVCF),
+                 0);
+    });
 
     assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
     return bestValue;
 }
 
 template <Rule Rule>
-Value vcfdefend(Board &board, SearchStack *ss, int ply, Value alpha, Value beta, Depth depth)
+Value vcfdefend(Board &board, AttackHistory history, int ply, Value alpha, Value beta, Depth depth)
 {
     Color                self = board.sideToMove(), oppo = ~self;
     SearchThread        *thisThread = board.thisThread();
@@ -214,15 +230,12 @@ Value vcfdefend(Board &board, SearchStack *ss, int ply, Value alpha, Value beta,
         value = mated_in(board.ply() + 2);
     }
     else {
-        ss[ply].moveP4[BLACK] = board.pattern4(move, BLACK);
-        ss[ply].moveP4[WHITE] = board.pattern4(move, WHITE);
-
         TT.prefetch(board.zobristKeyAfter(move));  // pre-make, overlaps the board update
         board.move<Rule, Board::MoveType::NO_EVAL>(move);
 
         // Call attack-side vcf search
         // Note that we do not reduce depth for vcf defence move.
-        value = -vcfsearch<Rule>(board, ss, ply + 1, -beta, -alpha, depth);
+        value = -vcfsearch<Rule>(board, history, ply + 1, -beta, -alpha, depth);
 
         board.undo<Rule, Board::MoveType::NO_EVAL>();
     }

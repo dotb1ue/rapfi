@@ -58,6 +58,16 @@ ScoredMove *generateVCFMoves(Rule rule, const Board &board, ScoredMove *moveList
     return (rule == RENJU ? generate<VCF | RULE_RENJU> : generate<VCF>)(board, moveList);
 }
 
+ScoredMove *generateQvcfMoves(const Board &board, ScoredMove *moves, bool allowPlainB4)
+{
+    auto generateMoves = allowPlainB4 ? generateNeighbors<VCF> : generateNeighbors<VCF | COMB>;
+    return generateMoves(board,
+                         moves,
+                         board.getLastActualMoveOfSide(board.sideToMove()),
+                         RANGE_SQUARE2_LINE4.data(),
+                         RANGE_SQUARE2_LINE4.size());
+}
+
 /// Append defence moves against an opponent B4F3 threat using the rule-correct
 /// variant of the generator.
 ScoredMove *generateDefendB4F3Moves(Rule rule, const Board &board, ScoredMove *moveList)
@@ -380,9 +390,7 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::QVCF
     : board(board)
     , historyScoring()
     , rule(rule)
-    , allowPlainB4InVCF(
-          args.depth >= DEPTH_QVCF_FULL
-          || (args.previousSelfP4[0] >= D_BLOCK4_PLUS && args.previousSelfP4[1] >= D_BLOCK4_PLUS))
+    , allowPlainB4InVCF(args.allowPlainB4())
     , hasPolicy(false)
     , useNormalizedPolicy(false)
     , normalizedPolicyTemp(1.0f)
@@ -475,6 +483,43 @@ static Score classicalMoveScore(const Evaluation::ClassicalPolicyScorer &scorer,
     const auto [black, white] = board.pcodePair(pos);
     return scorer.score(black, white, board.pattern4(pos, self), board.pattern4(pos, ~self));
 }
+
+#ifndef POLICY_TRAINING
+MctsVcfPicker::MctsVcfPicker(Rule                                    rule,
+                             const Board                            &board,
+                             MovePicker::ExtraArgs<MovePicker::QVCF> args)
+    : board(board)
+    , checkForbidden(rule == RENJU && board.sideToMove() == BLACK)
+    , next(moves)
+{
+    assert(args.ttMove == Pos::NONE);
+    const Color self = board.sideToMove();
+    end              = board.p4Count(~self, A_FIVE) ? generate<DEFEND_FIVE>(board, moves)
+                                                    : generateQvcfMoves(board, moves, args.allowPlainB4());
+    assert(end <= moves + std::size(moves));
+
+    // Only ordering is observable. A single candidate still needs the
+    // ordinary Renju legality check, but no score or sort.
+    if (end - moves > 1) {
+        Evaluation::ClassicalPolicyScorer scorer(rule, board);
+        for (auto *m = moves; m != end; ++m) {
+            m->rawScore = classicalMoveScore(scorer, board, self, m->pos);
+            m->score    = Evaluation::clampMoveScore(m->rawScore);
+        }
+        fastPartialSort(moves, end, 0, ScoredMove::ScoreComparator {});
+    }
+}
+
+Pos MctsVcfPicker::operator()()
+{
+    while (next != end) {
+        Pos move = (next++)->pos;
+        if (!checkForbidden || !board.checkForbiddenPoint(move))
+            return move;
+    }
+    return Pos::NONE;
+}
+#endif
 
 /// Bind the previous move's reply once for this candidate list.
 template <MovePicker::ScoreType Type>
@@ -860,17 +905,7 @@ top:
 
     case QVCF_MOVES:
         curMove = moves;
-        {
-            Pos selfLast = board.getLastActualMoveOfSide(board.sideToMove());
-            endMove =
-                (allowPlainB4InVCF ? generateNeighbors<VCF>
-                                   : generateNeighbors<VCF | COMB>)(board,
-                                                                    curMove,
-                                                                    selfLast,
-                                                                    RANGE_SQUARE2_LINE4.data(),
-                                                                    RANGE_SQUARE2_LINE4.size());
-        }
-
+        endMove = generateQvcfMoves(board, moves, allowPlainB4InVCF);
         scoreAllMoves<CLASSICAL_ONLY>();
         fastPartialSort(curMove, endMove, 0, ScoredMove::ScoreComparator {});
 #ifdef POLICY_TRAINING

@@ -167,6 +167,33 @@ struct MovePicker::ExtraArgs<MovePicker::QVCF>
     Pos      ttMove;
     Depth    depth;  // negative depth in qvcf search
     Pattern4 previousSelfP4[2];
+
+    bool allowPlainB4() const
+    {
+        return depth >= DEPTH_QVCF_FULL
+               || (previousSelfP4[0] >= D_BLOCK4_PLUS && previousSelfP4[1] >= D_BLOCK4_PLUS);
+    }
 };
+
+#ifdef POLICY_TRAINING
+using MctsVcfPicker = MovePicker;  // Preserve the full policy trace.
+#else
+/// SimpleVCF never plays a TT move. Its list is either one forced reply
+/// or a subset of the fixed QVCF neighborhood, even on the largest board.
+class MctsVcfPicker
+{
+public:
+    MctsVcfPicker(Rule rule, const Board &board, MovePicker::ExtraArgs<MovePicker::QVCF> args);
+    MctsVcfPicker(const MctsVcfPicker &)               = delete;
+    MctsVcfPicker    &operator=(const MctsVcfPicker &) = delete;
+    [[nodiscard]] Pos operator()();
+
+private:
+    const Board &board;
+    bool         checkForbidden;
+    ScoredMove   moves[RANGE_SQUARE2_LINE4.size()];
+    ScoredMove  *next, *end;
+};
+#endif
 
 }  // namespace Search

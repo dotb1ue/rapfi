@@ -66,6 +66,8 @@ public:
                Pos     move,
                int     depth,
                int     ply);
+    /// Index shared by all keys that can read or replace the same entries.
+    size_t bucketIndex(HashKey key) const;
     /// Prefetch the cacheline at the address of a hash key.
     void prefetch(HashKey key) const;
     /// Increase the current generation (aging all entries in the table).

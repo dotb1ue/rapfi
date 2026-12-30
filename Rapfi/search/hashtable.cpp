@@ -166,9 +166,14 @@ void HashTable::clear()
     generation = 0;
 }
 
+size_t HashTable::bucketIndex(HashKey key) const
+{
+    return mulhi64(key, numBuckets);
+}
+
 TTEntry *HashTable::firstEntry(HashKey key) const
 {
-    return table[mulhi64(key, numBuckets)].entry;
+    return table[bucketIndex(key)].entry;
 }
 
 void HashTable::prefetch(HashKey key) const
