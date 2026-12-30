@@ -83,19 +83,25 @@ void generateRootMoves(SearchThread &th)
     MovePicker movePicker(th.options().rule,
                           *th.board,
                           MovePicker::ExtraArgs<MovePicker::ROOT> {});
+    bool       hadLegalMove = false;
     while (Pos m = movePicker()) {
+        hadLegalMove = true;
         addMoveToRootMoves(m);
     }
 
-    // If all legal moves are blocked, we select all candidate moves as root moves
-    if (th.rootMoves.empty() && th.options().blockMoves.size() > 0) {
+    // If the picker itself found no legal move (e.g. a forbidden forced
+    // defense in Renju), leave the root empty for tryTrivialBestmove().
+    if (hadLegalMove && th.rootMoves.empty() && !th.options().blockMoves.empty()) {
         std::unordered_set<Pos> cands;
         FOR_EVERY_CAND_POS(th.board, pos)
         {
             cands.insert(pos);
         }
 
+        const bool checkForbidden = th.options().rule == RENJU && th.board->sideToMove() == BLACK;
         for (const auto &m : cands) {
+            if (checkForbidden && th.board->checkForbiddenPoint(m))
+                continue;
             addMoveToRootMoves(m);
         }
     }
@@ -402,16 +408,29 @@ bool SearchEngine::tryTrivialBestmove(SearchThread &main)
             return true;
         }
 
-        // Return the first empty position if we might find a forced forbidden
-        // point mate in Renju, or all legal points have been blocked.
+        // No forced defense is legal, or the client has excluded every
+        // candidate. Prefer a legal unblocked reply anywhere on the board.
+        Pos        fallback = Pos::NONE;
+        const bool checkForbidden =
+            main.options().rule == RENJU && main.board->sideToMove() == BLACK;
+        const auto &blocked = main.options().blockMoves;
         FOR_EVERY_EMPTY_POS(main.board, pos)
         {
-            ctx.bestMove = pos;
-            ctx.printer.printBestmoveWithoutSearch(main, pos, mated_in(0), 0, nullptr);
-            return true;
+            if (checkForbidden && main.board->checkForbiddenPoint(pos))
+                continue;
+            if (!fallback)
+                fallback = pos;
+            if (std::find(blocked.begin(), blocked.end(), pos) == blocked.end()) {
+                fallback = pos;
+                break;
+            }
         }
 
-        return true;  // abnormal case: GUI might have a bug
+        if (fallback) {
+            ctx.bestMove = fallback;
+            ctx.printer.printBestmoveWithoutSearch(main, fallback, mated_in(0), 0, nullptr);
+        }
+        return true;
     }
     // If we are winning, return directly. The winning square can be absent
     // from the root move list (e.g. filtered by blockMoves), in which case
