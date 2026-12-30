@@ -45,6 +45,9 @@ public:
     {
         /// The root node of the MCTS search graph
         Node *root = nullptr;
+        // This root is known to reach the entire table, even across a soft
+        // clear. A change of root without collection invalidates the proof.
+        Node *coveringRoot = nullptr;
         /// The searched position of last root node
         std::vector<Pos> previousPosition;
         // Reuse cached priors and values only in the same evaluation context.
@@ -115,7 +118,7 @@ private:
     void clearGraph(SearchThread &th);
 
     /// Garbage collect all old nodes in the node table
-    void recycleOldNodes(SearchThread &th);
+    void recycleOldNodes(SearchThread &th, unsigned trimVisits = 0);
 
     /// Rank the root moves and update PV, then print all root moves
     void updateRootMovesData(SearchThread &th);

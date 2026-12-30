@@ -958,6 +958,20 @@ bool Node::createEdges(MovePicker      &movePicker,
     return !(state & Expanded);
 }
 
+size_t Node::trimExpansion()
+{
+    assert((edges.load(std::memory_order_relaxed) & Mark) && !getVirtualVisits());
+    const ValueBound proof = getBound();
+    auto            *head  = getEdges();
+    if (!head || isTerminal() || proof.lower != -VALUE_INFINITE || proof.upper != VALUE_INFINITE)
+        return 0;
+
+    // With the outgoing visits gone the only remaining sample is the
+    // original NN evaluation. Keep the mark until the sweep observes it.
+    setNonTerminal(head->utility, head->drawRate);
+    return head->destroy();
+}
+
 float Node::getQVar() const
 {
     const auto state = edges.load(std::memory_order_acquire);

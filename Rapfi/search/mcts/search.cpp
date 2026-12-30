@@ -906,7 +906,7 @@ void processAllShards(NodeTable &nodeTable, std::atomic<size_t> &nextShardIndex,
 constexpr unsigned MarkBatchSize = 16;
 
 template <bool Parallel>
-size_t markReachable(Node *const *nodes, unsigned count)
+size_t markReachable(Node *const *nodes, unsigned count, unsigned trimVisits, size_t &freed)
 {
     assert(count <= MarkBatchSize);
     EdgeArray *heads[MarkBatchSize];
@@ -917,6 +917,9 @@ size_t markReachable(Node *const *nodes, unsigned count)
         if (!node.mark<Parallel>())
             continue;
         ++marked;
+        // Only the successful marker can trim the expansion or follow it.
+        if (trimVisits && node.getVisits() <= trimVisits)
+            freed += node.trimExpansion();
         if (auto *head = node.getEdges()) {
             prefetch(head);
             heads[expanded++] = head;
@@ -935,13 +938,13 @@ size_t markReachable(Node *const *nodes, unsigned count)
                     prefetch(child);
                     children[pending++] = child;
                     if (pending == MarkBatchSize) {
-                        marked += markReachable<Parallel>(children, pending);
+                        marked += markReachable<Parallel>(children, pending, trimVisits, freed);
                         pending = 0;
                     }
                 }
         }
     if (pending)
-        marked += markReachable<Parallel>(children, pending);
+        marked += markReachable<Parallel>(children, pending, trimVisits, freed);
     return marked;
 }
 
@@ -1010,8 +1013,9 @@ void MCTSSearcher::clear(SearchEngine &pool, bool clearAllMemory)
 
 void MCTSSearcher::clearGraph(SearchThread &th)
 {
-    graph.root      = nullptr;
-    graph.populated = false;
+    graph.root         = nullptr;
+    graph.populated    = false;
+    graph.coveringRoot = nullptr;
     graph.previousPosition.clear();
     std::atomic<size_t> numShardsProcessed = 0;
     th.engine.runOnAllThreads(
@@ -1244,25 +1248,28 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
 
     SearchOptions &opts = th.options();
 
-    // Initialize the root node to expanded state
-    std::tie(graph.root, std::ignore) =
-        nodeTable->tryEmplaceNode<false>(th.board->zobristKey());
-    if (graph.root->getVisits() == 0)
-        evaluateNode<true>(*graph.root, opts, *th.board, 0);
-    if (graph.root->isLeaf())
-        expandNode<true>(*graph.root, opts, *th.board);
-    // A former internal node can become a restricted root with holes in the
-    // visited prefix. Materialize all slots before workers cache their addresses.
-    EdgeArray *head = graph.root->getEdges();
-    if (head->isPrivate()) {
-        graph.root->moveHead(edgePool, Node::HeadMove::Promote);
-        head = graph.root->getEdges();
-    }
-    EdgeBlock *last = head;
-    while (last->following())
-        last = last->following();
-    if (last->end() < head->numEdges())
-        head->extend(*last, edgePool, head->cached() ? th.board.get() : nullptr, true);
+    auto prepareRoot = [&] {
+        // Initialize the root node to expanded state
+        std::tie(graph.root, std::ignore) =
+            nodeTable->tryEmplaceNode<false>(th.board->zobristKey());
+        if (graph.root->getVisits() == 0)
+            evaluateNode<true>(*graph.root, opts, *th.board, 0);
+        if (graph.root->isLeaf())
+            expandNode<true>(*graph.root, opts, *th.board);
+        // A former internal node can become a restricted root with holes in the
+        // visited prefix. Materialize all slots before workers cache their addresses.
+        EdgeArray *head = graph.root->getEdges();
+        if (head->isPrivate()) {
+            graph.root->moveHead(edgePool, Node::HeadMove::Promote);
+            head = graph.root->getEdges();
+        }
+        EdgeBlock *last = head;
+        while (last->following())
+            last = last->following();
+        if (last->end() < head->numEdges())
+            head->extend(*last, edgePool, head->cached() ? th.board.get() : nullptr, true);
+    };
+    prepareRoot();
 
     // Garbage collect old nodes (only when we go forward, and not with
     // singular root), or whenever the graph memory budget is exceeded.
@@ -1273,19 +1280,62 @@ void MCTSSearcher::setupRootNode(SearchThread &th)
          && th.rootMoves.size() > 1)
         || overBudget)
         recycleOldNodes(th);
+    else if (graph.coveringRoot != graph.root)
+        graph.coveringRoot = nullptr;
 
-    // Convert retained private blocks before starting shared search.
-    if (migrate)
+    // Shared workers need stable, append-only chains. Convert just the
+    // retained heads and recheck the budget including their new overhead.
+    // A graph twice the new limit will be reset by the recovery path below.
+    if (migrate && (!memoryLimitKB || graphBytes() / 2 < graphMemoryLimit)) {
         edgePool.promote(*nodeTable);
+    }
 
+    // A saturated graph may be entirely reachable, especially on a repeated
+    // request at the same root. First keep the principal branches and their
+    // incoming visit counts. If even these do not fit after a budget cut,
+    // rebuild once. A budget smaller than the root still gets a legal fallback.
+    if (memoryLimitKB && graphBytes() >= graphMemoryLimit
+        && (migrate || graph.root->getVisits() > 1
+            || nodeTable->getNumShards() > NodeTable::shardCount(shardPower(memoryLimitKB)))) {
+        if (graphBytes() / 2 < graphMemoryLimit) {
+            recycleOldNodes(th, 3);
+            // Repeated requests eventually fill all the low-visit leaves.
+            // Make one deeper cut if less than 1/16 of the budget was freed.
+            if (graphBytes() > graphMemoryLimit - graphMemoryLimit / 16)
+                recycleOldNodes(th, 12);
+        }
+        if (graphBytes() >= graphMemoryLimit) {
+            clearGraph(th);
+            edgePool.enabled = memoryLimitKB >= 1024;
+            prepareRoot();
+        }
+    }
+
+    if (!graph.populated)
+        graph.coveringRoot = graph.root;
     graph.populated = true;
 
     // Update previous Position
     graph.previousPosition = std::move(rootPosition);
 }
 
-void MCTSSearcher::recycleOldNodes(SearchThread &th)
+void MCTSSearcher::recycleOldNodes(SearchThread &th, unsigned trimVisits)
 {
+    auto finish = [&](size_t reachable, size_t recycled) {
+        graph.coveringRoot = graph.root;
+        MESSAGEL("Reachable nodes: " << reachable << ", Recycled nodes: " << recycled
+                                     << ", Root visit: " << graph.root->getVisits());
+    };
+
+    // During playouts every new node is linked from its parent before
+    // returning. A request at the same covering root cannot have garbage.
+    // Still pack freed edge slots before deciding whether to prune.
+    if (!trimVisits && graph.root == graph.coveringRoot) {
+        edgePool.compact(*nodeTable);
+        finish(nodeTable->nodeCount(), 0);
+        return;
+    }
+
     // Shards can be swept independently. Marking follows a few hot
     // branches, so batching siblings without atomic marks pays off over
     // a wider range. Both phases start with all workers stopped.
@@ -1312,15 +1362,17 @@ void MCTSSearcher::recycleOldNodes(SearchThread &th)
         const bool     parallelMark = parallel && count > 1 && bytes > SerialMarkBytes;
         const unsigned stride       = parallelMark ? 1 : MarkBatchSize;
         auto           markBranches = [&](SearchThread &) {
-            size_t marked = 0;
+            size_t marked = 0, freed = 0;
             for (;;) {
                 unsigned i = next.fetch_add(stride, std::memory_order_relaxed);
                 if (i >= count)
                     break;
                 unsigned n = std::min(stride, count - i);
-                marked += parallelMark ? markReachable<true>(children + i, n)
-                                                 : markReachable<false>(children + i, n);
+                marked += parallelMark ? markReachable<true>(children + i, n, trimVisits, freed)
+                                                 : markReachable<false>(children + i, n, trimVisits, freed);
             }
+            if (freed)
+                edgePool.heapBytes.fetch_sub(freed, std::memory_order_relaxed);
             numReachableNodes.fetch_add(marked, std::memory_order_relaxed);
         };
         if (parallelMark)
@@ -1374,8 +1426,7 @@ void MCTSSearcher::recycleOldNodes(SearchThread &th)
     // The last possible reader of a forwarding address has now returned.
     if (recycled)
         forEachShard([](NodeTable::Shard &shard) { shard.table.finishSweep(); });
-    MESSAGEL("Reachable nodes: " << reachable << ", Recycled nodes: " << recycled
-                                 << ", Root visit: " << graph.root->getVisits());
+    finish(reachable, recycled);
 }
 
 void MCTSSearcher::updateRootMovesData(SearchThread &th)

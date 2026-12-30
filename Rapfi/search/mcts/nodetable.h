@@ -429,6 +429,15 @@ public:
             shards[i].table.total = &total;
     }
 
+    // Only at a collection barrier, for reporting a skipped sweep.
+    size_t nodeCount() const
+    {
+        size_t count = 0;
+        for (size_t i = 0; i < numShards; ++i)
+            count += shards[i].table.count;
+        return count;
+    }
+
     size_t getNumShards() const { return numShards; }
     size_t memoryBytes() const { return total.load(std::memory_order_relaxed); }
 

@@ -488,6 +488,10 @@ public:
                      bool             root,
                      const Board     &board);
 
+    /// Between searches only. Collapse a lightly searched, unproven subtree
+    /// to a single evaluated leaf. Incoming edge counts remain historical.
+    size_t trimExpansion();
+
     /// Returns the graph hash key of this node.
     HashKey getHash() const { return hash; }
 
