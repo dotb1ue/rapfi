@@ -1686,9 +1686,9 @@ Value search(Board       &board,
     // Keep the original reverse-futility margin when deepening a root scout.
     const Depth futilityDepth = depth;
 
-    // A previous refutation may fall just short of the new cutoff. If it
-    // covers only the reduced root scout, test the reply at nominal depth.
-    if (rootScoutDepth > ttDepth && ttHit && ttDepth >= ROOT_SCOUT_TT_MIN_DEPTH
+    // Recheck a close refutation only if the nominal scout can reach
+    // a deeper whole ply than the TT already records.
+    if (int(rootScoutDepth) > ttDepth && ttHit && ttDepth >= ROOT_SCOUT_TT_MIN_DEPTH
         && ttDepth >= depth && ttBound == BOUND_LOWER && ttValue < beta
         && beta - ttValue < ROOT_SCOUT_TT_MARGIN && std::abs(ttValue) < VALUE_MATE_IN_MAX_PLY)
         depth = rootScoutDepth;
