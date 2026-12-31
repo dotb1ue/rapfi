@@ -110,8 +110,13 @@ public:
         assert(useNormalizedPolicy && lastMove);
         return lastMove->policy;
     }
-    /// Adjusted ordering score, or zero for a position-only or TT move.
-    Score curMoveScore() const { return lastMove ? lastMove->score : 0; }
+    /// Keep pruning and reductions independent of the history weight used for sorting.
+    Score curMoveScore() const
+    {
+        if (!lastMove)
+            return 0;
+        return hasPolicy && !useNormalizedPolicy ? lastMove->scores.search : lastMove->score;
+    }
 #ifdef POLICY_TRAINING
     Tuning::PolicyTraceEvent     *policyTraceEvent() { return traceEvent.get(); }
     Tuning::PolicyTraceCandidate *policyTraceCandidate(Pos move);

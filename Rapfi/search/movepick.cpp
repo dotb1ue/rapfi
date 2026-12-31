@@ -563,7 +563,14 @@ auto MovePicker::orderingScorer(Color self, [[maybe_unused]] bool trace)
                 counterMoveBonus = historyScoring.counterMoveBonus;
         }
 
-        m.score = Evaluation::clampMoveScore(m.rawScore + historyBonus + counterMoveBonus);
+        const int base = m.scores.raw + counterMoveBonus;
+        m.score        = Evaluation::clampMoveScore(base + historyBonus);
+        if (hasPolicy) {
+            m.scores.search = m.score;
+            // The same cutoff can reward the square and both continuation histories.
+            if (historyScoring.temperPositiveHistory && historyBonus > 0)
+                m.score = Evaluation::clampMoveScore(base + historyBonus / 2);
+        }
 #ifdef POLICY_TRAINING
         if (trace)
             recordPolicyTraceCandidate(m, historyBonus, counterMoveBonus);
@@ -584,7 +591,7 @@ ScoredMove *MovePicker::generateClassicalMain()
     {
         ScoredMove &m = *out++;
         m.pos         = pos;
-        m.rawScore    = classicalMoveScore(scorer, board, self, pos);
+        m.scores.raw  = classicalMoveScore(scorer, board, self, pos);
         scoreMove(m);
         // Candidates arrive in ascending Pos order, so the first equal score wins.
         if (m.score > bestScore) {
@@ -632,7 +639,7 @@ void MainPolicyCache::Entry::store(const Board &board, const ScoredMove *moves, 
     candidates = board.candidateIterSet();
     std::copy_n(board.horizontalRows(), board.size(), rows);
     for (int i = 0; i < length; ++i)
-        scores[i] = moves[i].rawScore;
+        scores[i] = moves[i].scores.raw;
 }
 
 /// Score all remaining moves according to score type.
@@ -656,7 +663,7 @@ void MovePicker::scoreAllMoves()
                     // Leave pending Mix updates queued for the next value or policy read.
                     hasPolicy = true;
                     for (int i = 0; i < length; ++i) {
-                        begin()[i].rawScore = entry->scores[i];
+                        begin()[i].scores.raw = entry->scores[i];
                         scoreMove(begin()[i]);
                     }
                     return;
@@ -669,7 +676,7 @@ void MovePicker::scoreAllMoves()
             evaluator->evaluatePolicy(board, policy);
             hasPolicy = true;
             for (auto &m : *this) {
-                m.rawScore = policy.score(m.pos);
+                m.scores.raw = policy.score(m.pos);
                 scoreMove(m);
             }
             if (entry)
@@ -688,18 +695,18 @@ void MovePicker::scoreAllMoves()
     beginPolicyTrace();
 #endif
     for (auto &m : *this) {
-        m.rawScore = classicalMoveScore(scorer, board, self, m.pos);
+        m.scores.raw = classicalMoveScore(scorer, board, self, m.pos);
         scoreMove(m);
     }
     if (useNormalizedPolicy && begin() != end()) {
-        Score maxPolicyScore = begin()->rawScore;
+        Score maxPolicyScore = begin()->scores.raw;
         for (const auto &m : *this)
-            maxPolicyScore = std::max(maxPolicyScore, m.rawScore);
+            maxPolicyScore = std::max(maxPolicyScore, m.scores.raw);
 
         const float scale     = 1.0f / PolicyBuffer::ScoreScale;
         float       sumPolicy = 0;
         for (auto &m : *this)
-            sumPolicy += m.policy = std::exp((m.rawScore - maxPolicyScore) * scale);
+            sumPolicy += m.policy = std::exp((m.scores.raw - maxPolicyScore) * scale);
         float invSumPolicy = 1.0f / sumPolicy;
         for (auto &m : *this)
             m.policy *= invSumPolicy;
@@ -1061,11 +1068,11 @@ void MovePicker::recordPolicyTraceCandidate(const ScoredMove &move,
     candidate.selfPattern      = board.pattern4(move.pos, self);
     candidate.opponentPattern  = board.pattern4(move.pos, ~self);
     candidate.positionScore    = baseScore;
-    candidate.p3Residual       = int(move.rawScore) - baseScore;
+    candidate.p3Residual       = int(move.scores.raw) - baseScore;
     candidate.mainHistory      = historyBonus;
     candidate.counterMove      = counterMoveBonus;
     candidate.finalScore       = move.score;
-    candidate.teacherLogit     = move.rawScore;
+    candidate.teacherLogit     = move.scores.raw;
     candidate.bound            = BOUND_NONE;
     traceEvent->candidates.push_back(candidate);
 }

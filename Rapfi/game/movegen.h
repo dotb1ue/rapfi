@@ -58,10 +58,13 @@ struct ScoredMove
 {
     Pos   pos;
     Score score;  ///< Saturated sorting key: source score plus history and other heuristics.
-    // The source score is replaced by a prior when normalization is requested.
+    // A normalized prior replaces both scores after evaluation.
     union {
-        Score rawScore;  ///< Evaluator score, or saturated sum of Classical base and residual.
-        float policy;    ///< Normalized prior from either source; excludes history terms.
+        struct {
+            Score raw;     ///< Original evaluator logit or Classical score.
+            Score search;  ///< Policy score for pruning and reductions.
+        } scores;
+        float policy;  ///< Normalized prior before history adjustments.
     };
 
          operator Pos() const { return pos; }

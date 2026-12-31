@@ -148,9 +148,10 @@ typedef HistTable<std::pair<Pos, Pattern4>, 0, SIDE_NB, MAX_MOVES> CounterMoveHi
 /// Alpha-beta owns and populates these tables; other searchers leave this view empty.
 struct MoveHistoryScoring
 {
-    const MainHistory        *mainHistory        = nullptr;
-    const CounterMoveHistory *counterMoveHistory = nullptr;
-    int                       counterMoveBonus   = 0;
+    const MainHistory        *mainHistory           = nullptr;
+    const CounterMoveHistory *counterMoveHistory    = nullptr;
+    int                       counterMoveBonus      = 0;
+    bool                      temperPositiveHistory = false;
 };
 
 }  // namespace Search

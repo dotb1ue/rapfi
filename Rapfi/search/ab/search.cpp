@@ -334,7 +334,8 @@ Value search(Board       &board,
              Value        beta,
              Depth        depth,
              bool         cutNode,
-             Value        balanceAlpha = -VALUE_INFINITE);
+             Value        balanceAlpha   = -VALUE_INFINITE,
+             Depth        rootScoutDepth = 0.0f);
 template <Rule Rule, NodeType NT>
 Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth = 0.0f);
 template <Rule Rule, NodeType NT>
@@ -1547,7 +1548,8 @@ Value search(Board       &board,
              Value        beta,
              Depth        depth,
              bool         cutNode,
-             Value        balanceAlpha)
+             Value        balanceAlpha,
+             Depth        rootScoutDepth)
 {
     constexpr bool PvNode   = NT == PV || NT == Root;
     constexpr bool RootNode = NT == Root;
@@ -1659,6 +1661,10 @@ Value search(Board       &board,
     Pos     ttMove   = Pos::NONE;
     int     ttDepth  = 0;
     bool    ttHit    = TT.probe(posKey, ttValue, ttEval, ttIsPv, ttBound, ttMove, ttDepth, ss->ply);
+
+    // Follow the move picker's probe through IID. Singular verification keeps the original bound.
+    Bound orderBound = ttBound;
+    int   orderDepth = ttDepth;
     // At the root, seed ttMove with the PV line currently being searched:
     // earlier lines are excluded from this line's move loop, so rootMoves[0]
     // would name a move that is guaranteed to be skipped in MultiPV mode.
@@ -1676,6 +1682,16 @@ Value search(Board       &board,
         histTracker.updateTTMoveStats(depth, ttMove, ttValue, beta);
         return ttValue;
     }
+
+    // Keep the original reverse-futility margin when deepening a root scout.
+    const Depth futilityDepth = depth;
+
+    // A previous refutation may fall just short of the new cutoff. If it
+    // covers only the reduced root scout, test the reply at nominal depth.
+    if (rootScoutDepth > ttDepth && ttHit && ttDepth >= ROOT_SCOUT_TT_MIN_DEPTH
+        && ttDepth >= depth && ttBound == BOUND_LOWER && ttValue < beta
+        && beta - ttValue < ROOT_SCOUT_TT_MARGIN && std::abs(ttValue) < VALUE_MATE_IN_MAX_PLY)
+        depth = rootScoutDepth;
 
     // Step 5. Database query
     DBProbeState db;
@@ -1719,7 +1735,7 @@ Value search(Board       &board,
     if (!PvNode && eval < VALUE_MATE_IN_MAX_PLY  // Do not return unproven wins
         && beta > VALUE_MATED_IN_MAX_PLY) {      // Confirm non-losing move exists
         const Value futilityValue =
-            eval - futilityMargin<Rule>(depth - 1, cutNode && !ttHit, improvement > 0);
+            eval - futilityMargin<Rule>(futilityDepth - 1, cutNode && !ttHit, improvement > 0);
         // Skip reverse futility against an opponent four-three candidate.
         if (futilityValue >= beta && !board.p4Count(oppo, C_BLOCK4_FLEX3)
             && !((ss - 2)->moveP4[self] >= E_BLOCK4 && (ss - 4)->moveP4[self] >= E_BLOCK4))
@@ -1789,9 +1805,8 @@ Value search(Board       &board,
         // Get best move from transposition table, which should be just written by the search.
         Value tmpEval;
         bool  tmpIsPv;
-        Bound tmpBound;
-        int   tmpDepth;
-        ttHit = TT.probe(posKey, ttValue, tmpEval, tmpIsPv, tmpBound, ttMove, tmpDepth, ss->ply);
+        ttHit =
+            TT.probe(posKey, ttValue, tmpEval, tmpIsPv, orderBound, ttMove, orderDepth, ss->ply);
     }
 
     // When opponent is doing A_FIVE attack, search starts from here
@@ -1812,14 +1827,22 @@ moves_loop:
     DeferredPolicyTrace deferredPolicyTrace;
     bool                policyTraceInitialized = false;
 #endif
+    auto historyScoring =
+        makeMoveHistoryScoring(Rule, self, searchData->mainHistory, searchData->counterMoveHistory);
+    // Trust the policy more in scouts without a hash move or a reliable bound.
+    historyScoring.temperPositiveHistory =
+        !PvNode && !skipMove && !ttMove && !oppo5 && depth >= 2
+        && (!ttHit || (orderBound == BOUND_UPPER && orderDepth >= 1 && orderDepth < depth));
+#ifdef USE_ORT_EVALUATOR
+    if (historyScoring.temperPositiveHistory
+        && dynamic_cast<const Evaluation::onnx::OnnxEvaluator *>(thisThread->evaluator.get()))
+        historyScoring.temperPositiveHistory = false;
+#endif
     MovePicker mp(Rule,
                   board,
                   MovePicker::ExtraArgs<MovePicker::MAIN> {
                       ttMove,
-                      makeMoveHistoryScoring(Rule,
-                                             board.sideToMove(),
-                                             searchData->mainHistory,
-                                             searchData->counterMoveHistory),
+                      historyScoring,
                       /*useNormalizedPolicy=*/false,
                       /*normalizedPolicyTemp=*/1.0f,
                       &searchData->policyCache,
@@ -2104,7 +2127,12 @@ moves_loop:
             recordPolicyTraceSearch(currentPolicyTrace, d);
 #endif
 
-            value = -search<Rule, NonPV>(board, ss + 1, -(alpha + 1), -alpha, d, true);
+            const Depth rootScout =
+                RootNode && searchData->gameClock && moveCount <= ROOT_SCOUT_RANK_LIMIT && d < newDepth
+                    ? newDepth
+                    : 0.0f;
+            value = -search<Rule, NonPV>(
+                board, ss + 1, -(alpha + 1), -alpha, d, true, -VALUE_INFINITE, rootScout);
 
             if (value > alpha && d < newDepth) {
                 // Extra extension in lmr (~13 elo)
