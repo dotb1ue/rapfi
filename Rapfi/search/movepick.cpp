@@ -511,8 +511,8 @@ MctsVcfPicker::MctsVcfPicker(Rule                                    rule,
     if (end - moves > 1) {
         Evaluation::ClassicalPolicyScorer scorer(rule, board);
         for (auto *m = moves; m != end; ++m) {
-            m->rawScore = classicalMoveScore(scorer, board, self, m->pos);
-            m->score    = Evaluation::clampMoveScore(m->rawScore);
+            m->scores.raw = classicalMoveScore(scorer, board, self, m->pos);
+            m->score      = Evaluation::clampMoveScore(m->scores.raw);
         }
         fastPartialSort(moves, end, 0, ScoredMove::ScoreComparator {});
     }
