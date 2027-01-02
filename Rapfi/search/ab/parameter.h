@@ -55,7 +55,7 @@ inline constexpr Depth LMRTtPvSubtract[RULE_NB]       = {0.98f, 0.81f, 0.71f};
 inline constexpr Depth LMRNoAlphaAdd[RULE_NB]         = {0.91f, 0.96f, 0.99f};
 inline constexpr Depth LMRNoKillerCutNodeAdd[RULE_NB] = {1.8f, 2.2f, 1.8f};
 constexpr Depth        FALSE_FORBID_LESS_REDUCTION    = 1.03f;
-constexpr Depth        ALPHA_IMPROVEMENT_REDUCTION    = 1.05f;
+constexpr Depth        ALPHA_IMPROVEMENT_REDUCTION    = 1.25f;
 constexpr Depth        OPPO_USELESS_DEFEND_REDUCTION  = 2.07f;
 constexpr Depth        SELF_USELESS_DEFEND_REDUCTION  = 0.93f;
 
